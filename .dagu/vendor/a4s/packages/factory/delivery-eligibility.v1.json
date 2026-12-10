@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "repositories": [
+    "pablontiv/a4s",
+    "pablontiv/backscroll",
+    "pablontiv/dagu-mobile",
+    "pablontiv/headroom",
+    "pablontiv/homeserver",
+    "pablontiv/nixos"
+  ],
+  "dispatchPolicyVersionPhase": "expand",
+  "state": "OPEN",
+  "nativeBlockedBy": 0,
+  "excludedLabels": ["blocked", "deferred", "experiment"],
+  "priorityOrder": ["Urgent", "High", "Medium", "Low"],
+  "urgentHold": "any-open-urgent",
+  "tieBreak": "issue-number-ascending"
+}

@@ -45,11 +45,11 @@ case "${1:?expected delivery operation}" in
     for binary in bash git gh jq go just pi dagu sbx flock; do
       command -v "$binary" >/dev/null || { echo "ERROR: $binary is unavailable" >&2; exit 69; }
     done
-    if [[ -n "$REQUESTED_ISSUE" && ! "$REQUESTED_ISSUE" =~ ^[1-9][0-9]*$ ]]; then
-      echo 'ISSUE must be a positive issue number' >&2
-      exit 64
+    selector_args=()
+    if [[ -n "${REQUESTED_ISSUE:-}" ]]; then
+      selector_args=(--issue "$REQUESTED_ISSUE")
     fi
-    selected="$("$script_dir/next-issue.sh" "$REQUESTED_ISSUE")"
+    selected="$(GH_REPO="$GH_REPO" "$script_dir/next-issue.sh" "${selector_args[@]}")"
     if [[ -z "$selected" ]]; then
       printf '%s\n' '{"number":0,"title":"","body":"","url":"","comments":""}'
       exit 0
@@ -133,13 +133,24 @@ case "${1:?expected delivery operation}" in
     stage="$(cat "$RUN_STATE/stage")"
     count="$(cat "$RUN_STATE/count")"
     detail="$(tail -c 45000 "$RUN_STATE/diagnostics")"
+    gh issue edit "$ISSUE_NUM" --repo "$GH_REPO" --add-label blocked
     add_comment exhaustion "Delivery exhausted $count implementation attempts at stage $stage (Dagu run $RUN_ID).
 
 $detail
 
 Full diagnostics are in the run artifacts."
-    gh issue edit "$ISSUE_NUM" --repo "$GH_REPO" --add-label blocked
     report_rca "$stage" 'delivery escalation'
+    ;;
+  close)
+    if [[ ! "${LANDED_COMMIT:-}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      echo 'LANDED_COMMIT must be a 40-digit hexadecimal commit SHA' >&2
+      exit 64
+    fi
+    add_comment delivered "Delivered to $BASE at $LANDED_COMMIT via Dagu run $RUN_ID."
+    state="$(gh issue view "$ISSUE_NUM" --repo "$GH_REPO" --json state --jq .state)"
+    if [[ "$state" != CLOSED ]]; then
+      gh issue close "$ISSUE_NUM" --repo "$GH_REPO"
+    fi
     ;;
   infrastructure)
     if [[ ! "${ISSUE_NUM:-}" =~ ^[1-9][0-9]*$ ]]; then

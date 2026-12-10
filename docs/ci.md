@@ -41,12 +41,13 @@ The complete package race commands remain useful for local diagnostics and demon
 | Crossbeam `go-ci` light profile | **Keep on pull request, push, and schedule.** Run the full package suite without `-race` and enforce aggregate statement coverage at 85%. | Compilation, behavior, and the merge-blocking coverage floor. | 444 s before test optimization |
 | Concurrency-focused race matrix | **Keep on pull request, push, and schedule; optimize to tests that exercise concurrent behavior.** Split command coordination/update/cancellation, storage concurrency/transaction/cancellation, and complete `internal/autoupdate`, `internal/startuplock`, and `internal/mcp` suites across three runners. The plain coverage job still runs every test. | Goroutine lifecycle, SQLite concurrent-open/transaction behavior, update publication, and startup-lock ownership without repeating every serial behavior assertion under `-race`. | Full-package baselines above; the matrix pays only the slowest concurrency-focused leg |
 | Gitleaks | **Keep on pull request, push, and schedule.** | Secret disclosure in tracked changes. | 9 s |
+| `queue-policy` | **Run on pull request, push, and schedule.** | Offline delivery eligibility v1 conformance for the selector and lifecycle commands, plus the version probe with no `gh` on PATH. | — |
 | Native durability matrix | **Move from pull request to push-to-main and schedule.** | Real filesystem durability and recovery behavior on Linux, macOS, and Windows. | 25 / 45 / 61 s in parallel |
 | Durability standalone `go build ./...` | **Remove.** The immediately following `go test` compiles the production packages for the native runner. | No additional contract. | About 2–4 s inside each durability job |
 | Skill-install matrix | **Move from pull request to push-to-main and schedule.** | Python installer, shipped skill recipe, install script, and shell isolation on Linux and macOS. | 36 / 87 s in parallel |
 | PR six-target `candidate-build` and artifact revalidation | **Remove from pull requests; protect at release.** Crossbeam `go-release` builds the same Linux, macOS, and Windows amd64/arm64 release matrix after the main gate, with release checksums, provenance, and attestations. | Release archive portability and supply-chain identity at the moment artifacts can be published. | 205 s serial candidate workflow plus queue gaps |
-| Required `candidate` aggregate | **Keep on pull requests and simplify.** Require `ci`, every race matrix leg, and `gitleaks` to equal `success`. | One stable, strict branch-protection status that fails closed. | 5 s |
-| Crossbeam release | **Keep on push to main.** Require `ci`, race, gitleaks, durability, and skill-install first. | Versioning, six-platform archives, checksums, provenance, attestations, and GitHub Release publication. | Not on the PR path |
+| Required `candidate` aggregate | **Keep on pull requests.** Require `ci`, every race matrix leg, `gitleaks`, and `queue-policy` to equal `success`. | One stable, strict branch-protection status that fails closed. | 5 s |
+| Crossbeam release | **Keep on push to main.** Require `ci`, race, gitleaks, queue-policy, durability, and skill-install first. | Versioning, six-platform archives, checksums, provenance, attestations, and GitHub Release publication. | Not on the PR path |
 | Weekly schedule | **Add Monday 06:17 UTC.** Run non-release verification, including the moved native and installation matrices. | Detect runner/toolchain/OS drift between releases. | Off the PR path |
 | Local install regression work in `just ci` | **Move to push-to-main and schedule via `skill-install`.** | Installer portability before a release is published. | Included in the 36 / 87 s jobs |
 | Separate local build in `just ci` | **Remove.** `go test ./...` compiles all packages. | No additional contract. | Duplicated compilation |
@@ -60,12 +61,13 @@ The merge gate starts these independent jobs together:
 1. `ci`: Crossbeam light Go CI, including aggregate coverage `>=85%`.
 2. `race`: three concurrency-focused matrix legs for command coordination/update/cancellation, storage concurrency/transactions, and the complete autoupdate, startuplock, and MCP transport packages.
 3. `gitleaks`: tracked-secret scanning.
-4. `candidate`: the only required aggregate; it runs with `always()` and accepts only `success` from all three dependencies.
+4. `queue-policy`: run the pinned A4S fixture suite against the production scripts with a mock `gh` and no GitHub credentials. Verify the exact version response with `gh` absent from PATH.
+5. `candidate`: the required aggregate runs with `always()` and accepts only `success` from its four dependencies.
 
 The expected critical path is:
 
 ```text
-max(ci, command concurrency race, storage concurrency race, runtime race, gitleaks) + candidate (~5 s)
+max(ci, command concurrency race, storage concurrency race, runtime race, gitleaks, queue-policy) + candidate (~5 s)
 ```
 
 On the measured workstation, the complete plain suite took 41.36 seconds and the slowest separately measured race leg took 28.94 seconds. With those jobs running in parallel, the local-equivalent critical path is about 46 seconds including the five-second aggregate. Allowing more than a minute for checkout, Go setup, cache variance, and runner variance gives a conservative **under-two-minute expected pull-request critical path**, versus the measured 660-second baseline. Queue time is excluded.
@@ -74,11 +76,11 @@ This removes the former 205-second serial candidate artifact chain and the 25–
 
 ### Push to main
 
-The pull-request quality set runs again on the merged commit. Native durability and skill-install matrices also run. The release job requires all five job groups (`ci`, `race`, `gitleaks`, `durability`, `skill-install`) before Crossbeam may tag, build the six target archives, attest, and publish.
+The pull-request quality set runs again on the merged commit. Native durability and skill-install matrices also run. The release job requires `ci`, `race`, `gitleaks`, `queue-policy`, `durability`, and `skill-install` before Crossbeam may tag, build the six target archives, attest, and publish.
 
 ### Weekly schedule
 
-The weekly run executes `ci`, targeted race, gitleaks, native durability, and skill installation. Release is push-only, so a scheduled run cannot tag or publish.
+The weekly run executes `ci`, targeted race, gitleaks, queue-policy, native durability, and skill installation. Release is push-only, so a scheduled run cannot tag or publish.
 
 ## Local gate
 
@@ -89,6 +91,8 @@ The weekly run executes `ci`, targeted race, gitleaks, native durability, and sk
 3. the same three concurrency-focused race invocations used by the workflow.
 
 The local gate does not repeat serial behavior assertions under `-race`; the complete plain suite already supplies those assertions. `just coverage-check` remains the advisory per-package floor report. Native OS and skill-install matrices belong to post-merge runners because they depend on runner operating systems rather than additional source-level assertions.
+
+Run `bash .dagu/gate.sh dagu` to check the selector and lifecycle commands against the offline delivery eligibility v1 fixtures, alongside Dagu validation and the shell and Spec 101 suites. The gate runs inside `sbx agent-exp` and requires Node on the sandbox PATH. See the [vendored suite README](../.dagu/vendor/a4s/README.md) for the pinned revision and standalone command.
 
 ## Test execution design
 
