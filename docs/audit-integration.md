@@ -29,6 +29,14 @@ catch discrepancies such as a partial delete that removed the size record but
 left postings behind. This fast check does not audit terms or positions, and
 cannot detect posting damage that leaves those metadata checks consistent.
 
+Validation does not create or scan an instance vocabulary. The binary still
+contains `fts5vocab` DDL for the persistent `messages_vocab` and `tool_vocab`
+tables in `'row'` mode; `messages_vocab` is used to refresh stopwords during
+sync. Checking the binary for the module name alone cannot distinguish these
+schema definitions from a validation query. The multi-thousand-row storage
+regression runs the validation handler with SQLite `query_only` enabled, so
+any attempt to create a temporary rebuild or instance vocabulary fails.
+
 Missing or unexpected documents identify the index, count, and first row ID and
 recommend `backscroll rebuild`. FTS validation errors are reported directly,
 without loading the corpus for recovery diagnostics; JSON retains the

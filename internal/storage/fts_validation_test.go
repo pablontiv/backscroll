@@ -64,7 +64,9 @@ func TestValidateFTSMembershipReadOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer ro.Close()
-			for i := 0; i < 2; i++ { // Validation must not repair corruption or leave temporary objects behind.
+			// Check the same connection that may have created a tokenizer probe.
+			ro.DB().SetMaxOpenConns(1)
+			for range 2 { // Validation must not repair corruption or leave temporary objects behind.
 				err = ro.Validate()
 				if tc.want == "" {
 					if err != nil {
@@ -72,6 +74,13 @@ func TestValidateFTSMembershipReadOnly(t *testing.T) {
 					}
 				} else if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "rebuild") {
 					t.Fatalf("expected actionable corruption diagnostic, got %v", err)
+				}
+				var objects int
+				if err := ro.DB().QueryRow(`SELECT COUNT(*) FROM sqlite_temp_schema`).Scan(&objects); err != nil {
+					t.Fatal(err)
+				}
+				if objects != 0 {
+					t.Fatalf("validation left %d temporary schema objects", objects)
 				}
 			}
 		})
@@ -110,6 +119,14 @@ func TestValidateFTSMembershipLargeFixture(t *testing.T) {
 		t.Skip("skipping multi-thousand-document FTS fixture")
 	}
 	db := newValidationFixture(t, 5000)
+	// Every row in this fixture has conclusive token evidence. Unlike mode=ro,
+	// query_only also rejects TEMP writes: the old scratch corpus rebuild and
+	// instance vocabulary creation would both fail. This exercises the handler,
+	// independently of vocabulary DDL linked into the binary for migrations.
+	db.DB().SetMaxOpenConns(1)
+	if _, err := db.DB().Exec(`PRAGMA query_only=ON`); err != nil {
+		t.Fatal(err)
+	}
 	started := time.Now()
 	if err := db.Validate(); err != nil {
 		t.Fatal(err)
