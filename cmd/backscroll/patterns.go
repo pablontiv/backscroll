@@ -49,6 +49,7 @@ for agent loop classification.
 Use --kind to select aggregation type (required; supported: commands, failures, templates, sequences, corrections).
 Use --project to filter to a single project.
 Use --tag to filter by session tags (e.g., debugging, testing).
+Use --after and --before with any kind to filter timestamps before aggregation or mining.
 Use --min-support for template/sequence filtering (default 3; minimum occurrences).
 Use --min-length, --max-length for sequence pattern length bounds (default 2, 6).
 Use --min-confidence for correction filtering (default 0.6; detector confidence threshold).
@@ -69,6 +70,9 @@ Use --json, --robot for output formats.`,
 					return err
 				}
 				if err := validatePatternsOrigin(kind, origin); err != nil {
+					return err
+				}
+				if err := validatePatternsTimeBounds(after, before); err != nil {
 					return err
 				}
 				resolved, err := effectiveProject(project, allProjects)
@@ -99,8 +103,8 @@ Use --json, --robot for output formats.`,
 	cmd.Flags().IntVar(&minLength, "min-length", 2, "Minimum sequence pattern length (for --kind sequences, >=0; 0=default 2)")
 	cmd.Flags().IntVar(&maxLength, "max-length", 6, "Maximum sequence pattern length (for --kind sequences, >=0; 0=default 6; prevents combinatorial explosion)")
 	cmd.Flags().Float64Var(&minConfidence, "min-confidence", 0.6, "Minimum detector confidence (finite 0..1; for --kind corrections)")
-	cmd.Flags().StringVar(&after, "after", "", "Filter on or after date (inclusive ISO 8601, for --kind sequences)")
-	cmd.Flags().StringVar(&before, "before", "", "Filter before date (exclusive ISO 8601, for --kind sequences)")
+	cmd.Flags().StringVar(&after, "after", "", "Inclusive lower timestamp bound (YYYY-MM-DD in UTC or RFC3339)")
+	cmd.Flags().StringVar(&before, "before", "", "Exclusive upper timestamp bound (YYYY-MM-DD in UTC or RFC3339)")
 	cmd.Flags().BoolVar(&jsonFormat, "json", false, "Output as JSON")
 	cmd.Flags().BoolVar(&robotFormat, "robot", false, "Output in robot format")
 	cmd.Flags().BoolVar(&pending, "pending", false, "Only corrections without a 'correction' annotation (checkpoint resume)")
@@ -151,6 +155,17 @@ func validatePatternsOrigin(kind, origin string) error {
 	return nil
 }
 
+func validatePatternsTimeBounds(after, before string) error {
+	for _, bound := range []struct{ flag, value string }{{"--after", after}, {"--before", before}} {
+		if bound.value != "" {
+			if _, err := storage.ParsePatternTime(bound.value); err != nil {
+				return fmt.Errorf("invalid %s %q: expected YYYY-MM-DD or RFC3339: %w", bound.flag, bound.value, err)
+			}
+		}
+	}
+	return nil
+}
+
 func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Config,
 	kind string, project string, allProjects bool, tag string,
 	limit, offset int, mode outputMode, minSupport int, minConfidence float64, pending bool, batch int,
@@ -180,6 +195,8 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 	opts := storage.AggregateOptions{
 		Project:     project,
 		Tag:         tag,
+		StartDate:   after,
+		EndDate:     before,
 		Limit:       limit,
 		Offset:      offset,
 		TrendWeekly: trend,
@@ -353,6 +370,8 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 			MinSupport: minSupport,
 			Project:    project,
 			Tag:        tag,
+			After:      after,
+			Before:     before,
 		}
 		results, err := db.AggregateTemplates(templateOpts)
 		if err != nil {
@@ -452,6 +471,8 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 			Tag:           tag,
 			Project:       project,
 			Origin:        models.MessageOrigin(origin),
+			After:         after,
+			Before:        before,
 			MinConfidence: minConfidence,
 			Limit:         limit,
 			Offset:        offset,

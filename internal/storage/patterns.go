@@ -9,8 +9,8 @@ import (
 type AggregateOptions struct {
 	Project     string // filter to single project; "" = all
 	Tag         string // filter by session_tags.tag
-	StartDate   string // inclusive RFC3339 lower bound; "" = unbounded
-	EndDate     string // exclusive RFC3339 upper bound; "" = unbounded
+	StartDate   string // inclusive lower bound (date or RFC3339); "" = unbounded
+	EndDate     string // exclusive upper bound (date or RFC3339); "" = unbounded
 	Limit       int    // result limit; 0 = no limit
 	Offset      int    // result offset
 	TrendWeekly bool   // enable week bucketing (commands/failures only)
