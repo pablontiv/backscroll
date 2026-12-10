@@ -514,7 +514,10 @@ case "${1:?expected attempt operation}" in
         cp "$ATTEMPT_DIR/diagnostics" "$ARTIFACTS/gate.log"
       fi
     else
-      [[ -f "$ATTEMPT_DIR/merged" ]] || { echo "Delivery has no recorded merge." >&2; exit 1; }
+      if [[ ! -f "$ATTEMPT_DIR/merged" ]]; then
+        echo 'Delivery infrastructure error: no recorded rejection or merge. Check skipped steps and missing outputs.' >&2
+        exit 1
+      fi
       rm -f "$RUN_STATE/stage" "$RUN_STATE/diagnostics"
     fi
     cp "$ARTIFACTS"/{gate.log,diff.md,qa.log,ci.log} "$ATTEMPT_DIR/"

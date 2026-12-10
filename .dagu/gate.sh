@@ -119,7 +119,7 @@ dagu_checks() {
   sbx agent-exp -- bash -eu -c '
     export DAGU_HOME="${TMPDIR:?}/dagu"
     export GIT_CONFIG_GLOBAL=/dev/null
-    for binary in bash git dagu pi go just jq python3; do command -v "$binary"; done
+    for binary in bash git dagu pi go just jq python3 flock; do command -v "$binary"; done
     check() {
       printf "==>"
       printf " %q" "$@"
@@ -136,6 +136,7 @@ dagu_checks() {
     cp .dagu/backscroll-attempt.test.yaml "$spec_dir/"
     check dagu test "$spec_dir/backscroll-attempt.yaml"
     rm -rf -- "$spec_dir"
+    check bash .dagu/freeze-dagu.test.sh
     check bash .dagu/attempt.test.sh
     check bash .dagu/pi-shim.test.sh
     check bash .dagu/pi-preflight.test.sh

@@ -150,6 +150,16 @@ bash "$script" verify | jq -e '.passed == false'
 [[ $(cat "$ATTEMPT_DIR/stage") == verify_qa ]]
 bash "$script" finish | jq -e '.outcome == "retry"'
 
+# Skipped QA without an upstream rejection is infrastructure, not a retry.
+export ATTEMPT_DIR="$tmp/skipped-qa"
+mkdir "$ATTEMPT_DIR"
+rm -- "$RUN_STATE/stage" "$RUN_STATE/diagnostics"
+rc=0
+bash "$script" finish >"$ATTEMPT_DIR/finish.json" 2>"$ATTEMPT_DIR/finish.log" || rc=$?
+[[ "$rc" == 1 && ! -s "$ATTEMPT_DIR/finish.json" && ! -e "$ATTEMPT_DIR/stage" ]]
+[[ ! -e "$RUN_STATE/stage" && ! -e "$RUN_STATE/diagnostics" ]]
+grep -Fq 'Delivery infrastructure error: no recorded rejection or merge.' "$ATTEMPT_DIR/finish.log"
+
 # Only mock the sandbox boundary. Run the actual supervisor and use real
 # sleeps inside the fixture scripts (the GitHub polling stub must not apply).
 export SANDBOX_PATH="${PATH#"$tmp/bin:"}"
