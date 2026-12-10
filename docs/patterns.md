@@ -25,7 +25,7 @@ backscroll patterns --kind commands|failures|templates|corrections|sequences
 ```
 
 Base flags for every kind: `--project` / `--all-projects`, `--tag`,
-`--limit` / `--offset`, `--json` / `--robot`. Corrections alone also accept
+`--after` / `--before`, `--limit` / `--offset`, `--json` / `--robot`. Corrections alone also accept
 `--origin human|assistant|system|automation|unknown`.
 
 ### Eligibility and date bounds
@@ -44,12 +44,17 @@ use its canonical path and ordinal. Unscoped flat counts retain unresolved
 satellites once, but they cannot prove project/tag/date eligibility. Trends
 exclude those undated events and report the exclusion count.
 
-Every API with temporal filters uses `[after, before)`: the lower bound is
-inclusive (`>=`) and the upper bound exclusive (`<`); NULL timestamps cannot
-satisfy date bounds. The patterns CLI advertises `--after` / `--before` only
-for sequences, accepting ISO 8601 date strings. Internal command/failure and
-template APIs also honor the same bounds; this does not add flags to other
-pattern kinds. Sequence date filtering selects eligible events before mining.
+All five kinds support `--after` and `--before`, including command and failure
+`--trend`. Either bound can be used alone. Use `YYYY-MM-DD` for midnight UTC or
+an RFC3339 timestamp with a time zone. Bounds compare instants in
+`[after, before)`: `--after` is inclusive (`>=`) and `--before` is exclusive
+(`<`). Missing or unparseable indexed timestamps cannot satisfy a bound, and
+malformed bounds fail before startup. Filtering happens before counting, weekly
+bucketing, or sequence mining, and before pagination.
+
+```bash
+backscroll patterns --kind commands --all-projects --after 2026-01-01 --before 2026-02-01
+```
 
 ### commands — what runs most
 
@@ -188,11 +193,8 @@ Correction detectors also receive one logical conversation at a time, during
 sync and stored-history backfill. Historical NULL-identity rows keep their
 source-path grouping.
 
-Sequence `--after`/`--before` select timestamped events before mining using
-`[after, before)`: the lower bound is inclusive (`>=`), the upper exclusive (`<`).
-Use ISO 8601 bounds; `YYYY-MM-DD` denotes the start of the UTC date. Unknown
-timestamps cannot satisfy a bound. The example includes January 1, 2026 but
-excludes January 1, 2027. These CLI date filters are for sequences only.
+The sequence example selects events before mining, including January 1, 2026
+but excluding January 1, 2027.
 
 ## Trends: what grows beats what is common
 

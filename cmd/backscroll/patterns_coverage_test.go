@@ -10,7 +10,7 @@ import (
 	"github.com/pablontiv/backscroll/internal/storage"
 )
 
-func TestPatternsHelpDescribesProjectScope(t *testing.T) {
+func TestPatternsHelpDescribesProjectScopeAndDateBounds(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	cmd := buildRootCmd(&stdout, &stderr)
 	cmd.SetArgs([]string{"patterns", "--help"})
@@ -20,9 +20,15 @@ func TestPatternsHelpDescribesProjectScope(t *testing.T) {
 	if stderr.Len() != 0 {
 		t.Fatalf("patterns --help stderr = %q, want empty", stderr.String())
 	}
-	want := "Query across all projects (default: project inferred from current working directory)"
-	if !strings.Contains(stdout.String(), want) {
-		t.Errorf("patterns --help missing %q:\n%s", want, stdout.String())
+	for _, want := range []string{
+		"Query across all projects (default: project inferred from current working directory)",
+		"Use --after and --before with any kind",
+		"Inclusive lower timestamp bound (YYYY-MM-DD in UTC or RFC3339)",
+		"Exclusive upper timestamp bound (YYYY-MM-DD in UTC or RFC3339)",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("patterns --help missing %q:\n%s", want, stdout.String())
+		}
 	}
 }
 

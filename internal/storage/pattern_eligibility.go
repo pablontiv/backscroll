@@ -1,5 +1,41 @@
 package storage
 
+import (
+	"database/sql/driver"
+	"time"
+
+	"modernc.org/sqlite"
+)
+
+// ParsePatternTime parses a date (midnight UTC) or an RFC3339 timestamp.
+func ParsePatternTime(value string) (time.Time, error) {
+	if len(value) == len(time.DateOnly) {
+		return time.Parse(time.DateOnly, value)
+	}
+	return time.Parse(time.RFC3339, value)
+}
+
+func init() {
+	// Indexed timestamps can carry offsets. Compare instants rather than text,
+	// without SQLite's date functions rounding fractional seconds.
+	sqlite.MustRegisterDeterministicScalarFunction("backscroll_pattern_time_compare", 2,
+		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			var stamps [2]time.Time
+			for i, arg := range args {
+				value, ok := arg.(string)
+				if !ok {
+					return nil, nil
+				}
+				stamp, err := ParsePatternTime(value)
+				if err != nil {
+					return nil, nil
+				}
+				stamps[i] = stamp
+			}
+			return int64(stamps[0].Compare(stamps[1])), nil
+		})
+}
+
 // patternItemID resolves a satellite to at most one indexed item, before scope
 // filters. Proven UUIDs never fall back to coordinates, even when their source
 // is unavailable. UUID-less satellites use coordinates only when unambiguous.
@@ -28,11 +64,11 @@ func patternEligibility(project, tag, after, before string) (string, []interface
 		args = append(args, tag)
 	}
 	if after != "" {
-		query += ` AND si.timestamp >= ?`
+		query += ` AND backscroll_pattern_time_compare(si.timestamp, ?) >= 0`
 		args = append(args, after)
 	}
 	if before != "" {
-		query += ` AND si.timestamp < ?`
+		query += ` AND backscroll_pattern_time_compare(si.timestamp, ?) < 0`
 		args = append(args, before)
 	}
 	return query, args

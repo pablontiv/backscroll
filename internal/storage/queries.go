@@ -570,8 +570,8 @@ type TemplateQueryOpts struct {
 	MinSupport int
 	Project    string
 	Tag        string // filter by session_tags.tag
-	After      string // inclusive RFC3339 lower bound
-	Before     string // exclusive RFC3339 upper bound
+	After      string // inclusive lower bound (date or RFC3339)
+	Before     string // exclusive upper bound (date or RFC3339)
 }
 
 // TemplateRow is a result from AggregateTemplates.
@@ -654,6 +654,8 @@ type CorrectionAggOpts struct {
 	Tag           string // filter eligible sessions before aggregation and pagination
 	Project       string
 	Origin        models.MessageOrigin
+	After         string // inclusive lower bound (date or RFC3339)
+	Before        string // exclusive upper bound (date or RFC3339)
 	MinConfidence float64
 	Limit         int
 	Offset        int
@@ -703,7 +705,7 @@ func (d *Database) AggregateCorrections(opts CorrectionAggOpts) ([]CorrectionCan
 	}
 
 	query += `WHERE si.source = 'session'`
-	filter, args := patternEligibility(opts.Project, opts.Tag, "", "")
+	filter, args := patternEligibility(opts.Project, opts.Tag, opts.After, opts.Before)
 	query += filter
 	if opts.PendingOnly {
 		query += ` AND a.id IS NULL`
@@ -814,8 +816,8 @@ func (d *Database) UpsertAnnotationWithOrdinal(itemUUID, sourcePath string, supp
 type LoadSequencesOpts struct {
 	Tag     string // filter eligible sessions before mining
 	Project string // if set, filter to this project
-	After   string // ISO 8601 date, inclusive lower bound (indexed timestamp >= After)
-	Before  string // ISO 8601 date, exclusive upper bound (indexed timestamp < Before)
+	After   string // inclusive lower bound (date or RFC3339)
+	Before  string // exclusive upper bound (date or RFC3339)
 	Limit   int    // ignored: paginate mined patterns, never the input corpus
 	Offset  int    // ignored: paginate mined patterns, never the input corpus
 }
