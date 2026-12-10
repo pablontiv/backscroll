@@ -55,6 +55,55 @@ func buildRecoverRootWithConfig(t *testing.T, stdout, stderr io.Writer, activePa
 	}, newStartupSyncService(), recovery.Execute)
 }
 
+func TestRecoverDryRunDiagnosticsReachCLIAndMCP(t *testing.T) {
+	active, cleanup := testEnv(t)
+	defer cleanup()
+	t.Setenv("BACKSCROLL_STARTUP_DIAGNOSTICS", "")
+	stranded := filepath.Join(t.TempDir(), "stranded.db")
+	const sharedUUID = "33333333-3333-4333-8333-333333333333"
+	createRecoverTestDB(t, active, []storage.IndexedMessage{
+		{UUID: sharedUUID, Role: "user", Text: "active payload", ContentType: "text"},
+	})
+	createRecoverTestDB(t, stranded, []storage.IndexedMessage{
+		{UUID: sharedUUID, Role: "user", Text: "different payload", ContentType: "text"},
+		{UUID: "short-id", Ordinal: 1, Role: "user", Text: "uninterpretable row", ContentType: "text"},
+	})
+	var stdout, stderr bytes.Buffer
+	if status := realMain(&stdout, &stderr, []string{"recover", "--from", stranded, "--dry-run"}); status != 1 || stdout.Len() != 0 {
+		t.Fatalf("recover exit = %d, stdout = %q, stderr = %q; want failure without a report", status, stdout.String(), stderr.String())
+	}
+
+	var mcpOut bytes.Buffer
+	root := buildRootCmd(&mcpOut, io.Discard)
+	args := fmt.Sprintf(`{"from":%q,"dry_run":true}`, stranded)
+	root.SetIn(strings.NewReader(mcpFrame("tools/call", "backscroll_recover", args) + "\n"))
+	if err := executeRoot(t.Context(), root, []string{"serve", "--stdio"}); err != nil {
+		t.Fatal(err)
+	}
+	result, ok := decodeMap(t, mcpOut.String())["result"].(map[string]any)
+	if !ok || result["isError"] != true || result["structuredContent"] != nil {
+		t.Fatalf("MCP dry-run = %s, want a tool error without a report", mcpOut.String())
+	}
+	content, ok := result["content"].([]any)
+	if !ok || len(content) != 1 {
+		t.Fatalf("MCP error content = %v, want one text block", result["content"])
+	}
+	block, ok := content[0].(map[string]any)
+	if !ok || block["type"] != "text" || block["text"] != strings.TrimSpace(stderr.String()) {
+		t.Fatalf("MCP error = %v, want CLI diagnostic text %q", block, stderr.String())
+	}
+	for _, want := range []string{
+		"uninterpretable_row: recovery input 1 row 1 has uninterpretable identity",
+		`invalid recovery UUID "short-id"`,
+		"recovery_conflict: recovery input 0 row 0 conflicts for uuid " + sharedUUID + " with 2 payload hashes",
+		"recovery_conflict: recovery input 1 row 0 conflicts for uuid " + sharedUUID + " with 2 payload hashes",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("dry-run error missing %q in %q", want, stderr.String())
+		}
+	}
+}
+
 func TestRecoverExecuteReceivesCommandContext(t *testing.T) {
 	cfg := &config.Config{DatabasePath: filepath.Join(t.TempDir(), "active.db")}
 	type contextKey string
