@@ -9,9 +9,9 @@ cases:
       status: succeeded
       steps:
         reserve: skipped
+        freeze_dagu: skipped
         fetch_base: skipped
         prepare_worktree: skipped
-        freeze_dagu: skipped
         implement: skipped
         escalate: skipped
         handler_on.exit: succeeded
@@ -28,15 +28,19 @@ cases:
     expect:
       status: succeeded
       steps:
-        prepare_worktree:
-          called_with:
-            env: {WORKTREE: /tmp/backscroll-test, WORKTREE_BRANCH: backscroll/test, BASE_COMMIT: fetched-sha}
-            run: {contains: 'delivery.sh" prepare'}
         freeze_dagu:
           status: succeeded
           called_with:
-            env: {WORKTREE: /tmp/backscroll-test}
-            run: {contains: 'source_dir="$WORKTREE/.dagu"'}
+            run: {contains: 'bash "$REPO_ROOT/.dagu/freeze-dagu.sh"'}
+        fetch_base:
+          status: succeeded
+          called_with:
+            env: {WORKTREE: /tmp/backscroll-test, WORKTREE_BRANCH: backscroll/test}
+            run: {contains: 'bash "$RUN_STATE/dagu/delivery.sh" fetch'}
+        prepare_worktree:
+          called_with:
+            env: {WORKTREE: /tmp/backscroll-test, WORKTREE_BRANCH: backscroll/test, BASE_COMMIT: fetched-sha}
+            run: {contains: 'bash "$RUN_STATE/dagu/delivery.sh" prepare'}
         implement:
           status: succeeded
           called_with:
@@ -100,7 +104,7 @@ cases:
           status: succeeded
           called_with:
             env: {ISSUE_NUM: "16"}
-            run: {contains: 'delivery.sh" escalate'}
+            run: {contains: 'bash "$RUN_STATE/dagu/delivery.sh" escalate'}
         handler_on.success: succeeded
         handler_on.exit: succeeded
 
@@ -129,8 +133,26 @@ cases:
     expect:
       status: failed
       steps:
+        freeze_dagu: succeeded
+        fetch_base: succeeded
         prepare_worktree: failed
-        freeze_dagu: aborted
+        implement: aborted
+        handler_on.failure: succeeded
+        handler_on.exit: succeeded
+
+  - name: failed freeze prevents fetching or preparing the checkout
+    mocks:
+      <<: *delivery_mocks
+      freeze_dagu:
+        results:
+          - exit_code: 1
+    expect:
+      status: failed
+      steps:
+        reserve: succeeded
+        freeze_dagu: failed
+        fetch_base: aborted
+        prepare_worktree: aborted
         implement: aborted
         handler_on.failure: succeeded
         handler_on.exit: succeeded

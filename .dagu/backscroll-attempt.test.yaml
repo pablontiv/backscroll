@@ -17,6 +17,7 @@ cases:
         experiment_triage: skipped
         resolve_experiment: succeeded
         qa: succeeded
+        verify_qa: succeeded
         deliver: succeeded
 
   - name: preflight defect gets one repair on the same implementation attempt
@@ -42,7 +43,6 @@ cases:
       <<: *experiment_pass
       sandbox_experiment: {outputs: {status: failed}}
       resolve_experiment: {outputs: {passed: "false"}}
-      verify_qa: {outputs: {passed: "false"}}
       finish: {outputs: {outcome: retry}}
     expect:
       status: succeeded
@@ -50,8 +50,25 @@ cases:
         experiment_triage: succeeded
         resolve_experiment: succeeded
         qa: skipped
+        verify_qa: skipped
         deliver: skipped
         finish: succeeded
+
+  - name: missing experiment resolution output skips QA and its verifier
+    mocks:
+      <<: *experiment_pass
+      resolve_experiment: {}
+      finish:
+        results:
+          - exit_code: 1
+    expect:
+      status: failed
+      steps:
+        resolve_experiment: succeeded
+        qa: skipped
+        verify_qa: skipped
+        deliver: skipped
+        finish: failed
 
   - name: unresolved repair aborts without requesting a new implementation attempt
     mocks:

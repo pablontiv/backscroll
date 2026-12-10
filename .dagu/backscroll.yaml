@@ -60,8 +60,13 @@ steps:
       - name: max_attempts
     run: bash "$REPO_ROOT/.dagu/delivery.sh" reserve
 
-  - id: fetch_base
+  - id: freeze_dagu
     depends: [reserve]
+    preconditions: *issue_selected
+    run: bash "$REPO_ROOT/.dagu/freeze-dagu.sh"
+
+  - id: fetch_base
+    depends: [freeze_dagu]
     preconditions: *issue_selected
     retry_policy: *network_retry
     env:
@@ -69,7 +74,7 @@ steps:
       - WORKTREE_BRANCH: ${steps.reserve.outputs.branch}
     outputs:
       - name: base_commit
-    run: bash "$REPO_ROOT/.dagu/delivery.sh" fetch
+    run: bash "$RUN_STATE/dagu/delivery.sh" fetch
 
   - id: prepare_worktree
     depends: [fetch_base]
@@ -78,18 +83,7 @@ steps:
       - WORKTREE: ${steps.reserve.outputs.path}
       - WORKTREE_BRANCH: ${steps.reserve.outputs.branch}
       - BASE_COMMIT: ${steps.fetch_base.outputs.base_commit}
-    run: bash "$REPO_ROOT/.dagu/delivery.sh" prepare
-
-  - id: freeze_dagu
-    depends: [prepare_worktree]
-    preconditions: *issue_selected
-    env:
-      - WORKTREE: ${steps.reserve.outputs.path}
-    run: |
-      set -euo pipefail
-      source_dir="$WORKTREE/.dagu"
-      mkdir -p "$RUN_STATE/dagu"
-      cp -r -- "$source_dir/bin" "$source_dir/roles" "$source_dir/"*.sh "$RUN_STATE/dagu/"
+    run: bash "$RUN_STATE/dagu/delivery.sh" prepare
 
   - id: render_issue
     depends: [prepare_worktree]
@@ -119,7 +113,7 @@ steps:
     stdout: {artifact: issue.txt}
 
   - id: implement
-    depends: [render_issue, freeze_dagu]
+    depends: [render_issue]
     preconditions: *issue_selected
     output: IMPLEMENT_RUN
     action: dag.run
@@ -176,12 +170,12 @@ handler_on:
       - REQUESTED_ISSUE: ${params.ISSUE}
       - RUN_ID: ${context.run.id}
       - FAILED_STEPS: |
-          select_issue:${select_issue.exit_code} reserve:${reserve.exit_code} fetch_base:${fetch_base.exit_code}
-          prepare_worktree:${prepare_worktree.exit_code} freeze_dagu:${freeze_dagu.exit_code} render_issue:${render_issue.exit_code}
+          select_issue:${select_issue.exit_code} reserve:${reserve.exit_code} freeze_dagu:${freeze_dagu.exit_code}
+          fetch_base:${fetch_base.exit_code} prepare_worktree:${prepare_worktree.exit_code} render_issue:${render_issue.exit_code}
           implement:${implement.exit_code} escalate:${escalate.exit_code}
     run: |
       delivery="$RUN_STATE/dagu/delivery.sh"
-      if [[ ! -f "$delivery" ]]; then
+      if [[ ! -d "$RUN_STATE/dagu" ]]; then
         delivery="$REPO_ROOT/.dagu/delivery.sh"
       fi
       bash "$delivery" infrastructure
@@ -190,7 +184,12 @@ handler_on:
     id: remove_worktree
     env:
       - RUN_ID: ${context.run.id}
-    run: bash "$REPO_ROOT/.dagu/delivery.sh" cleanup
+    run: |
+      delivery="$RUN_STATE/dagu/delivery.sh"
+      if [[ ! -d "$RUN_STATE/dagu" ]]; then
+        delivery="$REPO_ROOT/.dagu/delivery.sh"
+      fi
+      bash "$delivery" cleanup
 ---
 name: backscroll-attempt
 type: graph
@@ -355,7 +354,7 @@ steps:
   - id: qa
     continue_on: {skipped: true}
     depends: [resolve_experiment]
-    preconditions:
+    preconditions: &experiment_passed
       - condition: ${resolve_experiment.output.passed}
         expected: "true"
     action: harness.run
@@ -377,6 +376,7 @@ steps:
   - id: verify_qa
     continue_on: {skipped: true}
     depends: [qa]
+    preconditions: *experiment_passed
     env:
       - QA_STDOUT: ${context.paths.artifacts_dir}/qa.log
     run: bash "$DAGU_DIR/attempt.sh" verify
