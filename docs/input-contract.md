@@ -77,8 +77,8 @@ format = "claude"
 | `source` | string | Arbitrary semantic label stored in SQLite; absent/empty defaults to `session`. |
 | `active` | bool | Only active definitions participate in ingestion. Set it explicitly. |
 
-`source` is not the provider or decoder name. Claude, Pi, OMP, OpenCode, and Codex
-conversation inputs all use `source = "session"`.
+`source` is not the provider or decoder name. Claude, Pi, OMP, OpenCode, Codex,
+and Antigravity conversation inputs all use `source = "session"`.
 
 ### `inputs.discover`
 
@@ -96,8 +96,8 @@ outside the configured root.
 
 | Field | Type | Use |
 | --- | ---: | --- |
-| `format` | string | Registered decoder: `claude`, `pi`, `omp`, `opencode`, `codex`, `markdown_document`, or `markdown_sections`; absent/empty defaults to `claude`. |
-| `index_reasoning` | bool | Pi/OMP/Codex opt-in for readable reasoning blocks; false by default. |
+| `format` | string | Registered decoder: `claude`, `pi`, `omp`, `opencode`, `codex`, `antigravity`, `markdown_document`, or `markdown_sections`; absent/empty defaults to `claude`. |
+| `index_reasoning` | bool | Pi/OMP/Codex/Antigravity opt-in for readable reasoning blocks; false by default. |
 
 Include and exclude glob syntax is checked for every segment before discovery,
 even for missing roots or patterns that would match no files. Empty patterns are
@@ -161,6 +161,7 @@ The built-in readers map native records as follows:
 | `codex` | Supported message role `user` or `assistant` | `human` or `assistant` |
 | `codex` | Function/custom tool call or readable reasoning | `assistant` |
 | `codex` | Function/custom tool output | `automation` |
+| `antigravity` | `USER_INPUT` / `USER_EXPLICIT`; `PLANNER_RESPONSE` / `MODEL`; `GENERIC` / `MODEL` | `human`; `assistant` (including calls and opt-in thinking); `automation`, respectively |
 | `opencode` | Native message role `user` or `assistant` | `human` or `assistant`; other roles are `unknown` |
 | `opencode` | Tool input or explicit tool output | Input inherits the validated message origin; output is `automation` |
 | `markdown_document`, `markdown_sections` | Document text, headings, or frontmatter | Always `unknown` |
@@ -318,8 +319,8 @@ backscroll presets install --config-home "$config_home"
 This preserves existing manifests and writes missing presets under
 `$config_home/backscroll/inputs`. Confirm an existing active OMP definition before
 changing anything. Replacing it requires approval for that exact file; the
-`--overwrite` option refreshes all six shipped presets and requires approval for
-all six. The OMP definition is:
+`--overwrite` option refreshes all seven shipped presets and requires approval for
+all seven. The OMP definition is:
 
 ```toml
 version = 1
@@ -524,6 +525,52 @@ Limits (observed format boundary and RED/GREEN evidence: [Codex input evidence](
   no cross-path/session-ID deduplication. Fork/subagent histories are not specially
   filtered by Codex metadata; narrow discovery roots/excludes as needed.
 
+## Antigravity (AGY) sessions
+
+The active [`antigravity` preset](../inputs/antigravity.inputs.toml) searches
+`~/.t3/userdata/providers/antigravity` (T3 Code ACP profiles) and
+`~/.gemini/antigravity-cli` (standalone). It selects only
+`brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` below
+those roots. Discovery prunes provider data directories such as `steps`,
+`messages`, `log`, and `conversations`, and inside `brain` follows only the
+full-transcript route. Manifest includes, excludes, and symlink containment
+still apply. Compact `transcript.jsonl` and protobuf `conversations/*.db` are
+not ingestion inputs.
+
+The decoder keeps the first occurrence of a nonnegative `step_index`, uses the
+native RFC 3339 timestamp when valid, and indexes only these records:
+
+- `USER_INPUT` / `USER_EXPLICIT`: user prose. Exact paired harness tags
+  `t3_code_instructions`, `runtime_info`, `workspace_folders`,
+  `ADDITIONAL_METADATA`, and `USER_SETTINGS_CHANGE` are removed with their
+  contents. An enclosing `USER_REQUEST` or `user_request` pair is unwrapped;
+  other tag spellings, attributes, and unknown tags are not stripped.
+- `PLANNER_RESPONSE` / `MODEL`: assistant prose, typed `tool_calls[].args`
+  objects, and readable `thinking` only with `index_reasoning = true`.
+- `GENERIC` / `MODEL`: tool output. Inputs and outputs are capped at 4,000
+  runes each. Without native call IDs, outcome and output echo evidence require
+  an exact one-to-one run of consecutive `GENERIC` steps immediately after the
+  planner batch, with no interleaving or step-index gaps. For `run_command`,
+  `CommandLine` supplies the command head and the reader extracts exit codes
+  from the header before `Command output:` and before truncation. `ERROR`,
+  `INVALID`, or a nonzero exit code signals failure; only `DONE` with exit zero
+  signals success. `RUNNING`, `CANCELED`, and unsignalled outcomes stay unknown.
+
+Administrative records (including `SYSTEM_MESSAGE`, `CHECKPOINT`, and
+`ERROR_MESSAGE`), unknown records, media and token/model telemetry are skipped,
+with no raw JSON fallback for unsupported records.
+
+If a checkpointed `conversation_summaries.db` beside `brain` is inside the
+configured root, a unique summary row verifies the conversation directory's
+ID. The decoder uses that ID for `session_id` and
+`antigravity:<conversation-id>:step:<step_index>#<kind>[:<idx>]` identities.
+Only a local, absolute `file://` URI in `workspace_uris[0]` proves native cwd.
+Positive `nesting_depth` or a nonempty `parent_conversation_id` excludes the
+session. Without usable summary proof, newly indexed files are UUID-less
+snapshots, with no inferred cwd or subagent classification. See
+[AGY evidence and fixtures](research/antigravity-input-evidence.md) and
+[sync behavior](sync.md#antigravity-full-transcripts).
+
 ## Markdown document inputs
 
 Whole-document Markdown uses `markdown_document` and preserves every input byte
@@ -635,7 +682,7 @@ perennial append/reconciliation: insertion and reordering preserve anchors;
 mutation never replaces retained payload or proven session/project ownership.
 
 After native envelope selection, session prose uses collapsed whitespace across
-Claude, Pi, Codex, OMP, and OpenCode. Fenced code is classified before whitespace
+Claude, Pi, Codex, OMP, OpenCode, and Antigravity. Fenced code is classified before whitespace
 collapse. Each provider keeps its existing content removals and structural
 wrapper handling; OpenCode selects non-ignored native text parts and applies
 whitespace-only cleanup. Tool payload serialization and reasoning opt-in remain

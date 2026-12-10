@@ -74,6 +74,7 @@ func newDefaultAutoSyncRegistry() *readers.Registry {
 	reg.Register(&readers.PiReader{})
 	reg.Register(&readers.OMPReader{})
 	reg.Register(&readers.CodexReader{})
+	reg.Register(&readers.AntigravityReader{})
 	reg.Register(&readers.MarkdownDocumentReader{})
 	reg.Register(&readers.MarkdownSectionsReader{})
 	return reg
@@ -677,6 +678,20 @@ func (s *startupSyncService) syncWithProgress(ctx context.Context, cfg *config.C
 		if reader.Name() == "opencode" {
 			skippedOpenCodeMessages += pf.SkippedMessages
 		}
+		if reader.Name() == "antigravity" && len(pf.Records) > 0 && pf.Records[0].SessionID == "" {
+			// Do not mix fallback rows with a previously verified perennial
+			// session. Leave file progress unchanged so the append can retry.
+			verified, err := db.HasNativeSessionContext(ctx, ref)
+			if err != nil {
+				return fmt.Errorf("check session identity for %s: %w", ref, err)
+			}
+			if verified {
+				if diag {
+					report.finishPhase()
+				}
+				continue
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -690,8 +705,11 @@ func (s *startupSyncService) syncWithProgress(ctx context.Context, cfg *config.C
 		if ident.FromRegistry {
 			evidence = "registry"
 		}
-		if pf.Cwd != "" && (reader.Name() == "claude" || reader.Name() == "pi" || reader.Name() == "codex" || reader.Name() == "omp" || reader.Name() == "opencode") {
-			evidence = "native_cwd"
+		if pf.Cwd != "" {
+			switch reader.Name() {
+			case "claude", "pi", "codex", "omp", "opencode", "antigravity":
+				evidence = "native_cwd"
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err

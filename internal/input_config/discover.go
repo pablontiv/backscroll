@@ -21,6 +21,46 @@ func DiscoverFiles(cfg DiscoverConfig) ([]string, error) {
 
 // DiscoverFilesContext is DiscoverFiles with cancellation support while walking roots.
 func DiscoverFilesContext(ctx context.Context, cfg DiscoverConfig) ([]string, error) {
+	return discoverFiles(ctx, cfg, nil)
+}
+
+// DiscoverAntigravityTranscripts searches profile prefixes recursively, but
+// once it reaches brain it walks only the native full-transcript route.
+func DiscoverAntigravityTranscripts(ctx context.Context, cfg DiscoverConfig) ([]string, error) {
+	return discoverFiles(ctx, cfg, antigravityRoute)
+}
+
+// A route reports whether a relative path is eligible as a directory or file.
+type discoveryRoute func(root, rel string) (dir, file bool)
+
+func antigravityRoute(root, rel string) (bool, bool) {
+	if filepath.Base(root) == "brain" {
+		rel = filepath.Join("brain", rel)
+	}
+	segments := strings.Split(filepath.ToSlash(rel), "/")
+	for i, segment := range segments {
+		if segment == "brain" {
+			tail := segments[i+1:]
+			route := []string{"", ".system_generated", "logs", "transcript_full.jsonl"}
+			if len(tail) > len(route) {
+				return false, false
+			}
+			for j := 1; j < len(tail); j++ {
+				if tail[j] != route[j] {
+					return false, false
+				}
+			}
+			return len(tail) < len(route), len(tail) == len(route)
+		}
+		switch segment {
+		case "steps", "messages", "tasks", "chunks", "media", "log", "conversations", "mcp", "builtin", "cache":
+			return false, false
+		}
+	}
+	return true, false
+}
+
+func discoverFiles(ctx context.Context, cfg DiscoverConfig, route discoveryRoute) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -46,7 +86,7 @@ func DiscoverFilesContext(ctx context.Context, cfg DiscoverConfig) ([]string, er
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			matches, err := walkGlobContext(ctx, absRoot, pattern, cfg.Exclude, cfg.FollowSymlinks, seen)
+			matches, err := walkGlobContext(ctx, absRoot, pattern, cfg.Exclude, cfg.FollowSymlinks, seen, route)
 			if err != nil {
 				return nil, err
 			}
@@ -61,7 +101,7 @@ const (
 	maxDiscoveryEntries = 100_000
 )
 
-func walkGlobContext(ctx context.Context, root, pattern string, excludes []string, followSymlinks bool, seen map[string]struct{}) ([]string, error) {
+func walkGlobContext(ctx context.Context, root, pattern string, excludes []string, followSymlinks bool, seen map[string]struct{}, route discoveryRoute) ([]string, error) {
 	physicalRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil, nil
@@ -125,12 +165,30 @@ func walkGlobContext(ctx context.Context, root, pattern string, excludes []strin
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			aliasPath := filepath.Join(aliasDir, entry.Name())
+			allowDir, allowFile := true, true
+			if route != nil {
+				rel, err := filepath.Rel(root, aliasPath)
+				if err != nil {
+					return err
+				}
+				allowDir, allowFile = route(root, rel)
+				if !allowDir && !allowFile {
+					continue
+				}
+				if entry.Type()&fs.ModeSymlink == 0 {
+					if entry.IsDir() && !allowDir || !entry.IsDir() && !allowFile {
+						continue
+					}
+				} else if !followSymlinks {
+					continue
+				}
+			}
 			visitedEntries++
 			if visitedEntries > maxDiscoveryEntries {
 				return fmt.Errorf("discover %q: entry limit exceeds %d", root, maxDiscoveryEntries)
 			}
 
-			aliasPath := filepath.Join(aliasDir, entry.Name())
 			physicalPath := filepath.Join(physicalDir, entry.Name())
 			info, err := os.Lstat(physicalPath)
 			if err != nil {
@@ -153,7 +211,7 @@ func walkGlobContext(ctx context.Context, root, pattern string, excludes []strin
 			}
 
 			if info.IsDir() {
-				if directorySeen(info, ancestors) {
+				if !allowDir || directorySeen(info, ancestors) {
 					continue
 				}
 				nextAncestors := append(append([]fs.FileInfo(nil), ancestors...), info)
@@ -162,7 +220,7 @@ func walkGlobContext(ctx context.Context, root, pattern string, excludes []strin
 				}
 				continue
 			}
-			if info.Mode().IsRegular() {
+			if allowFile && info.Mode().IsRegular() {
 				if err := addMatch(aliasPath); err != nil {
 					return err
 				}

@@ -22,6 +22,7 @@ var presetNames = []string{
 	"decisions.inputs.toml",
 	"opencode.inputs.toml",
 	"codex.inputs.toml",
+	"antigravity.inputs.toml",
 }
 
 //go:embed assets/*.inputs.toml

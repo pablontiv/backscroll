@@ -8,6 +8,15 @@ import (
 	"github.com/pablontiv/backscroll/internal/directsearch"
 )
 
+// HasNativeSessionContext reports whether a source has retained session identity.
+func (d *Database) HasNativeSessionContext(ctx context.Context, path string) (bool, error) {
+	var exists bool
+	err := d.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM search_items WHERE source_path = ? AND session_id IS NOT NULL
+	)`, path).Scan(&exists)
+	return exists, err
+}
+
 type storedPathIdentity struct {
 	totalRows int
 	uuidRows  int

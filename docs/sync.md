@@ -319,7 +319,7 @@ The SQLite database is the perennial event store, not a disposable cache. When a
 
 ## Noise filtering
 
-Each dedicated reader owns provider-specific record inclusion, text cleanup, and tool extraction. Discovery exclusions in the manifest remove configured paths such as Claude subagent sessions; readers retain their existing provider removals, including system reminders, task notifications, local command metadata, and Codex structural wrappers. After native decoding and those removals, prose whitespace is collapsed consistently and fenced code is classified before collapse. OpenCode applies whitespace-only cleanup to its selected native text parts; epoch 3 replays available sources through the shared 200-path queue while preserving identified retained payloads and unavailable history. Tool payloads keep their serialization policy. Pi, OMP, and Codex reasoning is indexed only when its manifest sets `index_reasoning = true`.
+Each dedicated reader owns provider-specific record inclusion, text cleanup, and tool extraction. Discovery exclusions in the manifest remove configured paths such as Claude subagent sessions; readers retain their existing provider removals, including system reminders, task notifications, local command metadata, and Codex structural wrappers. After native decoding and those removals, prose whitespace is collapsed consistently and fenced code is classified before collapse. OpenCode applies whitespace-only cleanup to its selected native text parts; epoch 3 replays available sources through the shared 200-path queue while preserving identified retained payloads and unavailable history. Tool payloads keep their serialization policy. Pi, OMP, Codex, and Antigravity reasoning is indexed only when its manifest sets `index_reasoning = true`.
 
 ## Exit codes
 
@@ -344,6 +344,26 @@ remove perennial recall, and `rebuild` reconstructs FTS from SQLite. Raw call
 IDs pair even out-of-order results for native error/exit/interruption and search
 echo provenance before serialization. Unsupported/admin/private payloads are
 never serialized as fallback text. See the [OMP input contract](input-contract.md#complete-omp-example).
+
+## Antigravity full transcripts
+
+Antigravity startup discovery prunes provider artifact trees and indexes only
+native full logs. Incremental hashing covers transcript bytes; the optional
+profile summary is consulted on parse, not polled for metadata-only changes.
+It is read without changing the provider DB or its sidecars: unavailable,
+unreadable, or uncheckpointed summaries do not supply identity or cwd.
+Verified subagents are skipped. A previously UUID-less snapshot can become
+perennial on a subsequent parse with summary proof. If proof is temporarily
+unavailable for a previously verified session, startup defers the unverified
+reparse without advancing the file hash or duplicating the retained rows.
+
+Stable step identities preserve existing rows through appends and `rebuild`,
+even after transcript expiry. Batches that cannot be paired unambiguously
+supply neither outcomes nor paired output echo evidence. No schema migration or
+provider file modification is involved. T3 worktree cwd values map to a project
+through the usual [project registry](configuration.md#project-identity-registry)
+(including configured `worktree_patterns`), not profile or transcript paths.
+See [the decoder contract](input-contract.md#antigravity-agy-sessions).
 
 ## OpenCode native-session replay
 

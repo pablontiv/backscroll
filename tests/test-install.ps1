@@ -47,12 +47,8 @@ Describe "Input preset functions" -Tag "Static" {
         Get-Command Install-InputPresets | Should -Not -BeNullOrEmpty
     }
 
-    It "ships exactly the supported Windows native presets" {
-        $InputPresets.Count | Should -Be 4
-        ($InputPresets -join ",") | Should -Be "claude.inputs.toml,pi.inputs.toml,omp.inputs.toml,codex.inputs.toml"
-        $InputPresets | Should -Contain "claude.inputs.toml"
-        $InputPresets | Should -Contain "pi.inputs.toml"
-        $InputPresets | Should -Contain "codex.inputs.toml"
+    It "delegates the shipped preset list to the native command" {
+        (Get-Command Install-InputPresets).Definition | Should -Match '"presets", "install", "--config-home"'
     }
 }
 

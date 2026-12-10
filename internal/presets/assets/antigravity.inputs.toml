@@ -1,0 +1,15 @@
+version = 1
+
+[[inputs]]
+id = "antigravity"
+source = "session"
+active = true
+
+[inputs.discover]
+roots = ["~/.t3/userdata/providers/antigravity", "~/.gemini/antigravity-cli"]
+include = ["**/brain/*/.system_generated/logs/transcript_full.jsonl"]
+follow_symlinks = false
+
+[inputs.decode]
+format = "antigravity"
+index_reasoning = false
