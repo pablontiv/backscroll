@@ -20,16 +20,20 @@ import (
 
 const defaultMCPTokenEnv = "BACKSCROLL_MCP_TOKEN"
 
-func newServeCmd(stdout, stderr io.Writer, policy startupPolicyFunc) *cobra.Command {
+func newServeCmd(stdout, stderr io.Writer, policy startupPolicyFunc, coordinator *startupCoordinator) *cobra.Command {
 	var stdio, allowNonLoopback bool
+	var taskTTL time.Duration
 	var listen, tokenEnv, token, network string
 	cmd := &cobra.Command{
 		Use:          "serve",
-		Short:        "Serve read-only Backscroll tools over stateless MCP",
+		Short:        "Serve Backscroll queries and sync tasks over stateless MCP",
 		SilenceUsage: true,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.NoArgs(cmd, args); err != nil {
 				return err
+			}
+			if taskTTL < time.Millisecond {
+				return fmt.Errorf("--task-ttl must be at least 1ms")
 			}
 			if stdio {
 				for _, flag := range []string{"listen", "allow-non-loopback", "token-env"} {
@@ -45,7 +49,9 @@ func newServeCmd(stdout, stderr io.Writer, policy startupPolicyFunc) *cobra.Comm
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			progress := &mcpProgressWriter{out: stderr}
-			server := mcp.New(version, mcpCatalog(policy, progress))
+			tasks := newMCPTaskService(cmd.Context(), coordinator, progress, taskTTL)
+			defer tasks.close()
+			server := mcp.NewWithTasks(version, mcpCatalog(policy, progress), tasks)
 			if stdio {
 				err := server.Stdio(cmd.Context(), cmd.InOrStdin(), stdout)
 				if errors.Is(err, context.Canceled) && cmd.Context().Err() == context.Canceled {
@@ -56,6 +62,7 @@ func newServeCmd(stdout, stderr io.Writer, policy startupPolicyFunc) *cobra.Comm
 			return listenMCP(cmd.Context(), stderr, network, listen, server.HTTP(token))
 		},
 	}
+	cmd.Flags().DurationVar(&taskTTL, "task-ttl", defaultTaskTTL, "Lifetime of MCP sync task handles (at least 1ms)")
 	cmd.Flags().BoolVar(&stdio, "stdio", false, "Exchange newline-delimited MCP frames on stdin and stdout")
 	cmd.Flags().StringVar(&listen, "listen", "127.0.0.1:0", "HTTP listening IP:port (0 selects a free port)")
 	cmd.Flags().BoolVar(&allowNonLoopback, "allow-non-loopback", false, "Permit non-loopback HTTP binding (requires a bearer token)")

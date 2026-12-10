@@ -1,0 +1,342 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"sync"
+	"time"
+
+	"github.com/pablontiv/backscroll/internal/compat"
+	"github.com/pablontiv/backscroll/internal/config"
+	"github.com/pablontiv/backscroll/internal/input_config"
+	"github.com/pablontiv/backscroll/internal/mcp"
+	"github.com/pablontiv/backscroll/internal/storage"
+)
+
+const (
+	defaultTaskTTL  = time.Hour
+	inlineSyncLimit = 30 * time.Second
+)
+
+var errTaskCancelled = errors.New("sync task cancelled by client")
+
+type mcpTaskService struct {
+	coordinator *startupCoordinator
+	progress    io.Writer
+	ttl         time.Duration
+	ctx         context.Context
+	stop        context.CancelFunc
+	launch      sync.Mutex // protects publication versus server shutdown (not sync ownership)
+	workers     sync.WaitGroup
+}
+
+func newMCPTaskService(ctx context.Context, c *startupCoordinator, progress io.Writer, ttl time.Duration) *mcpTaskService {
+	ctx, stop := context.WithCancel(ctx)
+	return &mcpTaskService{coordinator: c, progress: progress, ttl: ttl, ctx: ctx, stop: stop}
+}
+
+func (s *mcpTaskService) close() {
+	s.launch.Lock()
+	s.stop()
+	s.launch.Unlock()
+	s.workers.Wait()
+}
+
+func syncPayload(files int) map[string]any {
+	return map[string]any{"sync_status": "completed", "files_indexed": files}
+}
+
+func (s *mcpTaskService) Sync(ctx context.Context) (_ map[string]any, retErr error) {
+	ctx, cancel := context.WithTimeout(ctx, inlineSyncLimit)
+	defer cancel()
+	files := 0
+	ctx = withSyncProgress(ctx, func(phase string, count int) error {
+		if phase == "commit" {
+			files = count
+		}
+		return nil
+	})
+	result := s.coordinator.defaultStartupPolicy(ctx, s.progress, startupMutation)
+	defer func() { retErr = result.release(retErr) }()
+	if result.Failure != nil {
+		return nil, result.Failure
+	}
+	return syncPayload(files), nil
+}
+
+func (s *mcpTaskService) Start(ctx context.Context) (mcp.Task, error) {
+	checked := s.coordinator.preflight(ctx)
+	if checked.Failure != nil {
+		return mcp.Task{}, checked.Failure
+	}
+	cfg := checked.Config
+
+	// A competing owner may have the lock but not yet have published its
+	// handle. Retry the lock/committed read pair until it publishes or releases.
+	wait, stop := context.WithTimeout(ctx, s.coordinator.mutationWait)
+	defer stop()
+	for wait.Err() == nil {
+		lease, acquired, err := s.coordinator.tryAcquire(cfg.DatabasePath)
+		if err != nil {
+			return mcp.Task{}, err
+		}
+		if acquired {
+			return s.publish(ctx, checked, lease)
+		}
+		task, err := readSyncTask(wait, cfg.DatabasePath, "")
+		if err == nil && task.Status == "working" && time.Now().Before(task.ExpiresAt) {
+			return wireTask(task), nil
+		}
+		if err != nil && !errors.Is(err, mcp.ErrTaskNotFound) && wait.Err() == nil {
+			return mcp.Task{}, err
+		}
+		select {
+		case <-wait.Done():
+		case <-time.After(startupLockRetry):
+		}
+	}
+	return mcp.Task{}, syncInProgressFailure("startup sync remains active; retry the request", wait.Err())
+}
+
+func (s *mcpTaskService) publish(ctx context.Context, checked startupResult, lease startupLease) (_ mcp.Task, retErr error) {
+	db, err := s.openOwned(ctx, checked.Config)
+	transferred := false
+	defer func() {
+		if !transferred {
+			retErr = errors.Join(closeIndexDB(db, retErr), lease.Release())
+		}
+	}()
+	if err != nil {
+		return mcp.Task{}, err
+	}
+	if err := reconcileSyncTasks(ctx, db); err != nil {
+		return mcp.Task{}, err
+	}
+
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return mcp.Task{}, err
+	}
+	s.launch.Lock()
+	defer s.launch.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		return mcp.Task{}, err
+	}
+	task, err := db.CreateSyncTask(ctx, hex.EncodeToString(id[:]), time.Now(), s.ttl)
+	if err != nil {
+		return mcp.Task{}, err
+	}
+	// The same lease covers publication, index work and terminal persistence.
+	// Do not carry request cancellation (or request metadata) into the worker.
+	transferred = true
+	s.workers.Go(func() {
+		defer func() {
+			if err := errors.Join(db.Close(), lease.Release()); err != nil {
+				_, _ = fmt.Fprintf(s.progress, "warning: sync task %s cleanup: %v\n", task.ID, err)
+			}
+		}()
+		s.run(task, db, checked)
+	})
+	return wireTask(task), nil
+}
+
+func (s *mcpTaskService) openOwned(ctx context.Context, cfg *config.Config) (*storage.Database, error) {
+	db, diag, err := s.coordinator.prepareIndex(ctx, cfg, indexMutation)
+	if diag != nil {
+		return db, indexDiagnosticError{diagnostic: *diag, cause: err}
+	}
+	return db, err
+}
+
+func reconcileSyncTasks(ctx context.Context, db *storage.Database) error {
+	task, err := db.LookupSyncTask(ctx, "")
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if task.Status == "working" {
+		// Only the OS lock owner can do this: a live worker always retains it.
+		if err := db.FinishSyncTask(ctx, task.ID, "failed", nil, taskError("sync_interrupted", "sync owner exited before finalizing the task")); err != nil {
+			return err
+		}
+	}
+	return db.PruneSyncTasks(ctx, time.Now())
+}
+
+func (s *mcpTaskService) run(task storage.SyncTask, db *storage.Database, checked startupResult) {
+	ctx, expire := context.WithDeadline(s.ctx, task.ExpiresAt)
+	defer expire()
+	jobCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	checkSignal := func() {
+		requested, err := db.SyncTaskCancelRequested(task.ID)
+		if err != nil {
+			cancel(err)
+		} else if requested {
+			cancel(errTaskCancelled)
+		}
+	}
+	// The watcher can interrupt a busy SQLite transaction without contending
+	// for its writer lock. Join it before finalizing/releasing ownership.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for jobCtx.Err() == nil {
+			checkSignal()
+			select {
+			case <-jobCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
+	ctx = context.WithValue(jobCtx, inputSnapshotKey{}, checked.inputs)
+	phase, files, last := "discovery", 0, time.Now()
+	ctx = withSyncProgress(ctx, func(next string, count int) error {
+		if next == phase && time.Since(last) < 250*time.Millisecond {
+			return nil
+		}
+		phase, files, last = next, count, time.Now()
+		return db.UpdateSyncTaskProgress(jobCtx, task.ID, phase, files)
+	})
+	checkSignal()
+	err := s.coordinator.syncService.sync(ctx, checked.Config, s.progress, startupPhaseTiming{})
+	cause := context.Cause(ctx)
+	cancel(nil)
+	<-done
+
+	status := "failed"
+	var result, failure []byte
+	switch {
+	case err == nil: // Late cancellation cannot undo a successfully finished sync.
+		status = "completed"
+		result, _ = json.Marshal(syncPayload(files))
+	case errors.Is(cause, errTaskCancelled):
+		status, failure = "cancelled", taskError("cancelled", cause.Error())
+	case s.ctx.Err() != nil:
+		failure = taskError("sync_interrupted", "server shut down during synchronization")
+	case errors.Is(cause, context.DeadlineExceeded):
+		failure = taskError("sync_expired", "task expired during synchronization")
+	default:
+		failure = taskError("sync_failed", errors.Join(err, cause).Error())
+	}
+	finish, stop := context.WithTimeout(context.Background(), defaultStartupMutationWait)
+	defer stop()
+	if err := db.FinishSyncTask(finish, task.ID, status, result, failure); err != nil {
+		_, _ = fmt.Fprintf(s.progress, "warning: finalize sync task %s: %v\n", task.ID, err)
+	}
+}
+
+func taskError(code, message string) []byte {
+	data, _ := json.Marshal(map[string]string{"code": code, "message": message})
+	return data
+}
+
+func wireTask(t storage.SyncTask) mcp.Task {
+	return mcp.Task{ID: t.ID, Status: t.Status, Phase: t.Phase, Progress: t.Progress, Result: t.Result, Error: t.Error, ExpiresAt: t.ExpiresAt}
+}
+
+func (s *mcpTaskService) Get(ctx context.Context, id string, cancel bool) (_ mcp.Task, retErr error) {
+	// Loading just the config allows polling even if inputs have been removed
+	// or an active manifest has since become invalid.
+	inputsDir, err := input_config.InputsDir()
+	if err != nil {
+		return mcp.Task{}, err
+	}
+	cfg, err := config.LoadValidated(inputsDir)
+	if err != nil {
+		return mcp.Task{}, err
+	}
+	db, err := storage.OpenReadOnlyContext(ctx, cfg.DatabasePath)
+	if err != nil {
+		return mcp.Task{}, taskLookupError(err)
+	}
+	defer func() { retErr = closeIndexDB(db, retErr) }()
+	task, err := db.LookupSyncTask(ctx, id)
+	if err != nil {
+		return mcp.Task{}, taskLookupError(err)
+	}
+	expired := !time.Now().Before(task.ExpiresAt)
+	if !expired && task.Status != "working" {
+		return wireTask(task), nil
+	}
+
+	lease, acquired, err := s.coordinator.tryAcquire(cfg.DatabasePath)
+	if err != nil {
+		return mcp.Task{}, err
+	}
+	signalled := false
+	if acquired {
+		defer func() { retErr = errors.Join(retErr, lease.Release()) }()
+		writable, err := s.openOwned(ctx, cfg)
+		if writable != nil {
+			defer func() { retErr = closeIndexDB(writable, retErr) }()
+		}
+		if err != nil {
+			return mcp.Task{}, err
+		}
+		if err := reconcileSyncTasks(ctx, writable); err != nil {
+			return mcp.Task{}, err
+		}
+	} else if cancel && !expired {
+		if err := db.SignalSyncTaskCancel(task.ID); err != nil {
+			return mcp.Task{}, err
+		}
+		signalled = true
+	}
+	// Refresh so an overlapping worker completion is visible, and enforce
+	// expiry even if another owner currently prevents lazy pruning.
+	task, err = db.LookupSyncTask(ctx, id)
+	if signalled && (errors.Is(err, sql.ErrNoRows) || (err == nil && task.Status != "working")) {
+		// The cancellation request may have raced finalization and pruning.
+		// No owner can need a signal for a terminal or missing task.
+		if cleanupErr := db.RemoveSyncTaskSignal(id); cleanupErr != nil {
+			_, _ = fmt.Fprintf(s.progress, "warning: clean sync task signal %s: %v\n", id, cleanupErr)
+		}
+	}
+	if err != nil {
+		return mcp.Task{}, taskLookupError(err)
+	}
+	if !time.Now().Before(task.ExpiresAt) {
+		return mcp.Task{}, mcp.ErrTaskNotFound
+	}
+	return wireTask(task), nil
+}
+
+func readSyncTask(ctx context.Context, path, id string) (_ storage.SyncTask, retErr error) {
+	db, err := storage.OpenReadOnlyContext(ctx, path)
+	if err != nil {
+		return storage.SyncTask{}, taskLookupError(err)
+	}
+	defer func() { retErr = closeIndexDB(db, retErr) }()
+	task, err := db.LookupSyncTask(ctx, id)
+	return task, taskLookupError(err)
+}
+
+func taskLookupError(err error) error {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, sql.ErrNoRows) {
+		return mcp.ErrTaskNotFound
+	}
+	return err
+}
+
+type mcpSnapshotContextKey struct{}
+
+const syncCancelled compat.Code = "sync_cancelled"
+
+func mcpSyncWasCancelled(ctx context.Context, path string) bool {
+	if ctx.Value(mcpSnapshotContextKey{}) != true {
+		return false
+	}
+	task, err := readSyncTask(ctx, path, "")
+	return err == nil && task.Status == "cancelled" && time.Now().Before(task.ExpiresAt)
+}

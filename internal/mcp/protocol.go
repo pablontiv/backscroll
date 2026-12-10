@@ -39,6 +39,7 @@ type toolDefinition struct {
 type Server struct {
 	version string
 	tools   []toolDefinition
+	tasks   TaskService
 }
 
 // New constructs a server. Tool definitions (including their schemas) must
@@ -171,8 +172,13 @@ func (s *Server) dispatch(ctx context.Context, frame []byte, headers http.Header
 		r.Error.Data = map[string]any{"requested": requested, "supported": []string{ProtocolVersion}}
 		return r
 	}
-	if caps, err := Object(meta[capabilitiesKey]); caps == nil || err != nil {
+	caps, err := Object(meta[capabilitiesKey])
+	if caps == nil || err != nil {
 		return r.fail(-32602, "Invalid or missing clientCapabilities in request _meta: expected an object")
+	}
+	negotiated, err := taskCapability(caps)
+	if err != nil {
+		return r.fail(-32602, "Invalid client extension capabilities: "+err.Error())
 	}
 	result := map[string]any{
 		"resultType": "complete", "_meta": map[string]any{serverInfoKey: map[string]string{"name": "backscroll", "version": s.version}},
@@ -180,7 +186,11 @@ func (s *Server) dispatch(ctx context.Context, frame []byte, headers http.Header
 	switch method {
 	case "server/discover":
 		result["supportedVersions"] = []string{ProtocolVersion}
-		result["capabilities"] = map[string]any{"tools": map[string]bool{"listChanged": false}}
+		capabilities := map[string]any{"tools": map[string]bool{"listChanged": false}}
+		if s.tasks != nil {
+			capabilities["extensions"] = map[string]any{TasksExtension: struct{}{}}
+		}
+		result["capabilities"] = capabilities
 		result["ttlMs"], result["cacheScope"] = catalogTTL, "private"
 	case "ping":
 	case "tools/list":
@@ -194,6 +204,9 @@ func (s *Server) dispatch(ctx context.Context, frame []byte, headers http.Header
 		if args != nil && args[0] != '{' {
 			return r.fail(-32602, "Invalid params: arguments must be an object")
 		}
+		if s.tasks != nil && name == "backscroll_sync" {
+			return s.syncTool(ctx, r, args, negotiated, result)
+		}
 		for _, tool := range s.tools {
 			if tool.Name == name {
 				callTool(ctx, tool, args, result)
@@ -202,6 +215,11 @@ func (s *Server) dispatch(ctx context.Context, frame []byte, headers http.Header
 			}
 		}
 		return r.fail(-32602, "Unknown or missing tool name")
+	case "tasks/get", "tasks/cancel":
+		if s.tasks != nil {
+			return s.taskMethod(ctx, r, params, negotiated, method == "tasks/cancel", result)
+		}
+		fallthrough
 	default:
 		return r.fail(-32601, "Method not found; supported MCP revision: "+ProtocolVersion)
 	}
@@ -211,6 +229,10 @@ func (s *Server) dispatch(ctx context.Context, frame []byte, headers http.Header
 
 func callTool(ctx context.Context, tool toolDefinition, args json.RawMessage, result map[string]any) {
 	structured, err := tool.Call(ctx, args)
+	setToolResult(structured, err, result)
+}
+
+func setToolResult(structured map[string]any, err error, result map[string]any) {
 	var text string
 	if err == nil {
 		var encoded []byte

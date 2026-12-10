@@ -265,7 +265,7 @@ func statusTool(struct{}) (mcpQuery, error) {
 func runMCPQuery(ctx context.Context, policy startupPolicyFunc, stderr io.Writer, query mcpQuery) (payload map[string]any, retErr error) {
 	// Exactly the same preflight, canonical lock and committed WAL handoff as
 	// a CLI snapshot-read invocation. No startup work for protocol discovery.
-	startup := policy(ctx, stderr, startupSnapshotRead)
+	startup := policy(context.WithValue(ctx, mcpSnapshotContextKey{}, true), stderr, startupSnapshotRead)
 	defer func() { retErr = startup.release(retErr) }()
 	if startup.Failure != nil {
 		return nil, startup.Failure
@@ -286,10 +286,12 @@ func runMCPQuery(ctx context.Context, policy startupPolicyFunc, stderr io.Writer
 	if err != nil {
 		return nil, err
 	}
-	snapshot := startup.Warning != nil && startup.Warning.Code == compat.CodeSyncInProgress
-	status := "completed"
-	if snapshot {
-		status = "sync_in_progress"
+	status, snapshot := "completed", false
+	if startup.Warning != nil {
+		switch startup.Warning.Code {
+		case compat.CodeSyncInProgress, syncCancelled:
+			status, snapshot = string(startup.Warning.Code), true
+		}
 	}
 	payload["snapshot_read"], payload["sync_status"] = snapshot, status
 	return payload, nil

@@ -27,10 +27,11 @@ func newDatabaseMigrations() []migrationApplier {
 		applyV13, applyV14, applyV15, applyV16,
 		applyV17, applyV18, applyV19, applyV20,
 		applyV21,
+		applyV22,
 	}
 }
 
-// schema objects and migration records from V1 through V21 are committed as a
+// schema objects and migration records from V1 through V22 are committed as a
 // single unit. Existing databases still migrate through OpenCompatible.
 func (d *Database) setupNewDatabaseSchema(ctx context.Context, migrations []migrationApplier) (err error) {
 	tx, err := d.db.BeginTx(ctx, nil)

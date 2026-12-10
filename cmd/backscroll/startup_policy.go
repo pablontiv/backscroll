@@ -138,6 +138,17 @@ func (c *startupCoordinator) defaultStartupPolicy(ctx context.Context, progress 
 			}
 		}()
 	}
+	checked := c.preflight(ctx)
+	if checked.Failure != nil {
+		return checked
+	}
+	ctx = context.WithValue(ctx, inputSnapshotKey{}, checked.inputs)
+	result = c.coordinate(ctx, checked.Config, progress, class)
+	result.inputs = checked.inputs
+	return result
+}
+
+func (c *startupCoordinator) preflight(ctx context.Context) startupResult {
 	if err := ctx.Err(); err != nil {
 		return startupResult{Failure: &startupFailure{Stage: startupStageInputDir, Cause: err, Diagnostic: compat.Diagnostic{Code: compat.CodeMigrationFailed, Summary: err.Error()}}}
 	}
@@ -166,10 +177,7 @@ func (c *startupCoordinator) defaultStartupPolicy(ctx context.Context, progress 
 	if err := ctx.Err(); err != nil {
 		return startupResult{Config: cfg, Failure: &startupFailure{Stage: startupStageActiveManifest, Cause: err, Diagnostic: compat.Diagnostic{Code: compat.CodeMigrationFailed, Summary: err.Error()}}}
 	}
-	ctx = context.WithValue(ctx, inputSnapshotKey{}, snapshot)
-	result = c.coordinate(ctx, cfg, progress, class)
-	result.inputs = snapshot
-	return result
+	return startupResult{Config: cfg, inputs: snapshot}
 }
 
 func validateCommandBeforeStartup(cmd *cobra.Command, args []string, positional cobra.PositionalArgs, semantic func() error) error {
@@ -294,7 +302,7 @@ query merges both by rank position (RRF).`,
 	registerStartupCommand(root, startupRemediation, newRecoverCmd(stdout, stderr, syncService, execute))
 	registerStartupCommand(root, startupBypass, newSkillCmd(stdout))
 	registerStartupCommand(root, startupBypass, newPresetsCmd(stdout))
-	registerStartupCommand(root, startupRequestRead, newServeCmd(stdout, stderr, policy))
+	registerStartupCommand(root, startupRequestRead, newServeCmd(stdout, stderr, policy, newStartupCoordinatorWithSyncService(syncService)))
 
 	return root
 }

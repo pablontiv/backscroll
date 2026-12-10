@@ -69,7 +69,7 @@ func TestEveryCatalogFixtureReachesCurrentSemanticHead(t *testing.T) {
 		"v4.sql", "v5-with-source-metadata.sql", "v5-without-source-metadata.sql",
 		"v6.sql", "v7.sql", "v8.sql", "v9.sql", "v10.sql", "v11.sql", "v12.sql",
 		"v13.sql", "v13-legacy-existing-schema-migrations.sql",
-		"v13-legacy-alter-built.sql", "v13-development-alter-built.sql", "v14.sql", "v15.sql", "v16.sql", "v17.sql", "v18.sql", "v19.sql", "v20.sql", "v21.sql",
+		"v13-legacy-alter-built.sql", "v13-development-alter-built.sql", "v14.sql", "v15.sql", "v16.sql", "v17.sql", "v18.sql", "v19.sql", "v20.sql", "v21.sql", "v22.sql",
 	}
 	for _, name := range required {
 		if !seen[name] {
@@ -928,6 +928,7 @@ func TestLockedMigrationPlanFromEmptySchemaCreatesCurrentShape(t *testing.T) {
 		{Version: 19, Name: "V19 native tool call identity"},
 		{Version: 20, Name: "V20 native session identity"},
 		{Version: 21, Name: "V21 incremental FTS maintenance"},
+		{Version: 22, Name: "V22 MCP sync tasks"},
 	}
 	if err := applyMigrationPlanForTest(ctx, db, plan); err != nil {
 		t.Fatalf("apply full plan: %v", err)
@@ -2146,6 +2147,7 @@ func authoritativeCurrentMigrationRows() []storageMigrationRow {
 		{Version: 19, Name: "V19 native tool call identity", Checksum: "b4272408f1d908ec5cce6f18b87af6b9ada909c337455d2da1c651e6e4f2efea"},
 		{Version: 20, Name: "V20 native session identity", Checksum: "441a23ed3bc6d1ca9366e54ee011ca1a33f0e2e8c1fee1dbdeefba844ffa57aa"},
 		{Version: 21, Name: "V21 incremental FTS maintenance", Checksum: "e48f2723c248182d0d4d532976b9b6c195b3a006d7a1fd8b284eb89e257c9ede"},
+		{Version: 22, Name: "V22 MCP sync tasks", Checksum: "d2e720dcee876c55825e448e7190a0401b52f0a5f7268acb45ef0cb1ec38e19c"},
 	}
 }
 

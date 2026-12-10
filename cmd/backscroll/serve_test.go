@@ -71,7 +71,10 @@ func mcpResult(t *testing.T, body string) (map[string]any, bool, string) {
 }
 
 func TestServeValidationAndDiscoveryWithoutIndex(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "db")
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "db")
+	t.Setenv("HOME", home)
+	t.Setenv("BACKSCROLL_CONFIG_DIR", home)
 	t.Setenv("BACKSCROLL_DATABASE_PATH", dbPath)
 	t.Setenv(defaultMCPTokenEnv, "")
 	t.Setenv("MCP_TEST_TOKEN", "example-token")
@@ -83,6 +86,9 @@ func TestServeValidationAndDiscoveryWithoutIndex(t *testing.T) {
 		{[]string{"--stdio", "--listen=127.0.0.1:0"}, "HTTP-only"},
 		{[]string{"--stdio", "--token-env=MCP_TEST_TOKEN"}, "HTTP-only"},
 		{[]string{"--stdio", "--allow-non-loopback"}, "HTTP-only"},
+		{[]string{"--stdio", "--task-ttl=0s"}, "at least 1ms"},
+		{[]string{"--stdio", "--task-ttl=500us"}, "at least 1ms"},
+		{[]string{"--stdio", "--task-ttl=soon"}, "invalid argument"},
 		{[]string{"--listen=0.0.0.0:0"}, "non-loopback"},
 		{[]string{"--listen=0.0.0.0:0", "--allow-non-loopback"}, "bearer token"},
 		{[]string{"--allow-non-loopback"}, "bearer token"},
@@ -132,20 +138,24 @@ func TestServeValidationAndDiscoveryWithoutIndex(t *testing.T) {
 	for _, tc := range invalid {
 		fmt.Fprintln(&in, mcpFrame("tools/call", "backscroll_"+tc.tool, tc.args))
 	}
+	fmt.Fprintln(&in, mcpFrame("tools/call", "backscroll_sync", `{"async_only":true}`))
+	fmt.Fprintln(&in, `{"jsonrpc":"2.0","id":43,"method":"tasks/get","params":{"taskId":"missing","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}}}}`)
 	if err := executeRoot(t.Context(), root, []string{"serve", "--stdio"}); err != nil {
 		t.Fatal(err)
 	}
 	frames := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(frames) != 2+len(invalid) || !strings.Contains(frames[0], `"supportedVersions":["2026-07-28"]`) {
+	if len(frames) != 4+len(invalid) || !strings.Contains(frames[0], `"supportedVersions":["2026-07-28"]`) {
 		t.Fatalf("wrong discovery output: %s", &out)
 	}
 	tools := decodeMap(t, frames[1])["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 5 {
+	if len(tools) != 6 || !strings.Contains(frames[0], `"io.modelcontextprotocol/tasks":{}`) {
 		t.Fatalf("catalog count=%d", len(tools))
 	}
 	for _, tool := range tools {
-		a := tool.(map[string]any)["annotations"].(map[string]any)
-		if a["readOnlyHint"] != true || a["idempotentHint"] != true || a["openWorldHint"] != false {
+		definition := tool.(map[string]any)
+		a := definition["annotations"].(map[string]any)
+		readOnly := definition["name"] != "backscroll_sync"
+		if a["readOnlyHint"] != readOnly || a["idempotentHint"] != readOnly || a["openWorldHint"] != false {
 			t.Fatalf("annotations: %v", a)
 		}
 	}
@@ -154,6 +164,10 @@ func TestServeValidationAndDiscoveryWithoutIndex(t *testing.T) {
 		if !isErr || payload != nil || !strings.Contains(text, tc.want) {
 			t.Errorf("%s %s: %s, want %q", tc.tool, tc.args, frames[2+i], tc.want)
 		}
+	}
+	if !strings.Contains(frames[len(frames)-2], `"code":"unsupported_capability"`) ||
+		!strings.Contains(frames[len(frames)-1], `"code":"task_not_found_or_expired"`) {
+		t.Fatalf("unexpected task errors: %s", frames[len(frames)-2:])
 	}
 	for _, path := range []string{dbPath, dbPath + ".startup-sync.lock"} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {

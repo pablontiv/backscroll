@@ -410,6 +410,7 @@ var allMigrationSteps = []MigrationStep{
 	{Version: 19, Name: "V19 native tool call identity"},
 	{Version: 20, Name: "V20 native session identity"},
 	{Version: 21, Name: "V21 incremental FTS maintenance"},
+	{Version: 22, Name: "V22 MCP sync tasks"},
 }
 
 // MigrationSteps returns the authoritative ordered migration registrations.
