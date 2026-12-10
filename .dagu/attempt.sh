@@ -47,20 +47,26 @@ gate_command() {
 
 run_experiment() {
   local script="$SESSIONS/experiment/experiment.sh" passed=false launcher_dir
+  local idle_seconds="${EXPERIMENT_IDLE_SECONDS:-120}"
   local -a status
   if [[ ! -f "$script" || -L "$script" || ! -s "$script" ]]; then
     printf 'experiment.sh is missing or empty (a non-empty regular file is required).\n' |
       record_rejection experiment
   else
     command -v sbx >/dev/null || { echo 'ERROR: sbx is unavailable' >&2; exit 69; }
+    if [[ ! "$idle_seconds" =~ ^[1-9][0-9]{0,4}$ ]] || (( idle_seconds > 86400 )); then
+      echo 'ERROR: EXPERIMENT_IDLE_SECONDS must be an integer between 1 and 86400.' >&2
+      exit 64
+    fi
     cp --remove-destination "$script" "$ARTIFACTS/experiment.sh"
     # The launcher grants its working directory write access. Give it an
     # empty directory instead of the checkout or delivery state.
     launcher_dir="$(mktemp -d "$RUN_STATE/experiment-launch.XXXXXX")"
-    # Stream the candidate and a snapshot of the script from the worker. The
-    # sandbox has its own temporary filesystem and writes nothing to the checkout.
+    # The sandbox receives the candidate and script snapshot over stdin and
+    # streams log bytes back. Tee to worker stderr to keep stdout JSON-only.
     # shellcheck disable=SC2016
-    if tar -cf - -C "$RUN_STATE/bin" backscroll -C "$ARTIFACTS" experiment.sh |
+    if tar -cf - -C "$RUN_STATE/bin" backscroll -C "$ARTIFACTS" experiment.sh \
+      -C "$DAGU_DIR/bin" experiment-watchdog.py |
       (cd "$launcher_dir" && sbx agent-exp -- bash -Eeuo pipefail -c '
         scratch="$(mktemp -d "${TMPDIR:?}/backscroll-exp.XXXXXX")"
         trap '\''rm -rf -- "$scratch"'\'' EXIT
@@ -72,21 +78,18 @@ run_experiment() {
         export EXPERIMENT_DIR="$scratch" BACKSCROLL_BIN="$scratch/backscroll"
         unset BACKSCROLL_SESSION_DIRS BACKSCROLL_INPUTS_SOURCE_DIR
         mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$BACKSCROLL_CONFIG_DIR"
-        rc=0
-        bash ./experiment.sh </dev/null >experiment.log 2>&1 || rc=$?
-        cat experiment.log
-        if (( rc != 0 )); then
-          printf "\nExperiment script exited %s.\n" "$rc"
-          exit 10
-        fi
-      ') >"$ARTIFACTS/experiment.log" 2>&1; then
-      status=(0 0)
+        python3 -I ./experiment-watchdog.py "$1"
+      ' bash "$idle_seconds") 2>&1 | tee "$ARTIFACTS/experiment.log" >&2; then
+      status=(0 0 0)
     else
       status=("${PIPESTATUS[@]}")
     fi
     rm -rf -- "$launcher_dir"
+    if (( status[2] != 0 )); then
+      echo 'Could not capture the sandbox experiment log.' >&2
+      exit "${status[2]}"
+    fi
     if (( status[1] != 0 && status[1] != 10 )); then
-      cat "$ARTIFACTS/experiment.log" >&2
       exit "${status[1]}"
     fi
     if (( status[0] != 0 )); then

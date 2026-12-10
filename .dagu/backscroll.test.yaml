@@ -42,7 +42,7 @@ cases:
           called_with:
             with:
               dag: backscroll-attempt
-              params: {WORKTREE: /tmp/backscroll-test, ISSUE_NUM: "16", WORKTREE_BRANCH: backscroll/test, MAX_ATTEMPTS: "3"}
+              params: {WORKTREE: /tmp/backscroll-test, ISSUE_NUM: "16", WORKTREE_BRANCH: backscroll/test, MAX_ATTEMPTS: "3", EXPERIMENT_IDLE_SECONDS: "120"}
         escalate: skipped
         handler_on.success:
           called_with:
@@ -73,8 +73,9 @@ cases:
     expect: *passes_after_retry
 
   # Spec 101 mocks the child DAG's outcome at the parent boundary.
-  # attempt.test.sh verifies how the experiment produces that outcome.
-  - name: sandbox experiment rejection consumes one attempt and a corrected candidate merges
+  # attempt.test.sh exercises the real watchdog and finish path; here verify
+  # that the parent repeats after the child reports retry.
+  - name: sandbox experiment inactivity consumes one attempt and a progressing retry merges
     mocks: *retry_then_pass
     expect: *passes_after_retry
 

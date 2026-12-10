@@ -4,7 +4,7 @@ set -euo pipefail
 script="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/attempt.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 XDG_CONFIG_HOME="$tmp/xdg"
 export WORKTREE_BRANCH=backscroll/test BASE=main GH_REPO=pablontiv/backscroll ISSUE_NUM=16 ISSUE_TITLE=fixture
 export RUN_STATE="$tmp/state" ARTIFACTS="$tmp/artifacts" MAX_ATTEMPTS=3
 mkdir "$RUN_STATE" "$ARTIFACTS" "$tmp/bin"
@@ -150,6 +150,10 @@ bash "$script" verify | jq -e '.passed == false'
 [[ $(cat "$ATTEMPT_DIR/stage") == verify_qa ]]
 bash "$script" finish | jq -e '.outcome == "retry"'
 
+# Only mock the sandbox boundary. Run the actual supervisor and use real
+# sleeps inside the fixture scripts (the GitHub polling stub must not apply).
+export SANDBOX_PATH="${PATH#"$tmp/bin:"}"
+real_sleep="$(PATH="$SANDBOX_PATH" command -v sleep)"
 cat > "$tmp/bin/sbx" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
@@ -162,14 +166,15 @@ if [[ "$EXPERIMENT_CASE" == infrastructure ]]; then
   exit 125
 fi
 shift 2
-export TMPDIR="$SANDBOX_TMPDIR"
+export TMPDIR="$SANDBOX_TMPDIR" PATH="$SANDBOX_PATH"
 exec "$@"
 MOCK
 chmod +x "$tmp/bin/sbx"
 export SANDBOX_TMPDIR="$tmp/sandbox"
 export BACKSCROLL_SESSION_DIRS="$tmp/host-sessions" BACKSCROLL_INPUTS_SOURCE_DIR="$tmp/host-inputs"
 mkdir -p "$SANDBOX_TMPDIR" "$RUN_STATE/bin" "$SESSIONS/experiment" "$SESSIONS/qa"
-mkdir -p "$DAGU_DIR/roles"
+mkdir -p "$DAGU_DIR/roles" "$DAGU_DIR/bin"
+cp "${script%/*}/bin/experiment-watchdog.py" "$DAGU_DIR/bin/"
 touch "$ARTIFACTS/issue.txt" "$DAGU_DIR/roles/impl.md"
 cat > "$RUN_STATE/bin/backscroll" <<'BINARY'
 #!/usr/bin/env bash
@@ -189,7 +194,8 @@ set -euo pipefail
 echo 'experiment stderr' >&2
 EXPERIMENT
 
-for scenario in pass fail missing empty infrastructure; do
+export EXPERIMENT_IDLE_SECONDS=2
+for scenario in pass progress idle closed fail missing empty infrastructure; do
   export EXPERIMENT_CASE="$scenario" ATTEMPT_DIR="$tmp/experiment-$scenario"
   printf '0\n' >"$RUN_STATE/count"
   bash "$script" begin | jq -e '.implement == true'
@@ -199,28 +205,75 @@ for scenario in pass fail missing empty infrastructure; do
     empty) touch "$SESSIONS/experiment/experiment.sh" ;;
     *)
       cp "$tmp/experiment.sh" "$SESSIONS/experiment/experiment.sh"
-      if [[ "$scenario" == fail ]]; then
-        printf 'echo fixture-assertion-failed >&2\nexit 3\n' >>"$SESSIONS/experiment/experiment.sh"
-      fi
+      case "$scenario" in
+        progress)
+          # No newlines during progress, and elapsed time exceeds the window.
+          cat >>"$SESSIONS/experiment/experiment.sh" <<'EXPERIMENT'
+for (( i = 0; i < 6; i++ )); do
+  printf '%s' "$i" >&2
+  sleep 0.5
+done
+printf ' done\n'
+EXPERIMENT
+          ;;
+        idle|closed)
+          cat >>"$SESSIONS/experiment/experiment.sh" <<'EXPERIMENT'
+printf 'last visible output before stall'
+if [[ "$EXPERIMENT_CASE" == closed ]]; then exec >/dev/null 2>&1; fi
+sleep 8 &
+wait
+printf '\nshould not reach here\n'
+EXPERIMENT
+          ;;
+        fail)
+          printf 'echo fixture-assertion-failed >&2\nexit 3\n' >>"$SESSIONS/experiment/experiment.sh"
+          ;;
+      esac
       ;;
   esac
+  output="$ATTEMPT_DIR/stdout"
+  live_log="$ATTEMPT_DIR/stderr"
+  rc=0
+  if [[ "$scenario" == idle ]]; then
+    bash "$script" experiment >"$output" 2>"$live_log" &
+    experiment_pid=$!
+    streamed=false
+    for (( i = 0; i < 150; i++ )); do
+      if grep -Fxq 'last visible output before stall' "$live_log" &&
+        grep -Fxq 'last visible output before stall' "$ARTIFACTS/experiment.log" && [[ ! -s "$output" ]] &&
+        ! grep -Fq 'Experiment inactivity' "$live_log"; then
+        streamed=true
+        break
+      fi
+      if ! kill -0 "$experiment_pid" 2>/dev/null; then break; fi
+      "$real_sleep" 0.02
+    done
+    wait "$experiment_pid" || rc=$?
+    [[ "$streamed" == true ]]
+  else
+    bash "$script" experiment >"$output" 2>"$live_log" || rc=$?
+  fi
   if [[ "$scenario" == infrastructure ]]; then
-    rc=0
-    bash "$script" experiment >"$tmp/experiment-output" 2>"$tmp/experiment-error" || rc=$?
-    [[ "$rc" == 125 && ! -s "$tmp/experiment-output" && ! -e "$ATTEMPT_DIR/stage" ]]
-    grep -Fq 'sandbox startup failed' "$tmp/experiment-error"
+    [[ "$rc" == 125 && ! -s "$output" && ! -e "$ATTEMPT_DIR/stage" ]]
+    grep -Fq 'sandbox startup failed' "$live_log"
     continue
   fi
-  if [[ "$scenario" == pass ]]; then
-    bash "$script" experiment | jq -e '.passed == true'
+  [[ "$rc" == 0 ]]
+  if [[ "$scenario" == pass || "$scenario" == progress ]]; then
+    jq -e '.passed == true' "$output"
+    cmp "$ARTIFACTS/experiment.log" "$live_log"
     [[ ! -e "$ATTEMPT_DIR/stage" ]]
     cmp "$SESSIONS/experiment/experiment.sh" "$ARTIFACTS/experiment.sh"
     cmp "$ARTIFACTS/experiment.sh" "$SESSIONS/qa/experiment.sh"
     cmp "$ARTIFACTS/experiment.log" "$SESSIONS/qa/experiment.log"
     grep -Fxq 'candidate binary executed' "$ARTIFACTS/experiment.log"
     grep -Fxq 'experiment stderr' "$ARTIFACTS/experiment.log"
+    if [[ "$scenario" == progress ]]; then
+      grep -Fxq '012345 done' "$live_log"
+      ! grep -Fq 'Experiment inactivity' "$live_log" || exit 1
+    fi
   else
-    bash "$script" experiment | jq -e '.passed == false'
+    jq -e '.passed == false' "$output"
     [[ $(cat "$ATTEMPT_DIR/stage") == experiment ]]
     bash "$script" finish | jq -e '.outcome == "retry"'
     [[ $(cat "$RUN_STATE/stage") == experiment && $(cat "$RUN_STATE/count") == 1 ]]
@@ -229,6 +282,12 @@ for scenario in pass fail missing empty infrastructure; do
       grep -Fxq 'exit 3' "$RUN_STATE/diagnostics"
       grep -Fxq 'fixture-assertion-failed' "$RUN_STATE/diagnostics"
       cmp "$ATTEMPT_DIR/experiment.sh" "$SESSIONS/experiment/experiment.sh"
+    elif [[ "$scenario" == idle || "$scenario" == closed ]]; then
+      cmp "$ATTEMPT_DIR/experiment.log" "$live_log"
+      cmp "$ATTEMPT_DIR/experiment.log" "$SESSIONS/qa/experiment.log"
+      grep -Fxq 'last visible output before stall' "$RUN_STATE/diagnostics"
+      grep -Fxq 'Experiment inactivity: no output for 2s; terminated.' "$RUN_STATE/diagnostics"
+      ! grep -Fq 'should not reach here' "$live_log" || exit 1
     else
       grep -Fq 'experiment.sh is missing or empty' "$RUN_STATE/diagnostics"
       [[ ! -e "$ATTEMPT_DIR/experiment.sh" && ! -e "$SESSIONS/qa/experiment.log" ]]

@@ -119,7 +119,7 @@ dagu_checks() {
   sbx agent-exp -- bash -eu -c '
     export DAGU_HOME="${TMPDIR:?}/dagu"
     export GIT_CONFIG_GLOBAL=/dev/null
-    for binary in bash git dagu pi go just jq; do command -v "$binary"; done
+    for binary in bash git dagu pi go just jq python3; do command -v "$binary"; done
     check() {
       printf "==>"
       printf " %q" "$@"

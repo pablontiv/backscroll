@@ -8,6 +8,7 @@ artifacts: {enabled: true}
 params:
   - ISSUE: ""
   - MAX_ATTEMPTS: "3"
+  - EXPERIMENT_IDLE_SECONDS: "120"
 
 env:
   - REPO_ROOT: /home/shared/harness/backscroll
@@ -136,6 +137,7 @@ steps:
         SESSIONS: ${env.SESSIONS}
         ARTIFACTS: ${env.ARTIFACTS}
         MAX_ATTEMPTS: ${steps.reserve.outputs.max_attempts}
+        EXPERIMENT_IDLE_SECONDS: ${params.EXPERIMENT_IDLE_SECONDS}
         IMPL_MODEL: ${env.IMPL_MODEL}
         QA_MODEL: ${env.QA_MODEL}
         PATH: ${env.PATH}
@@ -213,6 +215,7 @@ params:
   - SESSIONS: ""
   - ARTIFACTS: ""
   - MAX_ATTEMPTS: "3"
+  - EXPERIMENT_IDLE_SECONDS: "120"
   - IMPL_MODEL: ""
   - QA_MODEL: ""
   - PATH: ""
@@ -309,6 +312,8 @@ steps:
     preconditions:
       - condition: ${gate.output.passed}
         expected: "true"
+    env:
+      - EXPERIMENT_IDLE_SECONDS: ${params.EXPERIMENT_IDLE_SECONDS}
     run: bash "$DAGU_DIR/attempt.sh" experiment
     output:
       passed: {from: stdout, decode: json, select: .passed}
