@@ -55,7 +55,7 @@ backscroll skill --install \
 
 Un cambio en una ruta o preimagen invalida el digest. Un digest incorrecto no crea estado operativo. La aprobación autoriza el respaldo y la sustitución de las tres entradas descritas en el plan.
 
-El instalador rechaza ancestros simbólicos, destinos solapados, enlaces físicos y archivos especiales. El instalador toma un bloqueo exclusivo por hogar. El instalador escribe el recibo y el evento `prepared` antes de sustituir destinos. Cada evento se añade a `events.jsonl` y se sincroniza en disco.
+El instalador rechaza ancestros simbólicos, destinos solapados, enlaces físicos y archivos especiales. En Linux, la apertura anclada recorre los ancestros sin exigir permiso de lectura (por ejemplo, bajo Landlock con acceso a `/tmp` pero no a la lectura de `/`). El directorio final se abre con acceso de lectura para poder sincronizarlo; no se sigue ningún ancestro simbólico durante el recorrido. El instalador toma un bloqueo exclusivo por hogar. El instalador escribe el recibo y el evento `prepared` antes de sustituir destinos. Cada evento se añade a `events.jsonl` y se sincroniza en disco.
 
 El instalador publica cada enlace mediante una sustitución atómica. Un fallo posterior inicia la reversión de los destinos ya cambiados. El instalador conserva el recibo, el diario y los respaldos.
 

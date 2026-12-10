@@ -162,6 +162,31 @@ func TestPinnedDirectoryOperations(t *testing.T) {
 	}
 }
 
+func TestOpenPinnedDirRejectsSymlinkComponents(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(base, "real")
+	child := filepath.Join(real, "child")
+	if err := os.MkdirAll(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{link, filepath.Join(link, "child")} {
+		dir, err := openPinnedDir(path)
+		if err == nil {
+			_ = dir.close()
+			t.Errorf("openPinnedDir followed symlink in %s", path)
+		} else if !strings.Contains(err.Error(), "open pinned directory "+path+":") {
+			t.Errorf("openPinnedDir(%q) error = %v, missing path context", path, err)
+		}
+	}
+}
+
 func TestApplyPinsDestinationParentDuringReplacement(t *testing.T) {
 	home := testHome(t)
 	installer := testInstaller(t, home, dependencies{syncDir: syncDirectory})

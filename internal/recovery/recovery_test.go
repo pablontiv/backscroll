@@ -937,18 +937,33 @@ func TestRecoverDryRunConflictReportsDiagnosticsWithoutApplyFailure(t *testing.T
 	createRecoveryDB(t, fromPath, []storage.IndexedMessage{{Ordinal: 0, Role: "assistant", Text: "from conflicting dry run", UUID: sharedUUID, ContentType: "text"}})
 
 	report, err := Execute(ctx, Options{ActivePath: activePath, FromPath: fromPath, DryRun: true})
-	if err == nil {
-		t.Fatal("dry-run conflict succeeded; want diagnostic error")
-	}
+	assertDryRunDiagnosticDetails(t, report, err, compat.CodeRecoveryConflict, 2)
+}
+
+func TestRecoverDryRunUninterpretableRowsReportEveryDiagnostic(t *testing.T) {
+	dir := t.TempDir()
+	activePath := filepath.Join(dir, "active.db")
+	fromPath := filepath.Join(dir, "from.db")
+	createRecoveryDB(t, activePath, []storage.IndexedMessage{{Role: "user", Text: "active", UUID: "short-active", ContentType: "text"}})
+	createRecoveryDB(t, fromPath, []storage.IndexedMessage{{Role: "user", Text: "stranded", UUID: "short-stranded", ContentType: "text"}})
+
+	report, err := Execute(t.Context(), Options{ActivePath: activePath, FromPath: fromPath, DryRun: true})
+	assertDryRunDiagnosticDetails(t, report, err, compat.CodeUninterpretableRow, 2)
+}
+
+func assertDryRunDiagnosticDetails(t *testing.T, report Report, err error, code compat.Code, count int) {
+	t.Helper()
 	var failure *ApplyFailure
-	if errors.As(err, &failure) {
-		t.Fatalf("dry-run conflict returned ApplyFailure %+v; want plain diagnostic error", failure)
+	if err == nil || errors.As(err, &failure) {
+		t.Fatalf("dry-run error = %v, want a diagnostic error without *ApplyFailure", err)
 	}
-	if len(report.Conflicts) == 0 || report.Conflicts[0].Code != compat.CodeRecoveryConflict {
-		t.Fatalf("dry-run conflict report diagnostics = %+v, want recovery conflict", report.Conflicts)
+	if len(report.Conflicts) != count || report.FinalCount != 0 {
+		t.Fatalf("dry-run report = %+v, want %d diagnostics and no applicable final count", report, count)
 	}
-	if report.FinalCount != 0 {
-		t.Fatalf("dry-run conflict final count = %d, want no applicable final count", report.FinalCount)
+	for _, diag := range report.Conflicts {
+		if want := fmt.Sprintf("%s: %s", code, diag.Summary); diag.Code != code || !strings.Contains(err.Error(), want) {
+			t.Errorf("dry-run error = %v, want %q for diagnostic %+v", err, want, diag)
+		}
 	}
 }
 

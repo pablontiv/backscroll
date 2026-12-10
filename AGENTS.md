@@ -72,7 +72,7 @@ internal/
 ├── readers/           — SessionReader registry and tool serialization; native Claude, Pi, OMP, OpenCode, Codex, Antigravity, and declarative Markdown decoders
 ├── recovery/          — stranded database recovery orchestration, verified active+stranded union, durable backup, atomic replacement, and post-install sync
 ├── startuplock/       — canonical database lock coordination via persistent OS advisory sidecar
-├── skillinstall/      — safe Backscroll skill installation, receipts, rollback, and Python v1 restore compatibility
+├── skillinstall/      — safe skill installation with pinned directory traversal (Linux O_PATH ancestors), receipts, rollback, and Python v1 restore
 ├── templates/         — F2 Drain-inspired miner: Miner, ProcessLine, ExtractErrorLines, deterministic signature via SHA256
 ├── corrections/       — F3 correction detection: bilingual lexicon, interrupt flags, denial heuristics, rephrase-similarity; prose-filtered cancellable orchestration
 ├── categories/        — F4 category map loader (rule engine, versioning, tool→category mapping) with embedded default preset
@@ -282,7 +282,7 @@ github.com/pablontiv/backscroll/internal/readers       — SessionReader registr
 github.com/pablontiv/backscroll/internal/recovery      — Stranded database recovery orchestration, durable backup, atomic replacement, and post-install sync
 github.com/pablontiv/backscroll/internal/autoupdate    — Private context-aware release staging and safe replacement
 github.com/pablontiv/backscroll/internal/startuplock   — Canonical database lock coordination via persistent OS advisory sidecar
-github.com/pablontiv/backscroll/internal/skillinstall  — Safe Backscroll skill installation, receipts, rollback, and Python v1 restore compatibility
+github.com/pablontiv/backscroll/internal/skillinstall  — Safe skill installation with OS-specific pinned directory traversal, receipts, rollback, and Python v1 restore
 github.com/pablontiv/backscroll/scripts/recall-eval    — Isolated recall evaluation runner and cohort reporter
 ```
 

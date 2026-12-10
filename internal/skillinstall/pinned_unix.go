@@ -28,16 +28,27 @@ func openPinnedDir(path string) (*pinnedDir, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("pinned directory must be absolute: %s", path)
 	}
-	fd, err := unix.Open(string(filepath.Separator), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
+	root := string(filepath.Separator)
+	const directoryFlags = unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	rootFlags := pinnedAncestorAccess
+	if path == root {
+		rootFlags = unix.O_RDONLY
 	}
-	parts := strings.Split(strings.TrimPrefix(path, string(filepath.Separator)), string(filepath.Separator))
-	for _, part := range parts {
-		if part == "" {
-			continue
+	fd, err := unix.Open(root, rootFlags|directoryFlags, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open pinned directory %s: %w", root, err)
+	}
+	if path == root {
+		return &pinnedDir{fd: fd, path: path}, nil
+	}
+	parts := strings.Split(strings.TrimPrefix(path, root), root)
+	for i, part := range parts {
+		access := pinnedAncestorAccess
+		if i == len(parts)-1 {
+			// The held directory must support fsync, not just traversal.
+			access = unix.O_RDONLY
 		}
-		next, openErr := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+		next, openErr := unix.Openat(fd, part, access|directoryFlags, 0)
 		_ = unix.Close(fd)
 		if openErr != nil {
 			return nil, fmt.Errorf("open pinned directory %s: %w", path, openErr)

@@ -113,11 +113,14 @@ Recovery is remediation, not a missing-input discovery command:
    backscroll recover --from "$STRANDED_DB" --dry-run
    ```
 
-   Dry-run reports shapes, row counts, duplicates/conflicts, replacement target,
-   and an intended backup naming pattern. It does not migrate either input,
-   create a replacement/backup, or sync configured sources. CLI coordination
-   still uses the startup lock sidecar; dry-run is not a guarantee of zero
-   filesystem activity. It is a point-in-time plan, not an apply reservation.
+   A successful dry-run reports shapes, row counts, exact duplicates, the replacement
+   target, and an intended backup naming pattern. If planning finds conflicts or
+   uninterpretable rows, dry-run exits nonzero and lists each diagnostic code and
+   summary on stderr instead of printing a partial report on stdout. Dry-run
+   does not migrate either input, create a replacement/backup, or sync configured
+   sources. CLI coordination still uses the startup lock sidecar; dry-run is not
+   a guarantee of zero filesystem activity. It is a point-in-time plan, not an
+   apply reservation.
 3. Review diagnostics. Only if the lossless union is intended, apply:
 
    ```bash

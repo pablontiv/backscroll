@@ -95,7 +95,9 @@ return `structuredContent` plus a text representation. Query validation and
 tool execution errors use `isError: true`; invalid sync or rebuild arguments are JSON-RPC
 `-32602`. A failed integrity check can carry the CLI validation report in
 `structuredContent` even though `isError` is true. `tools/list` documents the
-accepted arguments.
+accepted arguments. If `backscroll_recover` with `dry_run: true` finds planning
+conflicts or uninterpretable rows, the tool error text includes each diagnostic
+code and summary, as in CLI stderr, without a partial `structuredContent` report.
 
 Patterns supports `trend: true` only for commands and failures. It returns
 weekly `trends` instead of flat `patterns`, with both overall and per-week

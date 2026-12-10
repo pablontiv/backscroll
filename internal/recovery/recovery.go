@@ -129,10 +129,7 @@ func executeWithDeps(ctx context.Context, opts Options, deps recoveryOperationDe
 			return report, err
 		}
 		fillReportFromPlan(&report, plan, diagnostics)
-		if len(diagnostics) != 0 {
-			return report, fmt.Errorf("recovery plan has %d diagnostic(s)", len(diagnostics))
-		}
-		return report, nil
+		return report, recoveryPlanDiagnosticError(diagnostics)
 	}
 
 	plan, plannedActive, verifiedTempPath, diagnostics, err := planRecoveryWithActiveReservation(ctx, active, from, &report, deps)
@@ -599,14 +596,23 @@ func enrichApplyFailureTreeFromPath(err error, fromPath string) {
 }
 
 func applyDiagnosticFailure(activePath string, diagnostics []compat.Diagnostic) error {
+	cause := recoveryPlanDiagnosticError(diagnostics)
+	if cause == nil {
+		return nil
+	}
+	return preReplacementFailure(phasePlanning, activePath, "", cause, nil, nil)
+}
+
+func recoveryPlanDiagnosticError(diagnostics []compat.Diagnostic) error {
 	if len(diagnostics) == 0 {
 		return nil
 	}
-	summary := fmt.Errorf("recovery plan has %d diagnostic(s)", len(diagnostics))
+	errs := make([]error, 1, 1+len(diagnostics))
+	errs[0] = fmt.Errorf("recovery plan has %d diagnostic(s)", len(diagnostics))
 	for _, diag := range diagnostics {
-		summary = errors.Join(summary, diagnosticError(diag))
+		errs = append(errs, diagnosticError(diag))
 	}
-	return preReplacementFailure(phasePlanning, activePath, "", summary, nil, nil)
+	return errors.Join(errs...)
 }
 
 func destinationConstructionTempPath(err error) string {
