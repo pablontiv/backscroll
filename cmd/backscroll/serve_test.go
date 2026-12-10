@@ -144,6 +144,13 @@ func TestServeValidationAndDiscoveryWithoutIndex(t *testing.T) {
 		{"status", `{"root":"/etc"}`, "invalid tool arguments"},
 		{"config", `{"project":"x"}`, "invalid tool arguments"},
 		{"validate", `{"repair":true}`, "invalid tool arguments"},
+		{"annotate", `{"kind":"correction","label":"valid"}`, "must provide either"},
+		{"annotate", `{"uuid":"id","kind":"correction","label":"valid","ordinal":-1}`, "non-negative"},
+		{"annotate", `{"uuid":"id","label":"valid"}`, "required"},
+		{"recover", `{"dry_run":true}`, "nonempty"},
+		{"recover", `{"from":"db","dry_run":"true"}`, "invalid tool arguments"},
+		{"recover", `{"from":"db","dry_run":null}`, "omit optional arguments"},
+		{"recover", `{"from":"db\u0000trailing"}`, "NUL"},
 	}
 	for _, tc := range invalid {
 		fmt.Fprintln(&in, mcpFrame("tools/call", "backscroll_"+tc.tool, tc.args))
@@ -158,7 +165,7 @@ func TestServeValidationAndDiscoveryWithoutIndex(t *testing.T) {
 		t.Fatalf("wrong discovery output: %s", &out)
 	}
 	tools := decodeMap(t, frames[1])["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 8 || !strings.Contains(frames[0], `"io.modelcontextprotocol/tasks":{}`) {
+	if len(tools) != 11 || !strings.Contains(frames[0], `"io.modelcontextprotocol/tasks":{}`) {
 		t.Fatalf("catalog count=%d", len(tools))
 	}
 	schemas := map[string]map[string]any{}
@@ -167,8 +174,8 @@ func TestServeValidationAndDiscoveryWithoutIndex(t *testing.T) {
 		name := definition["name"].(string)
 		schemas[name] = definition["inputSchema"].(map[string]any)
 		a := definition["annotations"].(map[string]any)
-		readOnly := name != "backscroll_sync"
-		if a["readOnlyHint"] != readOnly || a["idempotentHint"] != readOnly || a["openWorldHint"] != false {
+		readOnly := name != "backscroll_sync" && name != "backscroll_rebuild" && name != "backscroll_annotate" && name != "backscroll_recover"
+		if a["readOnlyHint"] != readOnly || a["idempotentHint"] != readOnly || a["openWorldHint"] != (name == "backscroll_recover") {
 			t.Fatalf("annotations: %v", a)
 		}
 	}
@@ -444,7 +451,7 @@ func TestServeRequestCancellationReleasesStartupLease(t *testing.T) {
 		<-ctx.Done()
 		return nil, nil, ctx.Err()
 	}
-	server := mcp.New("dev", mcpCatalog(coordinator.defaultStartupPolicy, io.Discard)).HTTP("")
+	server := mcp.New("dev", mcpCatalog(coordinator.defaultStartupPolicy, io.Discard, coordinator.syncService)).HTTP("")
 	r := mcpHTTPRequest(t, ctx, "/mcp", "tools/call", "backscroll_status", `{}`)
 	finished := make(chan struct{})
 	go func() {

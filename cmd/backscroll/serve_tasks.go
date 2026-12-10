@@ -22,14 +22,31 @@ import (
 
 const (
 	defaultTaskTTL  = time.Hour
-	inlineSyncLimit = 30 * time.Second
+	inlineTaskLimit = 30 * time.Second
 )
 
-var errTaskCancelled = errors.New("sync task cancelled by client")
+var errTaskCancelled = errors.New("task cancelled by client")
+
+type indexJob string
+
+const (
+	syncJob    indexJob = "sync"
+	rebuildJob indexJob = "rebuild"
+)
+
+const rebuildRunning = "running"
+
+func taskJob(task storage.SyncTask) indexJob {
+	if task.Progress.Job == string(rebuildJob) {
+		return rebuildJob
+	}
+	return syncJob
+}
 
 type mcpTaskService struct {
 	coordinator *startupCoordinator
 	progress    io.Writer
+	rebuild     *rebuildRunner
 	ttl         time.Duration
 	ctx         context.Context
 	stop        context.CancelFunc
@@ -39,7 +56,7 @@ type mcpTaskService struct {
 
 func newMCPTaskService(ctx context.Context, c *startupCoordinator, progress io.Writer, ttl time.Duration) *mcpTaskService {
 	ctx, stop := context.WithCancel(ctx)
-	return &mcpTaskService{coordinator: c, progress: progress, ttl: ttl, ctx: ctx, stop: stop}
+	return &mcpTaskService{coordinator: c, progress: progress, rebuild: newRebuildRunner(nil), ttl: ttl, ctx: ctx, stop: stop}
 }
 
 func (s *mcpTaskService) close() {
@@ -53,8 +70,20 @@ func syncPayload(files int) map[string]any {
 	return map[string]any{"sync_status": "completed", "files_indexed": files}
 }
 
-func (s *mcpTaskService) Sync(ctx context.Context) (_ map[string]any, retErr error) {
-	ctx, cancel := context.WithTimeout(ctx, inlineSyncLimit)
+func (s *mcpTaskService) Sync(ctx context.Context) (map[string]any, error) {
+	return s.runInline(ctx, syncJob)
+}
+
+func (s *mcpTaskService) rebuildTool() mcp.TaskTool {
+	return mcp.TaskTool{
+		Name: "backscroll_rebuild", Description: "Rebuild the FTS indexes and derived data. Negotiate Tasks for a durable handle, or run a bounded inline rebuild.",
+		Inline: func(ctx context.Context) (map[string]any, error) { return s.runInline(ctx, rebuildJob) },
+		Start:  func(ctx context.Context) (mcp.Task, error) { return s.start(ctx, rebuildJob) },
+	}
+}
+
+func (s *mcpTaskService) runInline(ctx context.Context, job indexJob) (_ map[string]any, retErr error) {
+	ctx, cancel := context.WithTimeout(ctx, inlineTaskLimit)
 	defer cancel()
 	files := 0
 	ctx = withSyncProgress(ctx, func(phase string, count int) error {
@@ -68,10 +97,25 @@ func (s *mcpTaskService) Sync(ctx context.Context) (_ map[string]any, retErr err
 	if result.Failure != nil {
 		return nil, result.Failure
 	}
-	return syncPayload(files), nil
+	return s.runPrepared(ctx, result.Config, job, files)
+}
+
+func (s *mcpTaskService) runPrepared(ctx context.Context, cfg *config.Config, job indexJob, files int) (map[string]any, error) {
+	payload := syncPayload(files)
+	if job == rebuildJob {
+		if err := s.rebuild.runRebuild(ctx, io.Discard, s.progress, cfg); err != nil {
+			return nil, err
+		}
+		payload["rebuild_status"] = "completed"
+	}
+	return payload, nil
 }
 
 func (s *mcpTaskService) Start(ctx context.Context) (mcp.Task, error) {
+	return s.start(ctx, syncJob)
+}
+
+func (s *mcpTaskService) start(ctx context.Context, job indexJob) (mcp.Task, error) {
 	checked := s.coordinator.preflight(ctx)
 	if checked.Failure != nil {
 		return mcp.Task{}, checked.Failure
@@ -88,14 +132,13 @@ func (s *mcpTaskService) Start(ctx context.Context) (mcp.Task, error) {
 			return mcp.Task{}, err
 		}
 		if acquired {
-			return s.publish(ctx, checked, lease)
+			return s.publish(ctx, checked, lease, job)
 		}
+		// A busy remediation owner may be replacing the database. An
+		// unreadable snapshot is not evidence that we own the lease.
 		task, err := readSyncTask(wait, cfg.DatabasePath, "")
-		if err == nil && task.Status == "working" && time.Now().Before(task.ExpiresAt) {
+		if err == nil && task.Status == "working" && taskJob(task) == job && time.Now().Before(task.ExpiresAt) {
 			return wireTask(task), nil
-		}
-		if err != nil && !errors.Is(err, mcp.ErrTaskNotFound) && wait.Err() == nil {
-			return mcp.Task{}, err
 		}
 		select {
 		case <-wait.Done():
@@ -105,7 +148,7 @@ func (s *mcpTaskService) Start(ctx context.Context) (mcp.Task, error) {
 	return mcp.Task{}, syncInProgressFailure("startup sync remains active; retry the request", wait.Err())
 }
 
-func (s *mcpTaskService) publish(ctx context.Context, checked startupResult, lease startupLease) (_ mcp.Task, retErr error) {
+func (s *mcpTaskService) publish(ctx context.Context, checked startupResult, lease startupLease, job indexJob) (_ mcp.Task, retErr error) {
 	db, err := s.openOwned(ctx, checked.Config)
 	transferred := false
 	defer func() {
@@ -129,7 +172,11 @@ func (s *mcpTaskService) publish(ctx context.Context, checked startupResult, lea
 	if err := s.ctx.Err(); err != nil {
 		return mcp.Task{}, err
 	}
-	task, err := db.CreateSyncTask(ctx, hex.EncodeToString(id[:]), time.Now(), s.ttl)
+	var jobName string // Keep the original progress format for sync jobs.
+	if job == rebuildJob {
+		jobName = string(job)
+	}
+	task, err := db.CreateMCPTask(ctx, hex.EncodeToString(id[:]), time.Now(), s.ttl, jobName)
 	if err != nil {
 		return mcp.Task{}, err
 	}
@@ -139,10 +186,10 @@ func (s *mcpTaskService) publish(ctx context.Context, checked startupResult, lea
 	s.workers.Go(func() {
 		defer func() {
 			if err := errors.Join(db.Close(), lease.Release()); err != nil {
-				_, _ = fmt.Fprintf(s.progress, "warning: sync task %s cleanup: %v\n", task.ID, err)
+				_, _ = fmt.Fprintf(s.progress, "warning: %s task %s cleanup: %v\n", job, task.ID, err)
 			}
 		}()
-		s.run(task, db, checked)
+		s.run(task, db, checked, job)
 	})
 	return wireTask(task), nil
 }
@@ -162,14 +209,15 @@ func reconcileSyncTasks(ctx context.Context, db *storage.Database) error {
 	}
 	if task.Status == "working" {
 		// Only the OS lock owner can do this: a live worker always retains it.
-		if err := db.FinishSyncTask(ctx, task.ID, "failed", nil, taskError("sync_interrupted", "sync owner exited before finalizing the task")); err != nil {
+		job := string(taskJob(task))
+		if err := db.FinishSyncTask(ctx, task.ID, "failed", nil, taskError(job+"_interrupted", job+" owner exited before finalizing the task")); err != nil {
 			return err
 		}
 	}
 	return db.PruneSyncTasks(ctx, time.Now())
 }
 
-func (s *mcpTaskService) run(task storage.SyncTask, db *storage.Database, checked startupResult) {
+func (s *mcpTaskService) run(task storage.SyncTask, db *storage.Database, checked startupResult, job indexJob) {
 	ctx, expire := context.WithDeadline(s.ctx, task.ExpiresAt)
 	defer expire()
 	jobCtx, cancel := context.WithCancelCause(ctx)
@@ -200,16 +248,24 @@ func (s *mcpTaskService) run(task storage.SyncTask, db *storage.Database, checke
 	}()
 
 	ctx = context.WithValue(jobCtx, inputSnapshotKey{}, checked.inputs)
-	phase, files, last := "discovery", 0, time.Now()
+	phase, progress, last := task.Phase, task.Progress, time.Now()
 	ctx = withSyncProgress(ctx, func(next string, count int) error {
 		if next == phase && time.Since(last) < 250*time.Millisecond {
 			return nil
 		}
-		phase, files, last = next, count, time.Now()
-		return db.UpdateSyncTaskProgress(jobCtx, task.ID, phase, files)
+		phase, progress.Files, last = next, count, time.Now()
+		return db.UpdateMCPTaskProgress(jobCtx, task.ID, phase, progress)
 	})
 	checkSignal()
 	err := s.coordinator.syncService.sync(ctx, checked.Config, s.progress, startupPhaseTiming{})
+	if err == nil && job == rebuildJob {
+		progress.Stage = rebuildRunning
+		err = db.UpdateMCPTaskProgress(jobCtx, task.ID, phase, progress)
+	}
+	var payload map[string]any
+	if err == nil {
+		payload, err = s.runPrepared(ctx, checked.Config, job, progress.Files)
+	}
 	cause := context.Cause(ctx)
 	cancel(nil)
 	<-done
@@ -217,22 +273,22 @@ func (s *mcpTaskService) run(task storage.SyncTask, db *storage.Database, checke
 	status := "failed"
 	var result, failure []byte
 	switch {
-	case err == nil: // Late cancellation cannot undo a successfully finished sync.
+	case err == nil: // Late cancellation cannot undo a completed operation.
 		status = "completed"
-		result, _ = json.Marshal(syncPayload(files))
+		result, _ = json.Marshal(payload)
 	case errors.Is(cause, errTaskCancelled):
 		status, failure = "cancelled", taskError("cancelled", cause.Error())
 	case s.ctx.Err() != nil:
-		failure = taskError("sync_interrupted", "server shut down during synchronization")
+		failure = taskError(string(job)+"_interrupted", "server shut down during "+string(job))
 	case errors.Is(cause, context.DeadlineExceeded):
-		failure = taskError("sync_expired", "task expired during synchronization")
+		failure = taskError(string(job)+"_expired", "task expired during "+string(job))
 	default:
-		failure = taskError("sync_failed", errors.Join(err, cause).Error())
+		failure = taskError(string(job)+"_failed", errors.Join(err, cause).Error())
 	}
 	finish, stop := context.WithTimeout(context.Background(), defaultStartupMutationWait)
 	defer stop()
 	if err := db.FinishSyncTask(finish, task.ID, status, result, failure); err != nil {
-		_, _ = fmt.Fprintf(s.progress, "warning: finalize sync task %s: %v\n", task.ID, err)
+		_, _ = fmt.Fprintf(s.progress, "warning: finalize %s task %s: %v\n", job, task.ID, err)
 	}
 }
 
@@ -242,7 +298,15 @@ func taskError(code, message string) []byte {
 }
 
 func wireTask(t storage.SyncTask) mcp.Task {
-	return mcp.Task{ID: t.ID, Status: t.Status, Phase: t.Phase, Progress: t.Progress, Result: t.Result, Error: t.Error, ExpiresAt: t.ExpiresAt}
+	phase := t.Phase
+	if taskJob(t) == rebuildJob {
+		if t.Progress.Stage == rebuildRunning {
+			phase = rebuildRunning
+		}
+		phase = "rebuild_" + phase
+	}
+	progress := json.RawMessage(fmt.Sprintf(`{"files":%d}`, t.Progress.Files))
+	return mcp.Task{ID: t.ID, Status: t.Status, Phase: phase, Progress: progress, Result: t.Result, Error: t.Error, ExpiresAt: t.ExpiresAt}
 }
 
 func (s *mcpTaskService) Get(ctx context.Context, id string, cancel bool) (_ mcp.Task, retErr error) {
@@ -338,5 +402,5 @@ func mcpSyncWasCancelled(ctx context.Context, path string) bool {
 		return false
 	}
 	task, err := readSyncTask(ctx, path, "")
-	return err == nil && task.Status == "cancelled" && time.Now().Before(task.ExpiresAt)
+	return err == nil && taskJob(task) == syncJob && task.Status == "cancelled" && time.Now().Before(task.ExpiresAt)
 }

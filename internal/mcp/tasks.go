@@ -14,7 +14,7 @@ const TasksExtension = "io.modelcontextprotocol/tasks"
 // ErrTaskNotFound also covers expired handles, which are no longer addressable.
 var ErrTaskNotFound = errors.New("task not found or expired")
 
-// Task is the protocol view of the committed state of a sync task.
+// Task is the protocol view of the committed state of a task.
 type Task struct {
 	ID        string          `json:"taskId"`
 	Status    string          `json:"status"`
@@ -33,15 +33,30 @@ type TaskService interface {
 	Get(context.Context, string, bool) (Task, error)
 }
 
-// NewWithTasks constructs a server that also exposes backscroll_sync and Tasks.
-func NewWithTasks(version string, tools []Tool, tasks TaskService) *Server {
-	s := New(version, tools)
+// TaskTool runs a mutation inline or publishes it to the shared task journal.
+// It accepts only the optional boolean async_only argument.
+type TaskTool struct {
+	Name, Description string
+	Start             func(context.Context) (Task, error)
+	Inline            func(context.Context) (map[string]any, error)
+}
+
+// NewWithTasks exposes backscroll_sync and any additional task-capable tools.
+func NewWithTasks(version string, tools []Tool, tasks TaskService, extra ...TaskTool) *Server {
+	jobs := append([]TaskTool{{Name: "backscroll_sync", Description: "Synchronize configured inputs. Negotiate Tasks for a durable handle, or run a bounded inline sync.",
+		Start: tasks.Start, Inline: tasks.Sync}}, extra...)
+	catalog := append([]Tool(nil), tools...)
+	for _, job := range jobs {
+		catalog = append(catalog, Tool{Name: job.Name, Description: job.Description, Mutates: true,
+			InputSchema: map[string]any{"type": "object", "additionalProperties": false,
+				"properties": map[string]any{"async_only": map[string]any{"type": "boolean"}}}})
+	}
+	s := New(version, catalog)
 	s.tasks = tasks
-	s.tools = append(s.tools, toolDefinition{Tool: Tool{
-		Name: "backscroll_sync", Description: "Synchronize configured inputs. Negotiate Tasks for a durable handle, or run a bounded inline sync.",
-		InputSchema: map[string]any{"type": "object", "additionalProperties": false,
-			"properties": map[string]any{"async_only": map[string]any{"type": "boolean"}}},
-	}, Annotations: map[string]bool{"readOnlyHint": false, "idempotentHint": false, "openWorldHint": false}})
+	s.jobs = make(map[string]TaskTool, len(jobs))
+	for _, job := range jobs {
+		s.jobs[job.Name] = job
+	}
 	return s
 }
 
@@ -60,24 +75,24 @@ func unsupportedTasks(r *response) *response {
 	return r
 }
 
-func (s *Server) syncTool(ctx context.Context, r *response, raw json.RawMessage, negotiated bool, result map[string]any) *response {
+func (job TaskTool) call(ctx context.Context, r *response, raw json.RawMessage, negotiated bool, result map[string]any) *response {
 	args, err := Object(raw)
 	if err != nil {
-		return r.fail(-32602, "Invalid sync arguments: "+err.Error())
+		return r.fail(-32602, "Invalid "+job.Name+" arguments: "+err.Error())
 	}
 	for key, value := range args {
 		if key != "async_only" || (string(value) != "true" && string(value) != "false") {
-			return r.fail(-32602, "Sync accepts only the optional boolean async_only")
+			return r.fail(-32602, job.Name+" accepts only the optional boolean async_only")
 		}
 	}
 	if !negotiated {
 		if string(args["async_only"]) == "true" {
 			return unsupportedTasks(r)
 		}
-		structured, err := s.tasks.Sync(ctx)
+		structured, err := job.Inline(ctx)
 		setToolResult(structured, err, result)
 	} else {
-		task, err := s.tasks.Start(ctx)
+		task, err := job.Start(ctx)
 		if err != nil {
 			setToolResult(nil, err, result)
 		} else {

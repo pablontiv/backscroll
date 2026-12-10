@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -71,31 +72,17 @@ func validateAnnotateRequest(uuid, path string, ordinal int, kind, label string)
 }
 
 func runAnnotate(ctx context.Context, stdout, stderr io.Writer, cfg *config.Config,
-	uuid, path string, ordinal int, kind, label string, ordinalProvided bool) (retErr error) {
-
-	if ordinalProvided && ordinal < 0 {
-		return fmt.Errorf("--ordinal must be non-negative when supplied")
-	}
-	if err := validateAnnotateRequest(uuid, path, ordinal, kind, label); err != nil {
-		return err
-	}
-
-	db, diag, err := prepareIndex(ctx, cfg, indexMutation)
-	if diag != nil {
-		return refuseIndex(stdout, stderr, *diag, outputText)
-	}
-	if err != nil {
-		return fmt.Errorf("prepare index: %w", err)
-	}
-	defer func() { retErr = closeIndexDB(db, retErr) }()
-
-	// Upsert annotation
+	uuid, path string, ordinal int, kind, label string, ordinalProvided bool) error {
 	var selectedOrdinal *int
 	if ordinalProvided {
 		selectedOrdinal = &ordinal
 	}
-	if err := db.UpsertAnnotationWithOrdinal(uuid, path, selectedOrdinal, kind, label); err != nil {
-		return fmt.Errorf("upsert annotation: %w", err)
+	if err := annotateIndex(ctx, cfg, uuid, path, selectedOrdinal, kind, label); err != nil {
+		var diagnostic indexDiagnosticError
+		if errors.As(err, &diagnostic) {
+			return refuseIndex(stdout, stderr, diagnostic.diagnostic, outputText)
+		}
+		return err
 	}
 
 	if uuid != "" {
@@ -108,5 +95,36 @@ func runAnnotate(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 		}
 	}
 
+	return nil
+}
+
+func validateAnnotation(uuid, path string, ordinal *int, kind, label string) error {
+	n := -1
+	if ordinal != nil {
+		n = *ordinal
+		if n < 0 {
+			return fmt.Errorf("--ordinal must be non-negative when supplied")
+		}
+	}
+	return validateAnnotateRequest(uuid, path, n, kind, label)
+}
+
+func annotateIndex(ctx context.Context, cfg *config.Config, uuid, path string, ordinal *int, kind, label string) (retErr error) {
+	if err := validateAnnotation(uuid, path, ordinal, kind, label); err != nil {
+		return err
+	}
+	db, diag, err := prepareIndex(ctx, cfg, indexMutation)
+	if db != nil {
+		defer func() { retErr = closeIndexDB(db, retErr) }()
+	}
+	if diag != nil {
+		return indexDiagnosticError{diagnostic: *diag, cause: err}
+	}
+	if err != nil {
+		return fmt.Errorf("prepare index: %w", err)
+	}
+	if err := db.UpsertAnnotationContext(ctx, uuid, path, ordinal, kind, label); err != nil {
+		return fmt.Errorf("upsert annotation: %w", err)
+	}
 	return nil
 }

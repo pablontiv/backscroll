@@ -40,7 +40,7 @@ func callTaskMCP(t *testing.T, ctx context.Context, handler http.Handler, method
 }
 
 func taskServer(c *startupCoordinator, svc *mcpTaskService) http.Handler {
-	return mcp.NewWithTasks("dev", mcpCatalog(c.defaultStartupPolicy, io.Discard), svc).HTTP("")
+	return mcp.NewWithTasks("dev", mcpCatalog(c.defaultStartupPolicy, io.Discard, c.syncService), svc, svc.rebuildTool()).HTTP("")
 }
 
 func taskResult(t *testing.T, envelope map[string]any) map[string]any {

@@ -14,6 +14,7 @@ func makeMCPTool[T any](policy startupPolicyFunc, stderr io.Writer, class startu
 	allowed := schema["properties"].(map[string]any)
 	return mcp.Tool{
 		Name: name, Description: description, InputSchema: schema,
+		Mutates: startupClassRetainsLease(class), OpenWorld: class == startupRemediation,
 		Call: func(ctx context.Context, raw json.RawMessage) (map[string]any, error) {
 			args := defaults
 			members, err := mcp.Object(raw)
@@ -42,7 +43,7 @@ func makeMCPTool[T any](policy startupPolicyFunc, stderr io.Writer, class startu
 	}
 }
 
-func mcpCatalog(policy startupPolicyFunc, stderr io.Writer) []mcp.Tool {
+func mcpCatalog(policy startupPolicyFunc, stderr io.Writer, syncService *startupSyncService) []mcp.Tool {
 	text := map[string]any{"type": "string"}
 	identifier := map[string]any{"type": "string", "minLength": 1}
 	boolean := map[string]any{"type": "boolean"}
@@ -103,7 +104,16 @@ func mcpCatalog(policy startupPolicyFunc, stderr io.Writer) []mcp.Tool {
 	}, "kind")
 	patterns["if"] = map[string]any{"required": []string{"trend"}, "properties": map[string]any{"trend": map[string]any{"const": true}}}
 	patterns["then"] = map[string]any{"properties": map[string]any{"kind": enum("commands", "failures")}}
+	annotation := object(map[string]any{"uuid": text, "path": text, "ordinal": nonnegative, "kind": identifier, "label": identifier}, "kind", "label")
+	annotation["anyOf"] = []map[string]any{
+		{"required": []string{"uuid"}, "properties": map[string]any{"uuid": identifier}},
+		{"required": []string{"path", "ordinal"}, "properties": map[string]any{"path": identifier}},
+	}
+	recovery := object(map[string]any{"from": identifier,
+		"dry_run": map[string]any{"type": "boolean", "default": false}}, "from")
 	return []mcp.Tool{
+		makeMCPTool(policy, stderr, startupMutation, "backscroll_annotate", "Upsert an annotation on an indexed message by UUID or legacy path and ordinal.", annotation, mcpAnnotateArgs{}, annotateTool),
+		makeMCPTool(policy, stderr, startupRemediation, "backscroll_recover", "Recover a database path on the server filesystem into the active index. Trusted clients only; preview with dry_run=true.", recovery, mcpRecoverArgs{}, recoverTool(stderr, syncService)),
 		makeMCPTool(policy, stderr, startupSnapshotRead, "backscroll_search", "Search the ranked perennial index. Dates use YYYY-MM-DD (after inclusive, before exclusive).", search, mcpSearchArgs{Limit: 20, Fields: "minimal"}, searchTool),
 		makeMCPTool(policy, stderr, startupSnapshotRead, "backscroll_context", "Retrieve indexed records around an exact UUID or source path and ordinal.", neighborhood,
 			mcpContextArgs{Before: 5, After: 5, MaxTokens: services.DefaultContextMaxTokens}, contextTool),

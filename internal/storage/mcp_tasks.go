@@ -14,11 +14,20 @@ import (
 
 const syncTaskColumns = `task_id, status, phase, progress_json, result_json, error_json, expires_at`
 
-// SyncTask is the durable state of an MCP synchronization job.
+// SyncTask is the durable state of an MCP index maintenance job.
 type SyncTask struct {
-	ID, Status, Phase       string
-	Progress, Result, Error json.RawMessage
-	ExpiresAt               time.Time
+	ID, Status, Phase string
+	Progress          MCPTaskProgress
+	Result, Error     json.RawMessage
+	ExpiresAt         time.Time
+}
+
+// MCPTaskProgress keeps job metadata alongside the file count without changing
+// V22's phase constraint. Legacy sync rows contain only the file count.
+type MCPTaskProgress struct {
+	Files int    `json:"files"`
+	Job   string `json:"job,omitempty"`
+	Stage string `json:"stage,omitempty"`
 }
 
 // LookupSyncTask reads committed task state without acquiring a write lock.
@@ -45,24 +54,40 @@ func scanSyncTask(row *sql.Row) (SyncTask, error) {
 	if err := row.Scan(&t.ID, &t.Status, &t.Phase, &progress, &result, &taskErr, &expiry); err != nil {
 		return SyncTask{}, err
 	}
-	t.Progress, t.Result, t.Error = json.RawMessage(progress), json.RawMessage(result.String), json.RawMessage(taskErr.String)
+	if err := json.Unmarshal([]byte(progress), &t.Progress); err != nil {
+		return SyncTask{}, fmt.Errorf("decode MCP task progress: %w", err)
+	}
+	t.Result, t.Error = json.RawMessage(result.String), json.RawMessage(taskErr.String)
 	t.ExpiresAt = time.UnixMilli(expiry).UTC()
 	return t, nil
 }
 
 // CreateSyncTask publishes a working task. The caller holds the startup lease.
 func (d *Database) CreateSyncTask(ctx context.Context, id string, now time.Time, ttl time.Duration) (SyncTask, error) {
-	t := SyncTask{ID: id, Status: "working", Phase: "discovery", Progress: json.RawMessage(`{"files":0}`),
+	return d.CreateMCPTask(ctx, id, now, ttl, "")
+}
+
+// CreateMCPTask publishes a working task under the startup lease.
+func (d *Database) CreateMCPTask(ctx context.Context, id string, now time.Time, ttl time.Duration, job string) (SyncTask, error) {
+	t := SyncTask{ID: id, Status: "working", Phase: "discovery", Progress: MCPTaskProgress{Job: job},
 		ExpiresAt: time.UnixMilli(now.UnixMilli() + ttl.Milliseconds()).UTC()}
-	_, err := d.db.ExecContext(ctx, `INSERT INTO mcp_tasks (task_id,status,phase,progress_json,created_at,updated_at,expires_at)
-		VALUES (?, 'working', ?, ?, ?, ?, ?)`, id, t.Phase, string(t.Progress), now.UnixMilli(), now.UnixMilli(), t.ExpiresAt.UnixMilli())
+	progress, err := json.Marshal(t.Progress)
+	if err != nil {
+		return SyncTask{}, err
+	}
+	_, err = d.db.ExecContext(ctx, `INSERT INTO mcp_tasks (task_id,status,phase,progress_json,created_at,updated_at,expires_at)
+		VALUES (?, 'working', ?, ?, ?, ?, ?)`, id, t.Phase, string(progress), now.UnixMilli(), now.UnixMilli(), t.ExpiresAt.UnixMilli())
 	return t, err
 }
 
-// UpdateSyncTaskProgress checkpoints one phase and its file count.
-func (d *Database) UpdateSyncTaskProgress(ctx context.Context, id, phase string, files int) error {
-	_, err := d.db.ExecContext(ctx, `UPDATE mcp_tasks SET phase=?, progress_json=?, updated_at=? WHERE task_id=? AND status='working'`,
-		phase, fmt.Sprintf(`{"files":%d}`, files), time.Now().UnixMilli(), id)
+// UpdateMCPTaskProgress checkpoints one V22 phase and its progress metadata.
+func (d *Database) UpdateMCPTaskProgress(ctx context.Context, id, phase string, progress MCPTaskProgress) error {
+	data, err := json.Marshal(progress)
+	if err != nil {
+		return err
+	}
+	_, err = d.db.ExecContext(ctx, `UPDATE mcp_tasks SET phase=?, progress_json=?, updated_at=? WHERE task_id=? AND status='working'`,
+		phase, string(data), time.Now().UnixMilli(), id)
 	return err
 }
 

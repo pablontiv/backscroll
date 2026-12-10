@@ -21,13 +21,15 @@ const (
 	catalogTTL      = 300_000 // milliseconds
 )
 
-// Tool describes a read-only operation. Call is invoked only for a valid request
+// Tool describes an operation. Call is invoked only for a valid request
 // with object arguments, and must be safe to call concurrently.
 type Tool struct {
 	Name        string                                                         `json:"name"`
 	Description string                                                         `json:"description"`
 	InputSchema map[string]any                                                 `json:"inputSchema"`
 	Call        func(context.Context, json.RawMessage) (map[string]any, error) `json:"-"`
+	Mutates     bool                                                           `json:"-"`
+	OpenWorld   bool                                                           `json:"-"`
 }
 
 type toolDefinition struct {
@@ -40,6 +42,7 @@ type Server struct {
 	version string
 	tools   []toolDefinition
 	tasks   TaskService
+	jobs    map[string]TaskTool
 }
 
 // New constructs a server. Tool definitions (including their schemas) must
@@ -48,7 +51,7 @@ func New(version string, tools []Tool) *Server {
 	s := &Server{version: version, tools: make([]toolDefinition, 0, len(tools))}
 	for _, tool := range tools {
 		s.tools = append(s.tools, toolDefinition{tool, map[string]bool{
-			"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false,
+			"readOnlyHint": !tool.Mutates, "idempotentHint": !tool.Mutates, "openWorldHint": tool.OpenWorld,
 		}})
 	}
 	return s
@@ -204,8 +207,8 @@ func (s *Server) dispatch(ctx context.Context, frame []byte, headers http.Header
 		if args != nil && args[0] != '{' {
 			return r.fail(-32602, "Invalid params: arguments must be an object")
 		}
-		if s.tasks != nil && name == "backscroll_sync" {
-			return s.syncTool(ctx, r, args, negotiated, result)
+		if job, ok := s.jobs[name]; ok {
+			return job.call(ctx, r, args, negotiated, result)
 		}
 		for _, tool := range s.tools {
 			if tool.Name == name {
