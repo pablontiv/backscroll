@@ -292,14 +292,15 @@ steps:
       - condition: ${gate.output.passed}
         expected: "true"
     action: harness.run
-    env:
+    env: &experiment_author_env
       - PATH: ${params.DAGU_DIR}/bin:${params.PATH}
       - BACKSCROLL_PI_PROFILE: agent-ro
     with:
       prompt: |
         Read ${params.SESSIONS}/experiment/issue.txt, diff.md, and gate.log in
-        that directory. Follow role.md and write ${params.SESSIONS}/experiment/experiment.sh
-        to test the compiled candidate against the issue's acceptance criteria.
+        that directory. Follow role.md to test the compiled candidate against the
+        issue's acceptance criteria. If experiment.sh and experiment.log exist,
+        review them and reuse the harness; the log is from the previous candidate.
       model: ${params.QA_MODEL}
       tools: read,grep,find,ls,write,bash
       append_system_prompt: ${params.SESSIONS}/experiment/role.md
@@ -316,13 +317,46 @@ steps:
       - EXPERIMENT_IDLE_SECONDS: ${params.EXPERIMENT_IDLE_SECONDS}
     run: bash "$DAGU_DIR/attempt.sh" experiment
     output:
+      status: {from: stdout, decode: json, select: .status}
+
+  - id: experiment_triage
+    continue_on: {skipped: true}
+    depends: [sandbox_experiment]
+    preconditions:
+      - condition: ${sandbox_experiment.output.status}
+        expected: 're:^(preflight_failed|failed)$'
+    action: harness.run
+    env: *experiment_author_env
+    with:
+      prompt: |
+        In ${params.SESSIONS}/experiment, read role.md, experiment.sh (if present),
+        and experiment.log from the current candidate (status: ${sandbox_experiment.output.status}).
+        Follow the triage protocol in role.md. Fix the harness in place or confirm a
+        candidate failure, and write experiment-verdict.txt. There is one repair pass.
+      model: ${params.QA_MODEL}
+      tools: read,grep,find,ls,write,bash
+      append_system_prompt: ${params.SESSIONS}/experiment/role.md
+      session_dir: ${params.SESSIONS}/experiment
+      no_session: false
+
+  - id: resolve_experiment
+    continue_on: {skipped: true}
+    depends: [experiment_triage]
+    preconditions:
+      - condition: ${gate.output.passed}
+        expected: "true"
+    env:
+      - EXPERIMENT_STATUS: ${sandbox_experiment.output.status}
+      - EXPERIMENT_IDLE_SECONDS: ${params.EXPERIMENT_IDLE_SECONDS}
+    run: bash "$DAGU_DIR/attempt.sh" resolve_experiment
+    output:
       passed: {from: stdout, decode: json, select: .passed}
 
   - id: qa
     continue_on: {skipped: true}
-    depends: [sandbox_experiment]
+    depends: [resolve_experiment]
     preconditions:
-      - condition: ${sandbox_experiment.output.passed}
+      - condition: ${resolve_experiment.output.passed}
         expected: "true"
     action: harness.run
     env:

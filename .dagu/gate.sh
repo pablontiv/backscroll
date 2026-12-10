@@ -130,6 +130,12 @@ dagu_checks() {
     check dagu validate .dagu/backscroll.yaml
     check dagu dry .dagu/backscroll.yaml
     check dagu test .dagu/backscroll.yaml
+    # Run the Spec 101 suite for the embedded attempt DAG separately.
+    spec_dir="$(mktemp -d "$TMPDIR/backscroll-attempt-spec.XXXXXX")"
+    awk '\''found {print} /^---$/ {found=1}'\'' .dagu/backscroll.yaml >"$spec_dir/backscroll-attempt.yaml"
+    cp .dagu/backscroll-attempt.test.yaml "$spec_dir/"
+    check dagu test "$spec_dir/backscroll-attempt.yaml"
+    rm -rf -- "$spec_dir"
     check bash .dagu/attempt.test.sh
     check bash .dagu/pi-shim.test.sh
     check bash .dagu/pi-preflight.test.sh

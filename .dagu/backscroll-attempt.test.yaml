@@ -1,0 +1,70 @@
+default_mock: {}
+
+cases:
+  - name: a passing initial experiment skips triage and reaches QA
+    mocks: &experiment_pass
+      begin: {outputs: {implement: "true", validate: "true"}}
+      inspect_diff: {outputs: {valid: "true", touches_dagu: "true", touches_code: "false"}}
+      gate: {outputs: {passed: "true"}}
+      sandbox_experiment: {outputs: {status: passed}}
+      resolve_experiment: {outputs: {passed: "true"}}
+      verify_qa: {outputs: {passed: "true"}}
+      finish: {outputs: {outcome: pass}}
+    expect:
+      status: succeeded
+      steps:
+        implement: {status: succeeded, attempts: 1}
+        experiment_triage: skipped
+        resolve_experiment: succeeded
+        qa: succeeded
+        deliver: succeeded
+
+  - name: preflight defect gets one repair on the same implementation attempt
+    mocks:
+      <<: *experiment_pass
+      sandbox_experiment: {outputs: {status: preflight_failed}}
+    expect:
+      status: succeeded
+      steps:
+        implement: {status: succeeded, attempts: 1}
+        experiment_triage: {status: succeeded, attempts: 1}
+        resolve_experiment:
+          status: succeeded
+          attempts: 1
+          called_with:
+            env: {EXPERIMENT_STATUS: preflight_failed}
+            run: {contains: 'attempt.sh" resolve_experiment'}
+        qa: succeeded
+        deliver: succeeded
+
+  - name: confirmed candidate failure skips QA and finishes with a retry
+    mocks:
+      <<: *experiment_pass
+      sandbox_experiment: {outputs: {status: failed}}
+      resolve_experiment: {outputs: {passed: "false"}}
+      verify_qa: {outputs: {passed: "false"}}
+      finish: {outputs: {outcome: retry}}
+    expect:
+      status: succeeded
+      steps:
+        experiment_triage: succeeded
+        resolve_experiment: succeeded
+        qa: skipped
+        deliver: skipped
+        finish: succeeded
+
+  - name: unresolved repair aborts without requesting a new implementation attempt
+    mocks:
+      <<: *experiment_pass
+      sandbox_experiment: {outputs: {status: failed}}
+      resolve_experiment:
+        results:
+          - exit_code: 65
+    expect:
+      status: failed
+      steps:
+        implement: {status: succeeded, attempts: 1}
+        experiment_triage: {status: succeeded, attempts: 1}
+        resolve_experiment: {status: failed, attempts: 1}
+        qa: aborted
+        finish: aborted
