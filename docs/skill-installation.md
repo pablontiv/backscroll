@@ -131,7 +131,7 @@ cat "$HOME/.claude/skills/backscroll/SKILL.md"
 backscroll skill
 ```
 
-El shim debe indicar `backscroll --skill`. El shim no debe contener el manual completo.
+El shim debe priorizar las herramientas MCP disponibles y ofrecer la CLI como alternativa. No impone una lista `allowed-tools`: se aplican los permisos del host. El shim debe remitir a `backscroll skill` para el manual completo de ambas vías, sin exigir un binario local para la consulta MCP. Para actualizar una copia gestionada anterior con estas instrucciones, vuelva a ejecutar `backscroll skill --install` con el binario nuevo.
 
 Ejecute las pruebas herméticas:
 

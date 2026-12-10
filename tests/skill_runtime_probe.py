@@ -56,7 +56,8 @@ def probe(binary):
         cwd = base / "empty-project"
         home.mkdir()
         cwd.mkdir()
-        subprocess.run(["git", "init", "-q", str(cwd)], check=True)
+        subprocess.run(["git", "init", "-q", str(cwd)], check=True,
+                       env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"})
         env = {
             "PATH": os.environ["PATH"],
             "HOME": str(home),
@@ -143,8 +144,11 @@ def probe(binary):
             skills = [entry for entry in result if entry.get("name") == "backscroll"]
             if len(skills) != 1 or skills[0]["location"] != str(targets[2] / "SKILL.md"):
                 raise AssertionError(f"OpenCode discovery mismatch: {skills}")
-            if "backscroll --skill" not in skills[0]["content"]:
-                raise AssertionError("OpenCode did not load the discovery shim")
+            content = skills[0]["content"]
+            for marker in ("Prefer Backscroll MCP tools", "backscroll_search",
+                           "backscroll_context", "CLI fallback", "`backscroll skill`"):
+                if marker not in content:
+                    raise AssertionError(f"OpenCode discovery shim missing {marker!r}")
         skills = [entry for group in codex["data"] for entry in group["skills"]
                   if entry["name"] == "backscroll"]
         if len(skills) != 1 or Path(skills[0]["path"]).resolve() != managed / "SKILL.md" or not skills[0]["enabled"]:
