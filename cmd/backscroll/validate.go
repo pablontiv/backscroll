@@ -24,7 +24,7 @@ func newValidateCmd(stdout, stderr io.Writer) *cobra.Command {
 
 Validate checks the integrity of the SQLite index by verifying:
 - Required tables exist
-- FTS5 virtual table is set up correctly
+- FTS5 document membership and routing (not an audit of individual terms)
 - No orphaned records exist
 
 Returns an error if validation fails.

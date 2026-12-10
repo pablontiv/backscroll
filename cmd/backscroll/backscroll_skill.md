@@ -196,7 +196,6 @@ backscroll search "literal speaker or error" --all-projects --content-type tool 
 backscroll context --uuid "$UUID" --before 5 --after 5 --json --max-tokens 4000
 backscroll context --source-path "$SOURCE_PATH" --ordinal "$ORDINAL" --before 5 --after 5 --json --max-tokens 4000
 backscroll status
-backscroll validate
 ```
 
 Report the source path or UUID, literal probes, scopes used, and full diagnostic output as an indexing gap when the probe remains absent.
@@ -205,7 +204,7 @@ Report the source path or UUID, literal probes, scopes used, and full diagnostic
 
 ## 6) Degradation and troubleshooting
 
-**Index stale, locked, or unhealthy:** preserve full command output. Do not pipe diagnostics through filters that hide warnings or suggestions.
+**Index stale, locked, or unhealthy:** start with status. If there is evidence of index corruption or wrong FTS routing, run the read-only index health check. It checks document membership without rebuilding the index; it is not a deep audit of every search term. Preserve full output, including warnings and suggestions.
 
 ```bash
 backscroll status
@@ -214,7 +213,7 @@ backscroll validate
 
 If a search warns about scope, content type, or compatibility, follow the hint and rerun a corrected current command once.
 
-**No results:** follow the hard rules: literal artifact vocabulary, all-projects scope, then an exact context probe when published UUID or source-path-plus-ordinal identity exists. `context_not_found` and `context_ambiguous` are diagnostics, not permission to inspect raw files or select by role. Run status and validate, report uncertainty, and do not convert empty rows into proof of absence.
+**No results:** follow the hard rules: literal artifact vocabulary, all-projects scope, then an exact context probe when published UUID or source-path-plus-ordinal identity exists. `context_not_found` and `context_ambiguous` are diagnostics, not permission to inspect raw files or select by role. Run status, report uncertainty, and do not convert empty rows into proof of absence. An empty search alone is not a reason to run an integrity check or rebuild.
 
 **Tool-query tokenizer limits:** the tool index uses a trigram tokenizer. Prefer exact flags, paths, command names, and error fragments of at least three characters, for example `"--content-type tool"`, `"go test"`, or `"BUSY"`.
 

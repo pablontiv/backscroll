@@ -254,6 +254,39 @@ func TestValidateHealthyIndexReportsTextAndJSON(t *testing.T) {
 	}
 }
 
+func TestValidateReportsFTSMembershipFailureInTextAndJSON(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "backscroll.db")
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.SyncFiles([]storage.IndexedFile{{
+		SourcePath: "fixture.jsonl", Source: "session", Hash: "fixture",
+		Messages: []storage.IndexedMessage{{Text: "tool result", ContentType: "tool"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB().Exec(`INSERT INTO tool_fts(tool_fts,rowid,text) SELECT 'delete',id,text FROM search_items`); err != nil {
+		t.Fatal(err)
+	}
+	setIndexPolicyEnv(t, dbPath, t.TempDir())
+
+	const want = "tool_fts FTS membership: 1 missing documents"
+	stdout, stderr, err := runCmd("validate")
+	if err == nil || !strings.Contains(stdout, want) || !strings.Contains(stdout, "backscroll rebuild") {
+		t.Fatalf("validate text: stdout=%q stderr=%q err=%v", stdout, stderr, err)
+	}
+	stdout, stderr, err = runCmd("validate", "--json")
+	var payload struct {
+		Valid bool   `json:"valid"`
+		Error string `json:"error"`
+	}
+	if err == nil || json.Unmarshal([]byte(stdout), &payload) != nil || payload.Valid || !strings.Contains(payload.Error, want) {
+		t.Fatalf("validate JSON: stdout=%q stderr=%q err=%v", stdout, stderr, err)
+	}
+}
+
 func TestConfigAndStatusDeclarativeInputsVisibleAfterStartup(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "backscroll.db")
