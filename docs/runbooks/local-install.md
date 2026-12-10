@@ -37,13 +37,13 @@ Keeping `main.version=dev` also preserves the existing intrinsic development-bui
 autoupdate exemption; do not invent an environment opt-out or stamp a fake release
 version. A dirty build reports `vcs.modified=true` and must not count as verified.
 
-`presets install --config-home "$config_dir"` installs the six shipped presets
+`presets install --config-home "$config_dir"` installs the seven shipped presets
 into `$config_dir/backscroll/inputs` and preserves existing files. It uses this
 explicit configuration home rather than guessing from the platform's native
 configuration directory. Review the resolved active definitions with the same
 runtime environment (`BACKSCROLL_CONFIG_DIR="$config_dir"`). An existing active
 OMP manifest is already activation; retain its roots and reasoning choice.
-Refreshing existing presets with `--overwrite` replaces all six files and
+Refreshing existing presets with `--overwrite` replaces all seven files and
 requires separate operator approval of that exact scope. Obtain approval before
 editing an existing individual manifest too.
 

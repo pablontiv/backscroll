@@ -139,19 +139,14 @@ func commandHead(input json.RawMessage) string {
 	if err := json.Unmarshal(input, &obj); err != nil || obj.Command == "" {
 		return ""
 	}
-	fields := strings.Fields(obj.Command)
-	if len(fields) == 0 {
-		return ""
-	}
+	return commandHeadFromText(obj.Command)
+}
 
-	// Skip leading POSIX variable assignments (tokens containing '=')
-	for i, field := range fields {
+func commandHeadFromText(command string) string {
+	// Skip leading POSIX variable assignments (tokens containing '=').
+	for field := range strings.FieldsSeq(command) {
 		if !strings.Contains(field, "=") {
 			return field
-		}
-		// If this is the last field and it's an assignment, no command found
-		if i == len(fields)-1 {
-			return ""
 		}
 	}
 	return ""

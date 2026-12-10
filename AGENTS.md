@@ -4,7 +4,7 @@ This file provides project guidance to coding agents working in this repository.
 
 ## Project Overview
 
-Backscroll is a Go CLI tool that indexes Claude Code, Pi, OMP, OpenCode, Codex CLI, and declarative Markdown inputs (`markdown_document`, `markdown_sections`) plus plans into SQLite for full-text search (BM25 via FTS5). It treats sessions as an event store with incremental sync via SHA-256 deduplication.
+Backscroll is a Go CLI tool that indexes Claude Code, Pi, OMP, OpenCode, Codex CLI, Antigravity, and declarative Markdown inputs (`markdown_document`, `markdown_sections`) plus plans into SQLite for full-text search (BM25 via FTS5). It treats sessions as an event store with incremental sync via SHA-256 deduplication.
 
 **Status**: Go port complete — `main` branch is the active Go implementation. The Rust implementation is frozen in the `v0` branch.
 
@@ -68,7 +68,7 @@ internal/
 ├── tagging/           — heuristic auto-tagging (debugging, refactoring, feature, testing, docs, config)
 ├── sources/           — cancellable whole-document and sectioned Markdown parsers shared by manifest readers
 ├── projects/          — project identity registry: LoadGlobalRegistry() (ProjectRegistry, error), Identify(), LoadLocalHint()
-├── readers/           — SessionReader interface, Registry, ClaudeReader (text+tool_use+tool_result), PiReader (text+toolCall+custom results), OMPReader (native v3 text+thinking+toolCall+toolResult; parser-backed identities and origin), OpenCodeReader (text+tool state.input+state.output), CodexReader (rollout response items; docs/input-contract.md), MarkdownDocumentReader (`markdown_document`), MarkdownSectionsReader (`markdown_sections`); toolfmt serializer
+├── readers/           — SessionReader registry and tool serialization; native Claude, Pi, OMP, OpenCode, Codex, Antigravity, and declarative Markdown decoders
 ├── recovery/          — stranded database recovery orchestration, verified active+stranded union, durable backup, atomic replacement, and post-install sync
 ├── startuplock/       — canonical database lock coordination via persistent OS advisory sidecar
 ├── skillinstall/      — safe Backscroll skill installation, receipts, rollback, and Python v1 restore compatibility
@@ -87,7 +87,7 @@ Twelve v2 CLI commands: `list [--project] [--all-projects] [--recent N] [--order
 
 The `SearchEngine` interface is the port; `internal/storage` is the adapter. Database opened lazily. `OpenReadOnly()` provides read-only access for external consumers.
 
-Opt-in lexical term dropping is owned by `internal/storage/relaxation.go`; `docs/search.md#opt-in-lexical-relaxation` defines protected units, the two-unprotected-term floor, fixed scope, provenance and zero-overlap limits. Unfiltered IDF uses the same query-echo eligibility as unfiltered result pages by construction: the serialized-text boundary is owned by exactly one strict Go predicate, `directsearch.IsSerializedDirectSearchCall` (bash, exec_command, and the Codex `shell` wrapper with JSON-decoded argv), and both IDF counting (`recallFrequency`) and requeue detection (`PendingSearchEchoPaths`) apply it in Go over a broad, provable-superset SQL prefilter (`content_type='tool' AND COALESCE(search_echo,0)=0 AND text LIKE '%backscroll%'`). Never reintroduce a SQL-side shape recognizer (GLOB/LIKE token patterns) for these rows — the accepted separator byte-sequences are unbounded for SQL, which is what caused the #86/#87/#89 divergence chain; `internal/storage/echo_parity_test.go` enforces three-way page/IDF/requeue agreement across shapes × separator alphabets. Ordinary search behavior/output must remain unchanged.
+Opt-in lexical term dropping is owned by `internal/storage/relaxation.go`; `docs/search.md#opt-in-lexical-relaxation` defines protected units, the two-unprotected-term floor, fixed scope, provenance and zero-overlap limits. Unfiltered IDF uses the same query-echo eligibility as unfiltered result pages by construction: the serialized-text boundary is owned by exactly one strict Go predicate, `directsearch.IsSerializedDirectSearchCall` (bash, run_command, exec_command, and the Codex `shell` wrapper with JSON-decoded argv), and both IDF counting (`recallFrequency`) and requeue detection (`PendingSearchEchoPaths`) apply it in Go over a broad, provable-superset SQL prefilter (`content_type='tool' AND COALESCE(search_echo,0)=0 AND text LIKE '%backscroll%'`). Never reintroduce a SQL-side shape recognizer (GLOB/LIKE token patterns) for these rows — the accepted separator byte-sequences are unbounded for SQL, which is what caused the #86/#87/#89 divergence chain; `internal/storage/echo_parity_test.go` enforces three-way page/IDF/requeue agreement across shapes × separator alphabets. Ordinary search behavior/output must remain unchanged.
 
 ### Core Pipeline
 
@@ -122,6 +122,8 @@ External knowledge sources are configured with active `*.inputs.toml` manifests 
 - **Codex rollout boundary**: `internal/readers/codex_reader.go` and `docs/input-contract.md` own supported records and exclusions; `docs/research/codex-input-evidence.md` records privacy-safe shape evidence and the native RED/GREEN test. Epoch 2 maps native calls/results into tool metadata; V19 `native_call_id` remains derived metadata separate from canonical UUID ownership, and Codex retains whole-file snapshot semantics. The exact local-build install and commit verification path is `docs/runbooks/local-install.md`; development builds must retain `version=dev` and verify `vcs.revision` via `go version -m` rather than inventing a release version.
 
 - **OMP native v3 boundary**: `internal/readers/omp_reader.go`, `inputs/omp.inputs.toml`, and `docs/input-contract.md#complete-omp-example` own dedicated filesystem ingestion. Canonical discovery includes only `~/.omp/agent/sessions/*/*.jsonl`, excluding nested children. Native session ID + entry ID + physical block index provide perennial UUIDs; raw attribution/tool boundaries prove origin, and raw result details prove Bash exit/interruption before truncation. No Pi alias, schema migration, or provider-specific source value.
+
+- **Antigravity full-transcript boundary**: `internal/readers/antigravity_reader.go` uses pruned discovery in T3 ACP and standalone profiles. Only `transcript_full.jsonl` is indexed. A verified in-root SQLite summary row supplies perennial step identities, eligible native cwd, and subagent exclusion; unverified exports are snapshots. Tool outcomes and paired echoes require an exact consecutive batch, not guessed call IDs. See `docs/input-contract.md#antigravity-agy-sessions` and `docs/research/antigravity-input-evidence.md`.
 
 - **Defensive parsing**: `SessionRecord` wrapper with `json.RawMessage` for fields handles legacy schemas and noise.
 - **Noise filtering**: Excludes `system-reminder`, `task-notification`, and subagent sessions by default.
@@ -192,7 +194,7 @@ External knowledge sources are configured with active `*.inputs.toml` manifests 
 - `docs/research/` — Structured research documents: feasibility study and architecture decisions
 - `docs/roadmap/` — Roadmap decomposition (O01–O06): outcomes and tasks with frontmatter metadata
 - `.claude/skills/backscroll/` — discovery shim for Claude, Agents/Codex, and OpenCode. `cmd/backscroll/backscroll_skill.md` is the sole authoritative source of complete instructions. `backscroll skill --install` installs the embedded shim with approval, backup, receipt, and restore controls. Git hooks do not install skills or presets. `just test-skills` runs native unit and hermetic E2E tests.
-- `inputs/` — Shipped input presets (`claude.inputs.toml`, `pi.inputs.toml`, `omp.inputs.toml`, `decisions.inputs.toml`, `opencode.inputs.toml`, `codex.inputs.toml`, `categories.toml`). `backscroll presets install` installs the six managed input manifests. It preserves existing files unless the operator passes `--overwrite`. `install.sh` and `install.ps1` invoke this native command after installing the binary.
+- `inputs/` — Shipped input presets (`claude.inputs.toml`, `pi.inputs.toml`, `omp.inputs.toml`, `decisions.inputs.toml`, `opencode.inputs.toml`, `codex.inputs.toml`, `antigravity.inputs.toml`, `categories.toml`). `backscroll presets install` installs the seven managed input manifests. It preserves existing files unless the operator passes `--overwrite`. `install.sh` and `install.ps1` invoke this native command after installing the binary.
 
 - Documentation is written in a mix of Spanish and English (roadmap fields like `estado`, `tipo` are in Spanish)
 
@@ -273,7 +275,7 @@ github.com/pablontiv/backscroll/internal/sequences     — F4 PrefixSpan mining 
 github.com/pablontiv/backscroll/internal/services      — Concrete typed read-only query orchestration over storage
 github.com/pablontiv/backscroll/internal/storage       — Database schema, migrations v1–v21, FTS5 indexes
 github.com/pablontiv/backscroll/internal/projects      — Project identity registry
-github.com/pablontiv/backscroll/internal/readers       — SessionReader interface, Registry, ClaudeReader (text+tool_use+tool_result), PiReader (text+toolCall+custom results), OMPReader (native v3 text+thinking+toolCall+toolResult; parser-backed identities and origin), OpenCodeReader (text+tool state.input+state.output), CodexReader (rollout response items; docs/input-contract.md), MarkdownDocumentReader (`markdown_document`), MarkdownSectionsReader (`markdown_sections`); toolfmt serializer
+github.com/pablontiv/backscroll/internal/readers       — SessionReader registry, dedicated session and Markdown decoders, and tool serialization (docs/input-contract.md)
 github.com/pablontiv/backscroll/internal/recovery      — Stranded database recovery orchestration, durable backup, atomic replacement, and post-install sync
  Implemented: `internal/autoupdate`, `internal/config`, `internal/input_config`, `internal/presets`, `internal/models`, `internal/readers`, `internal/sync`, `internal/tagging`, `internal/sources`, `internal/storage`, `internal/services`, `internal/projects`, `internal/templates`, `internal/corrections`, `internal/categories`, `internal/sequences`, `internal/hybrid`, `internal/compat`, `internal/recovery`, `internal/startuplock`, `internal/skillinstall`. CLI commands in `cmd/backscroll/` (12 v2 commands via cobra).
  github.com/pablontiv/backscroll/internal/autoupdate    — Private context-aware release staging and safe replacement

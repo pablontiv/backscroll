@@ -219,9 +219,12 @@ from the raw tool input before serialization:
   the part carries both the input and output rows, so both are marked.
 - Pi: a `bash` `toolCall` is recognized by the same text; Pi tool results are not
   indexed, so there is no paired output row.
+- Antigravity: a `run_command` call whose `CommandLine` is that command.
+  Outputs are marked only after an exact consecutive `GENERIC` batch match
+  (the format has no native call IDs).
 
-Pairing is always by identity, never by adjacency or the appearance of
-robot/JSON output. Explicit `--content-type tool` searches still return both
+Other output pairing uses native identity, not adjacency. No reader infers an
+output echo from the appearance of robot/JSON output. Explicit `--content-type tool` searches still return both
 commands and results. Absolute paths and wrappers such as
 `/path/backscroll search --text needle`,
 `env backscroll search --text needle`, and, inside a Claude or OpenCode
@@ -250,7 +253,8 @@ While such a source awaits replay, the query-time exclusion already keeps its
 zero-valued call rows out of unfiltered result pages and unfiltered `--relax`
 IDF counting, recognizing the same serialized forms. The serialized-text
 boundary has exactly one owner: `directsearch.IsSerializedDirectSearchCall`
-recognizes all three stored shapes (`bash`, `exec_command`, and the Codex
+recognizes the stored shapes (`bash`, `exec_command`, `run_command` with
+`CommandLine` first, and the Codex
 `shell` wrapper, whose JSON-encoded argv is decoded and fed to the same
 predicate the reader applies at ingest, with no token-count floor — an
 all-escaped argv serializes to just two whitespace-separated tokens). Result
@@ -297,7 +301,7 @@ backscroll search --text '"violet handshake" quartz marker adaptation' --relax -
 The deterministic sequence is:
 
 1. Run strict AND search. Unmarked queries keep the existing sanitizer, ranking and snippets. Leading `+term` marks a term that cannot be dropped; quoted spans are protected phrase units. For queries containing these protected units, strict matching keeps every unit without dynamic stopword removal. Quotes preserve FTS phrase order; ordinary unquoted terms retain Porter stemming/prefix matching (trigram matching for tools).
-2. Only if that stage has zero eligible rows, drop one **unprotected** term at a time, lowest IDF first. For a fixed corpus, this is highest document frequency first. Frequencies are counted with the actual tokenizer's MATCH expression over the applicable index(es), globally rather than within the result scope (project, path, dates, tags). Unfiltered IDF uses the same echo eligibility as unfiltered result pages: direct Backscroll retrieval-call tool rows (`search_echo=1`, or any serialized invocation accepted by `directsearch.IsSerializedDirectSearchCall` — a `bash command=backscroll search ...` or `exec_command cmd=backscroll search ...` prefix, or a serialized Codex `shell` call whose JSON-encoded argv is exactly `[<shell>, "-c" | "-lc", "backscroll search ..."]`, all recognized in Go over a broad substring prefilter since the accepted separator byte-sequences are unbounded for SQL pattern matching) do not inflate document frequency. Explicit `--content-type tool` keeps those rows in both the page and the IDF count. Equal frequencies drop in original query order. Zero-frequency terms have highest IDF and are not specially discarded. A term that appears only in those excluded echo rows is absent from the unfiltered corpus, so its document frequency is 0 and `--relax` drops it last — the same as any other zero-frequency extra term that can prevent recovery at the two-term floor. Each retry still requires every retained unit, bypassing dynamic stopwords so the retained core cannot silently disappear.
+2. Only if that stage has zero eligible rows, drop one **unprotected** term at a time, lowest IDF first. For a fixed corpus, this is highest document frequency first. Frequencies are counted with the actual tokenizer's MATCH expression over the applicable index(es), globally rather than within the result scope (project, path, dates, tags). Unfiltered IDF uses the same echo eligibility as unfiltered result pages: direct Backscroll retrieval-call tool rows (`search_echo=1`, or any serialized invocation accepted by `directsearch.IsSerializedDirectSearchCall` — a `bash command=backscroll search ...`, `exec_command cmd=backscroll search ...`, or `run_command CommandLine=backscroll search ...` prefix, or a serialized Codex `shell` call whose JSON-encoded argv is exactly `[<shell>, "-c" | "-lc", "backscroll search ..."]`, all recognized in Go over a broad substring prefilter since the accepted separator byte-sequences are unbounded for SQL pattern matching) do not inflate document frequency. Explicit `--content-type tool` keeps those rows in both the page and the IDF count. Equal frequencies drop in original query order. Zero-frequency terms have highest IDF and are not specially discarded. A term that appears only in those excluded echo rows is absent from the unfiltered corpus, so its document frequency is 0 and `--relax` drops it last — the same as any other zero-frequency extra term that can prevent recovery at the two-term floor. Each retry still requires every retained unit, bypassing dynamic stopwords so the retained core cannot silently disappear.
 3. Stop at the first stage with results, or before fewer than **two distinct unprotected terms** remain. Protected terms are additional to that floor. Case-insensitive repeated spellings count once, and a keep marker on any occurrence protects that unit. Queries with at most two unprotected terms perform strict search only. There is no single-term/empty fallback and no global OR.
 
 Stemming/phrase-expansion stages are skipped: stemming is already available and protected phrases must not weaken. Scope widening is always skipped. Project (including cwd-inferred project), source, source-path, content-type, role, dates, and tags are retained at every stage. Tool searches remain on their trigram index even when relaxation is explicitly requested. Existing unfiltered echo exclusion and cross-index RRF still apply.

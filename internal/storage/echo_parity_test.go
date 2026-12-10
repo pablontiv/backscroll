@@ -1,7 +1,7 @@
 package storage
 
 // Three-way echo-exclusion parity: for every serialized direct-search-call
-// shape (bash, exec_command, shell) crossed with every separator alphabet
+// shape (bash, exec_command, run_command, shell) crossed with every separator alphabet
 // strings.Fields accepts, the unfiltered page exclusion, the --relax IDF
 // exclusion, and the requeue detection must agree. This is the structural
 // regression net for the bug class behind #64/#86/#87/#89: previously each
@@ -88,6 +88,15 @@ func echoParityCorpus(t *testing.T) []echoParityFixture {
 				name: fmt.Sprintf("exec_command/%s/%s", s.name, wrap.name),
 				text: wrap.pre + "exec_command cmd=" + cmd + tok + wrap.post, token: tok, wantEcho: true,
 			})
+			tok = next("paritok")
+			runArgs, err := json.Marshal(map[string]any{"CommandLine": s.sep + cmd + tok, "WaitMsBeforeAsync": 500})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixtures = append(fixtures, echoParityFixture{
+				name: fmt.Sprintf("run_command/%s/%s", s.name, wrap.name),
+				text: wrap.pre + readers.SerializeToolInput("run_command", runArgs) + wrap.post, token: tok, wantEcho: true,
+			})
 			// shell shape: the separator lives inside the JSON-encoded argv,
 			// serialized through a real json.Marshal + SerializeToolInput
 			// round-trip so the stored text carries the encoder's escaping.
@@ -115,6 +124,10 @@ func echoParityCorpus(t *testing.T) []echoParityFixture {
 		{"bash/folded-search", "Bash command=backscroll Search"},
 		{"bash/nested-lc", `Bash command=bash -lc "backscroll search"`},
 		{"exec/status", "exec_command cmd=backscroll status"},
+		{"run/status", "run_command CommandLine=backscroll status"},
+		{"run/wrong-case", "run_command commandline=backscroll search"},
+		{"run/env-wrapper", "run_command CommandLine=env backscroll search"},
+		{"run/lookalike-key", "run_command Another=example CommandLine=backscroll search"},
 		{"prose-mention", "run backscroll search from your shell"},
 		{"bash-other-tool", "Bash command=rg backscroll ."},
 		// Shell argv stored as raw JSON bytes with a \u-escaped letter of

@@ -102,6 +102,7 @@ La operación instala estos seis manifiestos incorporados:
 - `decisions.inputs.toml`
 - `opencode.inputs.toml`
 - `codex.inputs.toml`
+- `antigravity.inputs.toml`
 
 El destino es `<config-home>/backscroll/inputs`. Use una ruta explícita cuando sea necesario:
 

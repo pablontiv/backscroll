@@ -38,7 +38,7 @@ Backscroll ships as a **single self-contained binary**: pure Go, built with CGO 
 curl -fsSL https://raw.githubusercontent.com/pablontiv/backscroll/master/install.sh | bash
 ```
 
-Detects your platform (Linux x86_64 / macOS aarch64), installs the binary to `~/.local/bin/`, and runs `backscroll presets install`. The native command installs the shipped Claude, Pi, OMP, decisions, OpenCode, and Codex presets without overwriting existing manifests. The script passes `BACKSCROLL_CONFIG_DIR` through `--config-home` when the variable is set. Otherwise the native command uses `XDG_CONFIG_HOME` or `$HOME/.config`.
+Detects your platform (Linux x86_64 / macOS aarch64), installs the binary to `~/.local/bin/`, and runs `backscroll presets install`. The native command installs the shipped Claude, Pi, OMP, decisions, OpenCode, Codex, and Antigravity presets without overwriting existing manifests. The script passes `BACKSCROLL_CONFIG_DIR` through `--config-home` when the variable is set. Otherwise the native command uses `XDG_CONFIG_HOME` or `$HOME/.config`.
 
 **Windows (PowerShell):**
 
@@ -46,17 +46,17 @@ Detects your platform (Linux x86_64 / macOS aarch64), installs the binary to `~/
 irm https://raw.githubusercontent.com/pablontiv/backscroll/master/install.ps1 | iex
 ```
 
-Installs the binary to `%LOCALAPPDATA%\backscroll\bin\`, adds it to your PATH, and runs `backscroll presets install`. The native command installs the shipped Claude, Pi, OMP, decisions, OpenCode, and Codex presets without overwriting existing manifests. The Windows installer passes `BACKSCROLL_CONFIG_DIR` through `--config-home` when set and otherwise uses `<user-home>\.config`. Compatible with Windows PowerShell 5.1+.
+Installs the binary to `%LOCALAPPDATA%\backscroll\bin\`, adds it to your PATH, and runs `backscroll presets install`. The native command installs the shipped Claude, Pi, OMP, decisions, OpenCode, Codex, and Antigravity presets without overwriting existing manifests. The Windows installer passes `BACKSCROLL_CONFIG_DIR` through `--config-home` when set and otherwise uses `<user-home>\.config`. Compatible with Windows PowerShell 5.1+.
 
 ### Install input presets
 
-Backscroll incorporates the Claude, Pi, OMP, decisions, OpenCode, and Codex input presets. Install missing presets with the native command:
+Backscroll incorporates the Claude, Pi, OMP, decisions, OpenCode, Codex, and Antigravity input presets. Install missing presets with the native command:
 
 ```bash
 backscroll presets install
 ```
 
-The command writes to `<config-home>/backscroll/inputs/`. It preserves every existing file by default. Use `--config-home /absolute/path` to select a config home. Use `--overwrite` only when you intend to replace the six managed names.
+The command writes to `<config-home>/backscroll/inputs/`. It preserves every existing file by default. Use `--config-home /absolute/path` to select a config home. Use `--overwrite` only when you intend to replace the seven managed names.
 
 ```bash
 backscroll presets install --config-home "$HOME/.config" --overwrite
@@ -131,7 +131,7 @@ How a file is re-synced depends on whether its messages carry identity. Sessions
 
 Unchanged bytes are skipped only while their versioned ingestion-semantics fingerprint also matches. Changing the decoder (including its replay epoch), manifest source, or reasoning option schedules an available file for a bounded startup reparse. Expired or unavailable files and their indexed rows remain untouched.
 
-**Every assistant, one index.** Claude Code, Pi, OMP, OpenCode, and Codex each store sessions differently. A dedicated reader per format normalizes them behind one schema, so you search content, not file layouts. Input manifests select a registered reader and its discovery roots; adding a new provider format requires a reader implementation, not only a manifest. Message origin is likewise parser-backed: Backscroll uses native structured actor and tool boundaries, never message text or a historical stored role. An indexed message without sufficient evidence is `unknown`. Startup reparse can enrich a historical `unknown` only while its configured source remains available to its reader. Recovery can also enrich `unknown` by merging a compatible duplicate with proven origin; contradictory proven origins are rejected.
+**Every assistant, one index.** Claude Code, Pi, OMP, OpenCode, Codex, and Antigravity each store sessions differently. A dedicated reader per format normalizes them behind one schema, so you search content, not file layouts. Input manifests select a registered reader and its discovery roots; adding a new provider format requires a reader implementation, not only a manifest. Message origin is likewise parser-backed: Backscroll uses native structured actor and tool boundaries, never message text or a historical stored role. An indexed message without sufficient evidence is `unknown`. Startup reparse can enrich a historical `unknown` only while its configured source remains available to its reader. Recovery can also enrich `unknown` by merging a compatible duplicate with proven origin; contradictory proven origins are rejected.
 
 **Conversation and tool activity are indexed separately, on purpose.** Prose goes to an FTS5 index with a Porter stemmer, so "migrating" finds "migration". Tool text — commands, paths, errors — goes to a trigram index, where an exact substring like `internal/storage/sync.go` matches. An unfiltered query merges both by rank position, which is why a search never has to pick one.
 

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"path"
 	"strings"
+	"unicode"
 )
 
 // IsDirectSearchCommand is the one command boundary every reader shares: the
@@ -64,13 +65,14 @@ func IsCodexDirectSearchCall(tool, arguments string) bool {
 
 // IsSerializedDirectSearchCall reports whether serialized tool-input text, as
 // produced by readers.SerializeToolInput, is a direct `backscroll search`
-// call. It owns all three stored shapes, so the page exclusion, the --relax
+// call. It owns the stored shapes, so the page exclusion, the --relax
 // IDF counting, and the requeue detection can share one strict predicate
 // behind a broad SQL prefilter instead of re-deriving the boundary per path:
 //
 //   - bash:         "Bash command=backscroll search ..." (tool-name token
 //     case-insensitive, key and subcommand exact)
 //   - exec_command: "exec_command cmd=backscroll search ..." (all tokens exact)
+//   - run_command:  "run_command CommandLine=backscroll search ..." (Antigravity)
 //   - shell:        "shell ... command=[\"<shell>\",\"-c\"|\"-lc\",\"<cmd>\"] ..."
 //     (Codex wrapper; the argv is JSON-decoded and fed to the same
 //     IsCodexDirectSearchCall predicate the reader applies at ingest)
@@ -102,6 +104,12 @@ func IsSerializedDirectSearchCall(text string) bool {
 		return len(fields) >= 3 && fields[1] == "command=backscroll" && fields[2] == "search"
 	case fields[0] == "exec_command":
 		return len(fields) >= 3 && fields[1] == "cmd=backscroll" && fields[2] == "search"
+	case fields[0] == "run_command" && len(fields) >= 2:
+		// CommandLine is the first key in the native serialization. Do not
+		// scan free-text values of other arguments for a lookalike key.
+		_, afterTool, _ := strings.Cut(text, fields[0])
+		command, ok := strings.CutPrefix(strings.TrimLeftFunc(afterTool, unicode.IsSpace), "CommandLine=")
+		return ok && IsDirectSearchCommand(command)
 	case strings.EqualFold(fields[0], "shell"):
 		return serializedShellMatches(text)
 	}

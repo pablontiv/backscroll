@@ -225,6 +225,7 @@ func TestEmbeddedPresetsMatchShippedInputs(t *testing.T) {
 		"decisions.inputs.toml",
 		"opencode.inputs.toml",
 		"codex.inputs.toml",
+		"antigravity.inputs.toml",
 	}
 	if !reflect.DeepEqual(presetNames, wantNames) {
 		t.Fatalf("managed preset names = %v, want %v", presetNames, wantNames)
