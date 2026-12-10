@@ -81,8 +81,14 @@ func TestInstallSuccessAndIdempotence(t *testing.T) {
 	if second != (ApplyResult{}) {
 		t.Fatalf("idempotent Apply result = %+v", second)
 	}
-	if got := targetMetadata(t, targetPaths(installer.home, installer.configHome)); !reflect.DeepEqual(got, before) {
-		t.Fatalf("idempotent Apply modified target metadata: before=%v after=%v", before, got)
+	for path, after := range targetMetadata(t, targetPaths(installer.home, installer.configHome)) {
+		initial := before[path]
+		// Reading a symlink may update its atime on filesystems with access-time tracking.
+		if !os.SameFile(initial, after) || initial.Mode() != after.Mode() ||
+			initial.Size() != after.Size() || !initial.ModTime().Equal(after.ModTime()) {
+			t.Fatalf("idempotent Apply modified target metadata for %s", path)
+		}
+		assertLinkTarget(t, path, plan.Source.Path)
 	}
 	if got := receiptPaths(t, installer.state); !reflect.DeepEqual(got, runsBefore) {
 		t.Fatalf("idempotent Apply created a receipt: before=%v after=%v", runsBefore, got)
@@ -1083,7 +1089,11 @@ func TestSerializationAndPrivateStateErrors(t *testing.T) {
 		t.Fatal("writeJSONExclusive replaced an existing receipt")
 	}
 	insecure := filepath.Join(directory, "insecure")
-	if err := os.Mkdir(insecure, 0o755); err != nil {
+	if err := os.Mkdir(insecure, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Set the fixture mode explicitly so a restrictive process umask cannot mask it.
+	if err := os.Chmod(insecure, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := makePrivateDir(insecure); err == nil {

@@ -31,3 +31,7 @@ graphify-out/
 # Calibration worksheets carry private session text — never commit
 docs/eval/corrections-labeling-*.csv
 docs/eval/corrections-labeling-*.md
+
+# Local Dagu delivery artifacts
+/.dagu/state/
+/.dagu/worktrees/

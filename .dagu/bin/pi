@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+case "${BACKSCROLL_PI_PROFILE:-}" in
+  agent-dev|agent-ro) profile=$BACKSCROLL_PI_PROFILE ;;
+  *) echo 'pi shim: BACKSCROLL_PI_PROFILE must be agent-dev or agent-ro' >&2; exit 64 ;;
+esac
+
+# Do not expose this shim to Pi's subprocesses.
+remaining_path="$PATH:"
+pi_path=()
+while [[ -n "$remaining_path" ]]; do
+  entry=${remaining_path%%:*}
+  remaining_path=${remaining_path#*:}
+  [[ "${entry:-.}/pi" -ef "$0" ]] || pi_path+=("$entry")
+done
+PATH=$(IFS=:; printf '%s' "${pi_path[*]}")
+export PATH
+
+# Use literal `pi` so sbx selects its managed Pi launcher. Keep Dagu's step
+# bookkeeping out of sbx, Pi, and their subprocesses.
+exec env -u DAGU_OUTPUT_FILE -u DAG_RUN_LOG_FILE -u DAG_RUN_STEP_NAME \
+  -u BACKSCROLL_PI_PROFILE sbx "$profile" -- pi "$@"

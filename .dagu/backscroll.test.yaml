@@ -1,0 +1,137 @@
+default_mock: {}
+
+cases:
+  - name: no eligible issue skips delivery and cleans up
+    mocks:
+      select_issue:
+        outputs: {number: 0, title: "", body: "", url: "", comments: ""}
+    expect:
+      status: succeeded
+      steps:
+        reserve: skipped
+        fetch_base: skipped
+        prepare_worktree: skipped
+        freeze_dagu: skipped
+        implement: skipped
+        escalate: skipped
+        handler_on.exit: succeeded
+
+  - name: reviewed candidate merges and redispatches
+    mocks: &delivery_mocks
+      select_issue:
+        outputs: {number: 16, title: Delivery, body: Implement it, comments: Review it, url: https://github.com/pablontiv/backscroll/issues/16}
+      reserve:
+        outputs: {path: /tmp/backscroll-test, branch: backscroll/test, max_attempts: "3"}
+      fetch_base:
+        outputs: {base_commit: fetched-sha}
+      implement: {outputs: {outcome: pass}}
+    expect:
+      status: succeeded
+      steps:
+        prepare_worktree:
+          called_with:
+            env: {WORKTREE: /tmp/backscroll-test, WORKTREE_BRANCH: backscroll/test, BASE_COMMIT: fetched-sha}
+            run: {contains: 'delivery.sh" prepare'}
+        freeze_dagu:
+          status: succeeded
+          called_with:
+            env: {WORKTREE: /tmp/backscroll-test}
+            run: {contains: 'source_dir="$WORKTREE/.dagu"'}
+        implement:
+          status: succeeded
+          called_with:
+            with:
+              dag: backscroll-attempt
+              params: {WORKTREE: /tmp/backscroll-test, ISSUE_NUM: "16", WORKTREE_BRANCH: backscroll/test, MAX_ATTEMPTS: "3"}
+        escalate: skipped
+        handler_on.success:
+          called_with:
+            with: {dag: dispatch, params: {TRIGGER_DAG: backscroll}}
+        handler_on.exit:
+          called_with:
+            run: {contains: 'delivery.sh" cleanup'}
+
+  - name: gate rejection consumes one attempt and a corrected candidate merges
+    mocks: &retry_then_pass
+      <<: *delivery_mocks
+      implement:
+        results:
+          - stdout: '{"status":"succeeded","outputValues":{"outcome":"retry"}}'
+            outputs: {outcome: retry}
+          - stdout: '{"status":"succeeded","outputValues":{"outcome":"pass"}}'
+            outputs: {outcome: pass}
+    expect: &passes_after_retry
+      status: succeeded
+      steps:
+        implement: {status: succeeded, attempts: 2}
+        escalate: skipped
+        handler_on.success: succeeded
+        handler_on.exit: succeeded
+
+  - name: QA rejection consumes one attempt and a corrected candidate merges
+    mocks: *retry_then_pass
+    expect: *passes_after_retry
+
+  # Spec 101 mocks the child DAG's outcome at the parent boundary.
+  # attempt.test.sh verifies how the experiment produces that outcome.
+  - name: sandbox experiment rejection consumes one attempt and a corrected candidate merges
+    mocks: *retry_then_pass
+    expect: *passes_after_retry
+
+  - name: terminal CI rejection consumes one attempt and a corrected candidate merges
+    mocks: *retry_then_pass
+    expect: *passes_after_retry
+
+  - name: exhaustion escalates and redispatches after the third attempt
+    mocks:
+      <<: *delivery_mocks
+      implement:
+        results:
+          - stdout: '{"status":"succeeded","outputValues":{"outcome":"retry"}}'
+            outputs: {outcome: retry}
+          - stdout: '{"status":"succeeded","outputValues":{"outcome":"retry"}}'
+            outputs: {outcome: retry}
+          - stdout: '{"status":"succeeded","outputValues":{"outcome":"exhausted"}}'
+            outputs: {outcome: exhausted}
+    expect:
+      status: succeeded
+      steps:
+        implement: {status: succeeded, attempts: 3}
+        escalate:
+          status: succeeded
+          called_with:
+            env: {ISSUE_NUM: "16"}
+            run: {contains: 'delivery.sh" escalate'}
+        handler_on.success: succeeded
+        handler_on.exit: succeeded
+
+  - name: infrastructure failure reports and cleans up without blocking the issue
+    mocks:
+      <<: *delivery_mocks
+      implement:
+        results:
+          - stdout: '{"status":"succeeded","outputValues":{"outcome":"retry"}}'
+            outputs: {outcome: retry}
+          - exit_code: 1
+    expect:
+      status: failed
+      steps:
+        implement: {status: failed, attempts: 2}
+        escalate: aborted
+        handler_on.failure: succeeded
+        handler_on.exit: succeeded
+
+  - name: preflight failure cleans up the standalone checkout before implementation
+    mocks:
+      <<: *delivery_mocks
+      prepare_worktree:
+        results:
+          - exit_code: 69
+    expect:
+      status: failed
+      steps:
+        prepare_worktree: failed
+        freeze_dagu: aborted
+        implement: aborted
+        handler_on.failure: succeeded
+        handler_on.exit: succeeded
