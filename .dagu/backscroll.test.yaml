@@ -72,10 +72,8 @@ cases:
     mocks: *retry_then_pass
     expect: *passes_after_retry
 
-  # Spec 101 mocks the child DAG's outcome at the parent boundary.
-  # attempt.test.sh exercises the real watchdog and finish path; here verify
-  # that the parent repeats after the child reports retry.
-  - name: sandbox experiment inactivity consumes one attempt and a progressing retry merges
+  # The child triages failures before reporting an outcome to the parent.
+  - name: confirmed experiment candidate failure consumes an attempt and retries implementation
     mocks: *retry_then_pass
     expect: *passes_after_retry
 

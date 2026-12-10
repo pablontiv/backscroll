@@ -160,6 +160,7 @@ set -eu
 [[ "$1 $2" == 'agent-exp --' ]]
 [[ "$PWD" == "$RUN_STATE"/experiment-launch.* ]]
 [[ -z "$(ls -A)" ]]
+printf 'sandbox launched\n' >>"$ATTEMPT_DIR/launches"
 if [[ "$EXPERIMENT_CASE" == infrastructure ]]; then
   cat >/dev/null
   echo 'sandbox startup failed' >&2
@@ -178,8 +179,15 @@ cp "${script%/*}/bin/experiment-watchdog.py" "$DAGU_DIR/bin/"
 touch "$ARTIFACTS/issue.txt" "$DAGU_DIR/roles/impl.md"
 cat > "$RUN_STATE/bin/backscroll" <<'BINARY'
 #!/usr/bin/env bash
-[[ "$1" == status ]] || exit 2
-echo 'candidate binary executed'
+case "$1" in
+  status) echo 'candidate binary executed' ;;
+  stall)
+    printf 'last visible output before stall'
+    if [[ "$EXPERIMENT_CASE" == closed ]]; then exec >/dev/null 2>&1; fi
+    sleep 8
+    ;;
+  *) exit 2 ;;
+esac
 BINARY
 chmod +x "$RUN_STATE/bin/backscroll"
 cat > "$tmp/experiment.sh" <<'EXPERIMENT'
@@ -195,11 +203,12 @@ echo 'experiment stderr' >&2
 EXPERIMENT
 
 export EXPERIMENT_IDLE_SECONDS=2
-for scenario in pass progress idle closed fail missing empty infrastructure; do
-  export EXPERIMENT_CASE="$scenario" ATTEMPT_DIR="$tmp/experiment-$scenario"
+for scenario in pass progress idle closed repair missing empty syntax shebang helper bad_verdict unresolved missing_verdict infrastructure; do
+  export EXPERIMENT_CASE="$scenario" ATTEMPT_DIR="$tmp/experiment-$scenario" SESSIONS="$tmp/sessions-$scenario"
   printf '0\n' >"$RUN_STATE/count"
   bash "$script" begin | jq -e '.implement == true'
-  [[ ! -e "$SESSIONS/experiment/experiment.sh" ]]
+  harness="$SESSIONS/experiment/experiment.sh"
+  verdict="$SESSIONS/experiment/experiment-verdict.txt"
   case "$scenario" in
     missing) ;;
     empty) touch "$SESSIONS/experiment/experiment.sh" ;;
@@ -218,15 +227,39 @@ EXPERIMENT
           ;;
         idle|closed)
           cat >>"$SESSIONS/experiment/experiment.sh" <<'EXPERIMENT'
-printf 'last visible output before stall'
-if [[ "$EXPERIMENT_CASE" == closed ]]; then exec >/dev/null 2>&1; fi
-sleep 8 &
-wait
+if [[ "$EXPERIMENT_CASE" == closed ]]; then exec ./backscroll stall; fi
+./backscroll stall
 printf '\nshould not reach here\n'
 EXPERIMENT
           ;;
-        fail)
-          printf 'echo fixture-assertion-failed >&2\nexit 3\n' >>"$SESSIONS/experiment/experiment.sh"
+        repair)
+          cat >>"$harness" <<'EXPERIMENT'
+mkdir -p big/sessions/{base,big}
+touch big/sessions/{base,big}/sample
+count=0
+for path in "$PWD"/big/sessions/*/*; do
+  if [[ "$path" == */big/* ]]; then count=$((count + 1)); fi
+done
+printf 'bulk partition count: %s (expected 1)\n' "$count"
+[[ "$count" == 1 ]]
+EXPERIMENT
+          ;;
+        unresolved|missing_verdict)
+          printf 'echo fixture-assertion-failed >&2\nexit 3\n' >>"$harness"
+          ;;
+        syntax|bad_verdict)
+          printf 'if then\n' >>"$harness"
+          ;;
+        shebang)
+          { printf '#!/bin/bash\n'; tail -n +2 "$tmp/experiment.sh"; } >"$harness"
+          ;;
+        helper)
+          cat >>"$harness" <<'EXPERIMENT'
+cat >helper.sh <<'HELPER'
+#!/bin/bash -e
+true
+HELPER
+EXPERIMENT
           ;;
       esac
       ;;
@@ -259,8 +292,11 @@ EXPERIMENT
     continue
   fi
   [[ "$rc" == 0 ]]
+  export EXPERIMENT_STATUS
+  EXPERIMENT_STATUS="$(jq -er .status "$output")"
   if [[ "$scenario" == pass || "$scenario" == progress ]]; then
-    jq -e '.passed == true' "$output"
+    [[ "$EXPERIMENT_STATUS" == passed ]]
+    bash "$script" resolve_experiment | jq -e '.passed == true'
     cmp "$ARTIFACTS/experiment.log" "$live_log"
     [[ ! -e "$ATTEMPT_DIR/stage" ]]
     cmp "$SESSIONS/experiment/experiment.sh" "$ARTIFACTS/experiment.sh"
@@ -273,25 +309,87 @@ EXPERIMENT
       ! grep -Fq 'Experiment inactivity' "$live_log" || exit 1
     fi
   else
-    jq -e '.passed == false' "$output"
-    [[ $(cat "$ATTEMPT_DIR/stage") == experiment ]]
-    bash "$script" finish | jq -e '.outcome == "retry"'
-    [[ $(cat "$RUN_STATE/stage") == experiment && $(cat "$RUN_STATE/count") == 1 ]]
-    if [[ "$scenario" == fail ]]; then
-      grep -Fxq 'fixture-assertion-failed' "$ATTEMPT_DIR/experiment.log"
-      grep -Fxq 'exit 3' "$RUN_STATE/diagnostics"
-      grep -Fxq 'fixture-assertion-failed' "$RUN_STATE/diagnostics"
-      cmp "$ATTEMPT_DIR/experiment.sh" "$SESSIONS/experiment/experiment.sh"
-    elif [[ "$scenario" == idle || "$scenario" == closed ]]; then
-      cmp "$ATTEMPT_DIR/experiment.log" "$live_log"
-      cmp "$ATTEMPT_DIR/experiment.log" "$SESSIONS/qa/experiment.log"
-      grep -Fxq 'last visible output before stall' "$RUN_STATE/diagnostics"
-      grep -Fxq 'Experiment inactivity: no output for 2s; terminated.' "$RUN_STATE/diagnostics"
-      ! grep -Fq 'should not reach here' "$live_log" || exit 1
-    else
-      grep -Fq 'experiment.sh is missing or empty' "$RUN_STATE/diagnostics"
-      [[ ! -e "$ATTEMPT_DIR/experiment.sh" && ! -e "$SESSIONS/qa/experiment.log" ]]
-    fi
+    initial="$ATTEMPT_DIR/experiment-initial"
+    [[ ! -e "$ATTEMPT_DIR/stage" && ! -e "$SESSIONS/qa/experiment.log" ]]
+    cmp "$initial/experiment.log" "$live_log"
+    cmp "$initial/experiment.log" "$SESSIONS/experiment/experiment.log"
+    case "$scenario" in
+      idle|closed|repair|unresolved|missing_verdict)
+        [[ "$EXPERIMENT_STATUS" == failed ]]
+        cmp "$initial/experiment.sh" "$harness"
+        grep -Fxq 'candidate binary executed' "$live_log"
+        ;;
+      *)
+        [[ "$EXPERIMENT_STATUS" == preflight_failed && ! -e "$ATTEMPT_DIR/launches" ]]
+        grep -Fq 'Experiment script defect:' "$live_log"
+        if grep -Fq 'candidate binary executed' "$live_log"; then exit 1; fi
+        case "$scenario" in
+          syntax|bad_verdict) grep -Fq 'failed bash -n syntax validation' "$live_log" ;;
+          shebang|helper) grep -Fq 'hardcoded /bin/bash shebang' "$live_log" ;;
+          missing|empty) grep -Fq 'experiment.sh is missing or empty' "$live_log" ;;
+        esac
+        ;;
+    esac
+    case "$scenario" in
+      idle|closed)
+        printf 'CANDIDATE_FAILURE\nThe command stalled after printing its partial result.\n' >"$verdict"
+        bash "$script" resolve_experiment | jq -e '.passed == false'
+        [[ $(cat "$ATTEMPT_DIR/stage") == experiment ]]
+        bash "$script" finish | jq -e '.outcome == "retry"'
+        grep -Fq 'The command stalled' "$RUN_STATE/diagnostics"
+        grep -Fxq 'last visible output before stall' "$RUN_STATE/diagnostics"
+        grep -Fxq 'Experiment inactivity: no output for 2s; terminated.' "$RUN_STATE/diagnostics"
+        ! grep -Fq 'should not reach here' "$live_log" || exit 1
+        [[ $(cat "$RUN_STATE/count") == 1 ]]
+        retry_dir="$ATTEMPT_DIR/retry"
+        ATTEMPT_DIR="$retry_dir" bash "$script" begin | jq -e '.implement == true'
+        cmp "$initial/experiment.sh" "$harness"
+        cmp "$initial/experiment.log" "$SESSIONS/experiment/experiment.log"
+        [[ $(cat "$RUN_STATE/count") == 2 && ! -e "$verdict" ]]
+        grep -Fq 'Confirmed sandbox experiment candidate failure' "$retry_dir/implementation.md"
+        ;;
+      bad_verdict|unresolved|missing_verdict)
+        case "$scenario" in
+          bad_verdict) printf 'CANDIDATE_FAILURE\nBlame the candidate for a syntax error.\n' >"$verdict" ;;
+          unresolved) printf 'REPAIR\n' >"$verdict"; printf 'echo unsuccessful-repair\n' >>"$harness" ;;
+        esac
+        rc=0
+        bash "$script" resolve_experiment >"$output" 2>"$ATTEMPT_DIR/resolve.log" || rc=$?
+        [[ "$rc" == 65 && ! -s "$output" && ! -e "$ATTEMPT_DIR/stage" ]]
+        [[ $(cat "$RUN_STATE/count") == 1 && ! -e "$SESSIONS/qa/experiment.log" ]]
+        grep -Fq 'no candidate rejection recorded' "$ATTEMPT_DIR/resolve.log"
+        if [[ "$scenario" == unresolved ]]; then
+          [[ $(wc -l <"$ATTEMPT_DIR/launches") == 2 ]]
+        fi
+        ;;
+      *)
+        if [[ "$scenario" == repair ]]; then
+          grep -Fxq 'bulk partition count: 2 (expected 1)' "$initial/experiment.log"
+          # Narrow the selector without changing the assertion or fixtures.
+          replacement='== "$PWD/big/sessions/big/"*'
+          original='== */big/*'
+          contents="$(<"$initial/experiment.sh")"
+          printf '%s\n' "${contents/"$original"/"$replacement"}" >"$harness"
+        else
+          cp "$tmp/experiment.sh" "$harness"
+        fi
+        printf 'REPAIR\n' >"$verdict"
+        # A successful repair does not need another implementation slot.
+        cp "$RUN_STATE/bin/backscroll" "$ATTEMPT_DIR/original-binary"
+        MAX_ATTEMPTS=1 bash "$script" resolve_experiment | jq -e '.passed == true'
+        [[ $(cat "$RUN_STATE/count") == 1 && ! -e "$ATTEMPT_DIR/stage" ]]
+        cmp "$ATTEMPT_DIR/original-binary" "$RUN_STATE/bin/backscroll"
+        cmp "$harness" "$SESSIONS/qa/experiment.sh"
+        cmp "$ARTIFACTS/experiment.log" "$SESSIONS/qa/experiment.log"
+        cmp "$ARTIFACTS/experiment.log" "$SESSIONS/experiment/experiment.log"
+        cmp "$initial/experiment.log" "$live_log"
+        grep -Fxq 'candidate binary executed' "$ARTIFACTS/experiment.log"
+        if [[ "$scenario" == repair ]]; then
+          grep -Fxq 'bulk partition count: 1 (expected 1)' "$ARTIFACTS/experiment.log"
+          [[ $(wc -l <"$ATTEMPT_DIR/launches") == 2 ]]
+        fi
+        ;;
+    esac
   fi
   [[ -z "$(git status --porcelain)" ]]
 done

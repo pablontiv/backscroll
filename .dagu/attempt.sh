@@ -45,20 +45,46 @@ gate_command() {
   esac
 }
 
+experiment_preflight() {
+  local snapshot="$ARTIFACTS/experiment.sh" rc
+  if [[ ! -f "$snapshot" ]]; then
+    echo 'Experiment script defect: experiment.sh is missing or empty (a non-empty regular file is required).'
+    return 10
+  fi
+  if ! env -u BASH_ENV bash -n -- "$snapshot"; then
+    echo 'Experiment script defect: experiment.sh failed bash -n syntax validation.'
+    return 10
+  fi
+  # Scan literal shebangs throughout the source, including helper heredocs
+  # and quoted printf strings. This is not analysis of dynamically built code.
+  if LC_ALL=C grep -nE '#![[:blank:]]*/bin/bash([^[:alnum:]_./-]|$)' "$snapshot"; then
+    echo 'Experiment script defect: hardcoded /bin/bash shebang; use #!/usr/bin/env bash or #!/bin/sh (including helpers).'
+    return 10
+  else
+    rc=$?
+    if (( rc != 1 )); then return "$rc"; fi
+  fi
+}
+
 run_experiment() {
-  local script="$SESSIONS/experiment/experiment.sh" passed=false launcher_dir
+  local script="$SESSIONS/experiment/experiment.sh" launcher_dir rc=0
   local idle_seconds="${EXPERIMENT_IDLE_SECONDS:-120}"
   local -a status
-  if [[ ! -f "$script" || -L "$script" || ! -s "$script" ]]; then
-    printf 'experiment.sh is missing or empty (a non-empty regular file is required).\n' |
-      record_rejection experiment
+  rm -f -- "$ARTIFACTS/experiment.sh"
+  if [[ -f "$script" && ! -L "$script" && -s "$script" ]]; then
+    cp --remove-destination "$script" "$ARTIFACTS/experiment.sh"
+  fi
+  experiment_preflight >"$ARTIFACTS/experiment.log" 2>&1 || rc=$?
+  experiment_status=preflight_failed
+  if (( rc != 0 )); then
+    cat "$ARTIFACTS/experiment.log" >&2
+    if (( rc != 10 )); then exit "$rc"; fi
   else
     command -v sbx >/dev/null || { echo 'ERROR: sbx is unavailable' >&2; exit 69; }
     if [[ ! "$idle_seconds" =~ ^[1-9][0-9]{0,4}$ ]] || (( idle_seconds > 86400 )); then
       echo 'ERROR: EXPERIMENT_IDLE_SECONDS must be an integer between 1 and 86400.' >&2
       exit 64
     fi
-    cp --remove-destination "$script" "$ARTIFACTS/experiment.sh"
     # The launcher grants its working directory write access. Give it an
     # empty directory instead of the checkout or delivery state.
     launcher_dir="$(mktemp -d "$RUN_STATE/experiment-launch.XXXXXX")"
@@ -96,17 +122,65 @@ run_experiment() {
       echo 'Could not stream the candidate binary and experiment script.' >&2
       exit "${status[0]}"
     fi
-    cp --remove-destination "$ARTIFACTS"/{experiment.sh,experiment.log} "$SESSIONS/qa/"
-    if (( status[1] == 10 )); then
-      {
-        printf 'Sandbox experiment failed.\n\nexperiment.sh\n'
-        cat "$ARTIFACTS/experiment.sh"
-        printf '\nexperiment.log (last 60 lines)\n'
-        tail -n 60 "$ARTIFACTS/experiment.log"
-      } | record_rejection experiment
-    else
-      passed=true
+    experiment_status=failed
+    if (( status[1] == 0 )); then
+      experiment_status=passed
+      cp --remove-destination "$ARTIFACTS"/{experiment.sh,experiment.log} "$SESSIONS/qa/"
     fi
+  fi
+  cp --remove-destination "$ARTIFACTS/experiment.log" "$SESSIONS/experiment/experiment.log"
+}
+
+resolve_experiment() {
+  local verdict="$SESSIONS/experiment/experiment-verdict.txt" decision evidence
+  local initial="$ATTEMPT_DIR/experiment-initial" passed=false
+  case "$EXPERIMENT_STATUS" in
+    passed|preflight_failed|failed) ;;
+    *) echo 'Invalid initial experiment status.' >&2; exit 65 ;;
+  esac
+  if [[ "$EXPERIMENT_STATUS" == passed ]]; then
+    passed=true
+  else
+    [[ -f "$verdict" && ! -L "$verdict" ]] || {
+      echo 'Experiment triage did not provide a verdict; no candidate rejection recorded.' >&2
+      exit 65
+    }
+    cp --remove-destination "$verdict" "$ATTEMPT_DIR/experiment-verdict.txt"
+    verdict="$ATTEMPT_DIR/experiment-verdict.txt"
+    decision="$(head -n 1 "$verdict")"
+    case "$decision" in
+      REPAIR)
+        run_experiment
+        if [[ "$experiment_status" != passed ]]; then
+          echo 'Experiment still failed after the single repair; no candidate rejection recorded.' >&2
+          exit 65
+        fi
+        passed=true
+        ;;
+      CANDIDATE_FAILURE)
+        # A preflight defect is never candidate evidence. A verdict must
+        # explain a failure of the exact harness that actually ran.
+        evidence="$(tail -n +2 "$verdict")"
+        if [[ "$EXPERIMENT_STATUS" != failed || ! "$evidence" =~ [^[:space:]] ||
+              ! -f "$SESSIONS/experiment/experiment.sh" || -L "$SESSIONS/experiment/experiment.sh" ]] ||
+           ! cmp -s "$initial/experiment.sh" "$SESSIONS/experiment/experiment.sh"; then
+          echo 'Invalid candidate failure verdict; no candidate rejection recorded.' >&2
+          exit 65
+        fi
+        {
+          printf 'Confirmed sandbox experiment candidate failure.\n\n'
+          cat "$verdict"
+          printf '\nexperiment.sh\n'
+          cat "$initial/experiment.sh"
+          printf '\nexperiment.log (last 60 lines)\n'
+          tail -n 60 "$initial/experiment.log"
+        } | record_rejection experiment
+        ;;
+      *)
+        echo 'Experiment triage verdict must be REPAIR or CANDIDATE_FAILURE; no candidate rejection recorded.' >&2
+        exit 65
+        ;;
+    esac
   fi
   jq -cn --argjson passed "$passed" '{$passed}'
 }
@@ -284,7 +358,8 @@ deliver() {
 case "${1:?expected attempt operation}" in
   begin)
     mkdir -p "$ATTEMPT_DIR" "$SESSIONS"/{implement,experiment,qa}
-    rm -f -- "$SESSIONS/experiment/experiment.sh" \
+    # Keep the author harness and latest log across implementation attempts.
+    rm -f -- "$SESSIONS/experiment/experiment-verdict.txt" \
       "$SESSIONS/qa"/{experiment.sh,experiment.log} "$ARTIFACTS"/{experiment.sh,experiment.log}
     : >"$ARTIFACTS/gate.log"
     : >"$ARTIFACTS/diff.md"
@@ -391,7 +466,21 @@ case "${1:?expected attempt operation}" in
     jq -cn --argjson passed "$passed" '{$passed}'
     ;;
   experiment)
+    rm -f -- "$SESSIONS/experiment/experiment-verdict.txt"
     run_experiment
+    if [[ "$experiment_status" != passed ]]; then
+      initial="$ATTEMPT_DIR/experiment-initial"
+      mkdir -p "$initial"
+      cp --remove-destination "$ARTIFACTS/experiment.log" "$initial/"
+      rm -f -- "$initial/experiment.sh"
+      if [[ -f "$ARTIFACTS/experiment.sh" ]]; then
+        cp --remove-destination "$ARTIFACTS/experiment.sh" "$initial/"
+      fi
+    fi
+    jq -cn --arg status "$experiment_status" '{$status}'
+    ;;
+  resolve_experiment)
+    resolve_experiment
     ;;
   verify)
     passed=false
@@ -429,9 +518,9 @@ case "${1:?expected attempt operation}" in
       rm -f "$RUN_STATE/stage" "$RUN_STATE/diagnostics"
     fi
     cp "$ARTIFACTS"/{gate.log,diff.md,qa.log,ci.log} "$ATTEMPT_DIR/"
-    if [[ -f "$ARTIFACTS/experiment.sh" ]]; then
-      cp "$ARTIFACTS"/{experiment.sh,experiment.log} "$ATTEMPT_DIR/"
-    fi
+    for file in experiment.sh experiment.log; do
+      if [[ -f "$ARTIFACTS/$file" ]]; then cp "$ARTIFACTS/$file" "$ATTEMPT_DIR/"; fi
+    done
     jq -cn --arg outcome "$outcome" '{$outcome}'
     ;;
   *) exit 64 ;;
