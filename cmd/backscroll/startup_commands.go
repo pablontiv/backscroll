@@ -10,6 +10,7 @@ const (
 	startupMutation     startupCommandClass = "mutation"
 	startupRemediation  startupCommandClass = "remediation"
 	startupBypass       startupCommandClass = "bypass"
+	startupRequestRead  startupCommandClass = "request-read"
 	startupClassKey                         = "backscroll.io/startup-class"
 )
 
@@ -17,7 +18,7 @@ func startupCommandClassFor(cmd *cobra.Command) (startupCommandClass, bool) {
 	for current := cmd; current != nil; current = current.Parent() {
 		class := startupCommandClass(current.Annotations[startupClassKey])
 		switch class {
-		case startupSnapshotRead, startupMetadataRead, startupMutation, startupRemediation, startupBypass:
+		case startupSnapshotRead, startupMetadataRead, startupMutation, startupRemediation, startupBypass, startupRequestRead:
 			return class, true
 		}
 	}

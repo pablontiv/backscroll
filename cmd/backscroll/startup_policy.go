@@ -248,7 +248,7 @@ query merges both by rank position (RRF).`,
 				return err
 			}
 			class, _ := startupCommandClassFor(cmd)
-			if class == startupBypass {
+			if class == startupBypass || class == startupRequestRead {
 				return nil
 			}
 			ctx := cmd.Context()
@@ -294,6 +294,7 @@ query merges both by rank position (RRF).`,
 	registerStartupCommand(root, startupRemediation, newRecoverCmd(stdout, stderr, syncService, execute))
 	registerStartupCommand(root, startupBypass, newSkillCmd(stdout))
 	registerStartupCommand(root, startupBypass, newPresetsCmd(stdout))
+	registerStartupCommand(root, startupRequestRead, newServeCmd(stdout, stderr, policy))
 
 	return root
 }

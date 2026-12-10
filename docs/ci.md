@@ -39,7 +39,7 @@ The complete package race commands remain useful for local diagnostics and demon
 | Job or step | Decision and moment | Contract protected | Measured baseline cost |
 |---|---|---|---:|
 | Crossbeam `go-ci` light profile | **Keep on pull request, push, and schedule.** Run the full package suite without `-race` and enforce aggregate statement coverage at 85%. | Compilation, behavior, and the merge-blocking coverage floor. | 444 s before test optimization |
-| Concurrency-focused race matrix | **Keep on pull request, push, and schedule; optimize to tests that exercise concurrent behavior.** Split command coordination/update/cancellation, storage concurrency/transaction/cancellation, and complete `internal/autoupdate` + `internal/startuplock` suites across three runners. The plain coverage job still runs every test. | Goroutine lifecycle, SQLite concurrent-open/transaction behavior, update publication, and startup-lock ownership without repeating every serial behavior assertion under `-race`. | Full-package baselines above; the matrix pays only the slowest concurrency-focused leg |
+| Concurrency-focused race matrix | **Keep on pull request, push, and schedule; optimize to tests that exercise concurrent behavior.** Split command coordination/update/cancellation, storage concurrency/transaction/cancellation, and complete `internal/autoupdate`, `internal/startuplock`, and `internal/mcp` suites across three runners. The plain coverage job still runs every test. | Goroutine lifecycle, SQLite concurrent-open/transaction behavior, update publication, and startup-lock ownership without repeating every serial behavior assertion under `-race`. | Full-package baselines above; the matrix pays only the slowest concurrency-focused leg |
 | Gitleaks | **Keep on pull request, push, and schedule.** | Secret disclosure in tracked changes. | 9 s |
 | Native durability matrix | **Move from pull request to push-to-main and schedule.** | Real filesystem durability and recovery behavior on Linux, macOS, and Windows. | 25 / 45 / 61 s in parallel |
 | Durability standalone `go build ./...` | **Remove.** The immediately following `go test` compiles the production packages for the native runner. | No additional contract. | About 2–4 s inside each durability job |
@@ -58,7 +58,7 @@ The complete package race commands remain useful for local diagnostics and demon
 The merge gate starts these independent jobs together:
 
 1. `ci`: Crossbeam light Go CI, including aggregate coverage `>=85%`.
-2. `race`: three concurrency-focused matrix legs for command coordination/update/cancellation, storage concurrency/transactions, and the complete autoupdate/startuplock packages.
+2. `race`: three concurrency-focused matrix legs for command coordination/update/cancellation, storage concurrency/transactions, and the complete autoupdate, startuplock, and MCP transport packages.
 3. `gitleaks`: tracked-secret scanning.
 4. `candidate`: the only required aggregate; it runs with `always()` and accepts only `success` from all three dependencies.
 

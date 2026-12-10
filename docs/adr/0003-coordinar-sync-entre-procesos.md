@@ -60,7 +60,7 @@ El alcance se limita a filesystems locales confiables, consistente con la restri
 - Las consultas concurrentes permanecen disponibles sobre una snapshot transaccional consistente.
 - La terminación del owner no deja ownership permanente.
 - Las mutaciones y recovery quedan serializados con startup sync.
-- El diseño funciona tanto para clientes CLI como para una futura superficie MCP.
+- El diseño funciona tanto para clientes CLI como para [`backscroll serve` (MCP)](../mcp.md), que usa el mismo coordinador por llamada de herramienta.
 
 ### Negativas
 

@@ -34,7 +34,7 @@ jobs:
               go test -race -count=1 ./internal/storage
               -run '^Test.*(Concurrent|Cancellation|Canceled|Atomic|TransactionGate|Busy|Lock|LiveWAL|EEXIST)'
           - name: runtime
-            command: go test -race -count=1 ./internal/autoupdate ./internal/startuplock
+            command: go test -race -count=1 ./internal/autoupdate ./internal/startuplock ./internal/mcp
     runs-on: ubuntu-latest
     permissions:
       contents: read

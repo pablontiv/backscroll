@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 )
@@ -54,6 +55,11 @@ type FailurePatternWeekly struct {
 // optionally stratified by tag and time window. NULL and empty command heads
 // share the empty-string unknown group; no command is inferred.
 func (d *Database) AggregateCommands(opts AggregateOptions) ([]CommandPattern, error) {
+	return d.AggregateCommandsContext(context.Background(), opts)
+}
+
+// AggregateCommandsContext is AggregateCommands with cancellation.
+func (d *Database) AggregateCommandsContext(ctx context.Context, opts AggregateOptions) ([]CommandPattern, error) {
 	cte, args := eligibleToolEvents(opts.Project, opts.Tag, opts.StartDate, opts.EndDate)
 	query := cte + `SELECT tool_name, COALESCE(command_head, '') AS command_head, COUNT(*) as cnt
 FROM eligible_tool_events
@@ -66,7 +72,7 @@ ORDER BY cnt DESC, tool_name, command_head
 
 	query, args = appendPagination(query, args, opts.Limit, opts.Offset)
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := d.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query commands: %w", err)
 	}
@@ -139,11 +145,27 @@ ORDER BY week DESC, cnt DESC, tool_name, command_head
 // reports the coverage denominator: the count of events with ANY non-NULL
 // is_error signal, so callers can see how much of the corpus carries a signal.
 func (d *Database) AggregateFailures(opts AggregateOptions) ([]FailurePattern, error) {
-	cte, args := eligibleToolEvents(opts.Project, opts.Tag, opts.StartDate, opts.EndDate)
-	var totalSignalled int
-	if err := d.db.QueryRow(cte+`SELECT COUNT(*) FROM eligible_tool_events WHERE is_error IS NOT NULL`, args...).Scan(&totalSignalled); err != nil {
-		return nil, fmt.Errorf("count signalled events: %w", err)
+	rows, _, err := d.FailureReportContext(context.Background(), opts)
+	return rows, err
+}
+
+// FailureReportContext reads the failure page and its census in one snapshot.
+func (d *Database) FailureReportContext(ctx context.Context, opts AggregateOptions) ([]FailurePattern, FailureCensus, error) {
+	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, FailureCensus{}, err
 	}
+	defer tx.Rollback()
+	cte, args := eligibleToolEvents(opts.Project, opts.Tag, opts.StartDate, opts.EndDate)
+	census, err := failureCensus(ctx, tx, cte, args)
+	if err != nil {
+		return nil, FailureCensus{}, err
+	}
+	rows, err := failurePatterns(ctx, tx, cte, args, opts, census.SignalledEvents)
+	return rows, census, err
+}
+
+func failurePatterns(ctx context.Context, tx *sql.Tx, cte string, args []any, opts AggregateOptions, totalSignalled int) ([]FailurePattern, error) {
 	query := cte + `SELECT tool_name, is_error, exit_code, COUNT(*) as cnt
 FROM eligible_tool_events
 WHERE is_error = 1
@@ -155,7 +177,7 @@ ORDER BY cnt DESC, tool_name, is_error DESC, exit_code
 
 	query, args = appendPagination(query, args, opts.Limit, opts.Offset)
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query failures: %w", err)
 	}
@@ -285,8 +307,16 @@ type FailureCensusWeekly struct {
 
 func (d *Database) FailureCensus(opts AggregateOptions) (FailureCensus, error) {
 	cte, args := eligibleToolEvents(opts.Project, opts.Tag, opts.StartDate, opts.EndDate)
+	return failureCensus(context.Background(), d.db, cte, args)
+}
+
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func failureCensus(ctx context.Context, db rowQuerier, cte string, args []any) (FailureCensus, error) {
 	var c FailureCensus
-	err := d.db.QueryRow(cte+`SELECT COUNT(*), COUNT(is_error), COUNT(*)-COUNT(is_error) FROM eligible_tool_events`, args...).Scan(&c.TotalEvents, &c.SignalledEvents, &c.UnsignalledEvents)
+	err := db.QueryRowContext(ctx, cte+`SELECT COUNT(*), COUNT(is_error), COUNT(*)-COUNT(is_error) FROM eligible_tool_events`, args...).Scan(&c.TotalEvents, &c.SignalledEvents, &c.UnsignalledEvents)
 	if err != nil {
 		return c, fmt.Errorf("failure census: %w", err)
 	}

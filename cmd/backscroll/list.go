@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/pablontiv/backscroll/internal/config"
+	"github.com/pablontiv/backscroll/internal/services"
 	"github.com/pablontiv/backscroll/internal/storage"
 )
 
@@ -111,7 +112,7 @@ func runList(ctx context.Context, stdout, stderr io.Writer, cfg *config.Config,
 	}
 	defer func() { retErr = closeIndexDB(db, retErr) }()
 
-	sessions, err := db.ListItemsV2(storage.ListOptions{
+	sessions, err := (services.QueryService{DB: db}).List(ctx, storage.ListOptions{
 		Project: project, AllProjects: allProjects, Order: order, Limit: limit, Offset: offset,
 	})
 	if err != nil {

@@ -23,7 +23,7 @@ test:
 race:
     go test -race -count=1 ./cmd/backscroll -run '^(Test.*(Concurrent|Coordination|CoordinateStartup|Cancellation|Canceled|Atomic|Goroutine|Staging|Signal|Lock)|TestProductionUpdater.*)$'
     go test -race -count=1 ./internal/storage -run '^Test.*(Concurrent|Cancellation|Canceled|Atomic|TransactionGate|Busy|Lock|LiveWAL|EEXIST)'
-    go test -race -count=1 ./internal/autoupdate ./internal/startuplock
+    go test -race -count=1 ./internal/autoupdate ./internal/startuplock ./internal/mcp
 
 # Native skill and preset unit tests plus hermetic CLI E2E tests.
 test-skills:

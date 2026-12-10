@@ -11,7 +11,7 @@ import (
 
 	"github.com/pablontiv/backscroll/internal/config"
 	"github.com/pablontiv/backscroll/internal/models"
-	"github.com/pablontiv/backscroll/internal/sequences"
+	"github.com/pablontiv/backscroll/internal/services"
 	"github.com/pablontiv/backscroll/internal/storage"
 )
 
@@ -202,6 +202,7 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 		TrendWeekly: trend,
 	}
 
+	query := services.QueryService{DB: db}
 	// Execute aggregation
 	if kind == "commands" {
 		if trend {
@@ -301,7 +302,7 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 				}
 			}
 		} else {
-			results, err := db.AggregateCommands(opts)
+			results, err := query.Commands(ctx, opts)
 			if err != nil {
 				return fmt.Errorf("aggregate commands: %w", err)
 			}
@@ -363,7 +364,7 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 		}
 
 	} else if kind == "failures" {
-		return renderFailurePatterns(stdout, stderr, db, opts, trend, mode == outputJSON, mode == outputRobot, allProjects)
+		return renderFailurePatterns(ctx, stdout, stderr, db, opts, trend, mode == outputJSON, mode == outputRobot, allProjects)
 
 	} else if kind == "templates" {
 		templateOpts := storage.TemplateQueryOpts{
@@ -373,7 +374,7 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 			After:      after,
 			Before:     before,
 		}
-		results, err := db.AggregateTemplates(templateOpts)
+		results, err := query.Templates(ctx, templateOpts)
 		if err != nil {
 			return fmt.Errorf("aggregate templates: %w", err)
 		}
@@ -392,18 +393,7 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 			return nil
 		}
 
-		// Apply pagination
-		if offset > len(results) {
-			offset = len(results)
-		}
-		end := len(results)
-		if limit > 0 && limit < len(results)-offset {
-			end = offset + limit
-		}
-		if end > len(results) {
-			end = len(results)
-		}
-		results = results[offset:end]
+		results = services.PatternPage(results, limit, offset)
 
 		if mode == outputJSON {
 			data := map[string]interface{}{
@@ -478,7 +468,7 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 			Offset:        offset,
 			PendingOnly:   pending,
 		}
-		results, err := db.AggregateCorrections(correctionOpts)
+		results, err := query.Corrections(ctx, correctionOpts)
 		if err != nil {
 			return fmt.Errorf("aggregate corrections: %w", err)
 		}
@@ -574,42 +564,11 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 		}
 
 	} else if kind == "sequences" {
-		// Defaults for sequences
-		if minSupport == 0 {
-			minSupport = 3
-		}
-		if minLength == 0 {
-			minLength = 2
-		}
-		if maxLength == 0 {
-			maxLength = 6
-		}
-
-		// Limit/Offset paginate mined patterns below, never the input corpus.
-		seqs, err := db.LoadToolSequences(storage.LoadSequencesOpts{
-			Tag:     tag,
-			Project: project,
-			After:   after,
-			Before:  before,
-		})
+		patterns, totalSessions, err := query.Sequences(ctx, storage.LoadSequencesOpts{
+			Tag: tag, Project: project, After: after, Before: before,
+		}, minSupport, minLength, maxLength, limit, offset)
 		if err != nil {
-			// A load failure (e.g. malformed categories.toml) must fail the
-			// command — exit code zero would be indistinguishable from a
-			// legitimate empty result for scripts and agents.
-			return fmt.Errorf("load sequences: %w", err)
-		}
-
-		patterns := sequences.Mine(seqs, minSupport, minLength, maxLength)
-		// Paginate the mined patterns (the input corpus is never truncated).
-		if offset > 0 {
-			if offset >= len(patterns) {
-				patterns = nil
-			} else {
-				patterns = patterns[offset:]
-			}
-		}
-		if limit > 0 && len(patterns) > limit {
-			patterns = patterns[:limit]
+			return err
 		}
 		if len(patterns) == 0 {
 			if mode == outputText {
@@ -626,22 +585,8 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 		}
 
 		// Format results
-		totalSessions := len(seqs)
 		if mode == outputJSON {
-			type sequencePattern struct {
-				Pattern string `json:"pattern"`
-				Support int    `json:"support"`
-				Share   string `json:"share"`
-			}
-			var results []sequencePattern
-			for _, p := range patterns {
-				share := float64(p.Support) * 100.0 / float64(totalSessions)
-				results = append(results, sequencePattern{
-					Pattern: strings.Join(p.Items, " → "),
-					Support: p.Support,
-					Share:   fmt.Sprintf("%.1f%%", share),
-				})
-			}
+			results := services.FormatSequencePatterns(patterns, totalSessions)
 			data := map[string]interface{}{
 				"count":    len(results),
 				"kind":     "sequences",
