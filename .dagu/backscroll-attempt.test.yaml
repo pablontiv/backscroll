@@ -54,17 +54,19 @@ cases:
         deliver: skipped
         finish: succeeded
 
-  - name: missing experiment resolution output skips QA and its verifier
+  - name: skipped experiment resolution leaves no output and skips QA and its verifier
     mocks:
       <<: *experiment_pass
-      resolve_experiment: {}
+      # Skip resolution to exercise an absent output; Dagu requires a mock
+      # of a successful resolution to supply its declared passed output.
+      gate: {outputs: {passed: "false"}}
       finish:
         results:
           - exit_code: 1
     expect:
       status: failed
       steps:
-        resolve_experiment: succeeded
+        resolve_experiment: skipped
         qa: skipped
         verify_qa: skipped
         deliver: skipped
