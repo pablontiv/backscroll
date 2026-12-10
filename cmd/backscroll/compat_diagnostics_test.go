@@ -254,6 +254,63 @@ func TestValidateHealthyIndexReportsTextAndJSON(t *testing.T) {
 	}
 }
 
+func TestValidateReportsFTSMembershipFailureInTextAndJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name, index, corruption, difference string
+	}{
+		{"missing prose", "messages_fts", `INSERT INTO messages_fts(messages_fts,rowid,text) SELECT 'delete',id,text FROM search_items WHERE ordinal=0`, "missing"},
+		{"missing tool", "tool_fts", `INSERT INTO tool_fts(tool_fts,rowid,text) SELECT 'delete',id,text FROM search_items WHERE ordinal=1`, "missing"},
+		{"misrouted prose", "tool_fts", `INSERT INTO tool_fts(rowid,text) SELECT id,text FROM search_items WHERE ordinal=0`, "unexpected (wrong routing or orphan postings)"},
+		{"misrouted tool", "messages_fts", `INSERT INTO messages_fts(rowid,text) SELECT id,text FROM search_items WHERE ordinal=1`, "unexpected (wrong routing or orphan postings)"},
+		{"orphan prose", "messages_fts", `INSERT INTO messages_fts(rowid,text) VALUES(9999,'orphan prose')`, "unexpected (wrong routing or orphan postings)"},
+		{"orphan tool", "tool_fts", `INSERT INTO tool_fts(rowid,text) VALUES(9999,'orphan tool')`, "unexpected (wrong routing or orphan postings)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "backscroll.db")
+			db, err := storage.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			// These opaque identities are indexable but fail recovery UUID validation.
+			// That unrelated failure must not mask the actionable FTS diagnostic.
+			if err := db.SyncFiles([]storage.IndexedFile{{
+				SourcePath: "fixture.jsonl", Source: "session", Hash: "fixture",
+				Messages: []storage.IndexedMessage{
+					{Ordinal: 0, Role: "user", UUID: "fixture-prose", Text: "prose message", ContentType: "text"},
+					{Ordinal: 1, Role: "assistant", UUID: "fixture-tool", Text: "tool result", ContentType: "tool"},
+				},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.DB().Exec(tc.corruption); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			setIndexPolicyEnv(t, dbPath, t.TempDir())
+			before := snapshotSQLiteFiles(t, dbPath)
+
+			want := fmt.Sprintf("%s FTS membership: 1 %s documents", tc.index, tc.difference)
+			stdout, stderr, err := runCmd("validate")
+			if err == nil || !strings.Contains(stdout, "Validation failed") || !strings.Contains(stdout, want) || !strings.Contains(stdout, "backscroll rebuild") {
+				t.Fatalf("validate text: stdout=%q stderr=%q err=%v", stdout, stderr, err)
+			}
+			stdout, stderr, err = runCmd("validate", "--json")
+			var payload struct {
+				Valid *bool  `json:"valid"`
+				Error string `json:"error"`
+			}
+			if err == nil || json.Unmarshal([]byte(stdout), &payload) != nil || payload.Valid == nil || *payload.Valid ||
+				!strings.Contains(payload.Error, want) || !strings.Contains(payload.Error, "backscroll rebuild") {
+				t.Fatalf("validate JSON: stdout=%q stderr=%q err=%v", stdout, stderr, err)
+			}
+			assertSQLiteFilesUnchangedAllowingSHM(t, dbPath, before)
+		})
+	}
+}
+
 func TestConfigAndStatusDeclarativeInputsVisibleAfterStartup(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "backscroll.db")

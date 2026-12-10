@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/pablontiv/backscroll/internal/compat"
 	"github.com/pablontiv/backscroll/internal/config"
+	"github.com/pablontiv/backscroll/internal/storage"
 )
 
 func newValidateCmd(stdout, stderr io.Writer) *cobra.Command {
@@ -24,7 +26,7 @@ func newValidateCmd(stdout, stderr io.Writer) *cobra.Command {
 
 Validate checks the integrity of the SQLite index by verifying:
 - Required tables exist
-- FTS5 virtual table is set up correctly
+- FTS5 document membership and routing (not an audit of individual terms)
 - No orphaned records exist
 
 Returns an error if validation fails.
@@ -57,16 +59,21 @@ func runValidate(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 	defer func() { retErr = closeIndexDB(db, retErr) }()
 
 	if err := db.Validate(); err != nil {
-		activePath, resolveErr := resolveActiveIndexPath(cfg.DatabasePath)
-		if resolveErr != nil {
-			return fmt.Errorf("resolve active index path: %w", resolveErr)
-		}
-		diagnostics, inspectErr := recoveryDiagnosticsForIndex(ctx, db, activePath)
-		if inspectErr != nil {
-			return fmt.Errorf("inspect recovery diagnostics: %w", inspectErr)
-		}
-		if len(diagnostics) > 0 {
-			return refuseDiagnostics(stdout, stderr, diagnostics, output == outputJSON)
+		// FTS is derived data. Report its validation error without loading
+		// the corpus for recovery or masking it with unrelated row diagnostics.
+		var membershipErr *storage.FTSMembershipError
+		if !errors.As(err, &membershipErr) {
+			activePath, resolveErr := resolveActiveIndexPath(cfg.DatabasePath)
+			if resolveErr != nil {
+				return fmt.Errorf("resolve active index path: %w", resolveErr)
+			}
+			diagnostics, inspectErr := recoveryDiagnosticsForIndex(ctx, db, activePath)
+			if inspectErr != nil {
+				return fmt.Errorf("inspect recovery diagnostics: %w", inspectErr)
+			}
+			if len(diagnostics) > 0 {
+				return refuseDiagnostics(stdout, stderr, diagnostics, output == outputJSON)
+			}
 		}
 		if output == outputJSON {
 			if encodeErr := json.NewEncoder(stdout).Encode(map[string]any{"valid": false, "error": err.Error()}); encodeErr != nil {

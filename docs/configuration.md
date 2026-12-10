@@ -149,7 +149,15 @@ read-safe followers use the last committed snapshot, and busy `backscroll config
 print the validated configuration without opening the database. Session, plan, and Markdown files are ingestion inputs;
 SQLite is the perennial record used by search, list, patterns, status, and validate.
 `backscroll config --json` exposes `database`, `session_dirs`, and `inputs`; use it for
-inventory, not `backscroll validate`. Check deployed version with `backscroll --version`;
+inventory, not `backscroll validate`. The validation handler is read-only and checks
+required tables, orphaned records, and FTS document membership/routing using
+FTS5's document-size records. It uses the SQLite tokenizers for ambiguous inputs
+such as punctuation-only prose and sub-trigram tool text, with at most one
+scratch document at a time. It neither rebuilds the index nor audits every
+individual term or position. Use status and scoped search/context probes first
+when investigating empty results.
+
+Check deployed version with `backscroll --version`;
 for a dev binary's exact revision, inspect `go version -m "$(command -v backscroll)"`.
 For recovery exceptions, backup restoration, and the separate two-snapshot
 migration retention policy, see the [operator runbook](sync.md#recovery-runbook).

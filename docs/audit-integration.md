@@ -20,14 +20,28 @@ backscroll validate --json
 ```
 
 After startup, validation reads the persistent index without repairing it. It
-compares posting-backed FTS document membership against canonical `search_items`
-routing: text/code/reasoning in `messages_fts`, tools in `tool_fts`. Empty or
-tokenizer-ineligible text (including tools shorter than three characters) does
-not require postings. SQLite tokenization and comparison use transaction-local
-TEMP scratch tables, rolled back after validation. Missing or unexpected document
-diagnostics identify the index, count, and first row ID and recommend
-`backscroll rebuild`; JSON retains the existing `valid: false`/`error` envelope.
-This membership check is not a full token-by-token posting integrity check.
+checks the FTS5 document-size records against canonical `search_items` routing:
+text/code/reasoning in `messages_fts`, tools in `tool_fts`. Empty or
+non-tokenizing text (including tools shorter than three characters) does not
+require postings. Ambiguous text is checked by SQLite's tokenizer one scratch
+document at a time. FTS5's stored document/token totals are cross-checked to
+catch discrepancies such as a partial delete that removed the size record but
+left postings behind. This fast check does not audit terms or positions, and
+cannot detect posting damage that leaves those metadata checks consistent.
+
+Validation does not create or scan an instance vocabulary. The binary still
+contains `fts5vocab` DDL for the persistent `messages_vocab` and `tool_vocab`
+tables in `'row'` mode; `messages_vocab` is used to refresh stopwords during
+sync. Checking the binary for the module name alone cannot distinguish these
+schema definitions from a validation query. The multi-thousand-row storage
+regression runs the validation handler with SQLite `query_only` enabled, so
+any attempt to create a temporary rebuild or instance vocabulary fails.
+
+Missing or unexpected documents identify the index, count, and first row ID and
+recommend `backscroll rebuild`. FTS validation errors are reported directly,
+without loading the corpus for recovery diagnostics; JSON retains the
+`valid: false`/`error` envelope. For routine empty searches, start with `status`
+and scoped search/context probes instead of an integrity check.
 
 Then query through the database-backed CLI surfaces:
 
