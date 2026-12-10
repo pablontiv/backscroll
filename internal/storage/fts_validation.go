@@ -5,6 +5,19 @@ import (
 	"fmt"
 )
 
+// FTSMembershipError identifies a failure checking a derived FTS index,
+// independently of whether the canonical rows can be used for recovery.
+type FTSMembershipError struct {
+	index string
+	err   error
+}
+
+func (e *FTSMembershipError) Error() string {
+	return fmt.Sprintf("%s FTS membership: %v", e.index, e.err)
+}
+
+func (e *FTSMembershipError) Unwrap() error { return e.err }
+
 // validateFTSMembership checks the rowids maintained by FTS5 on insert/delete.
 // Reading the virtual tables without MATCH would instead scan their external
 // content (including rows routed to the other index). The one-column docsize
@@ -22,7 +35,7 @@ func (d *Database) validateFTSMembership() error {
 			"CASE WHEN octet_length(si.text)<3 THEN 0 WHEN length(substr(si.text,1,3))=3 THEN 1 END"},
 	} {
 		if err := index.validate(tx); err != nil {
-			return fmt.Errorf("%s FTS membership: %w", index.name, err)
+			return &FTSMembershipError{index: index.name, err: err}
 		}
 	}
 	return nil
