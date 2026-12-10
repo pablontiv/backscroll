@@ -95,7 +95,15 @@ run_experiment() {
       -C "$DAGU_DIR/bin" experiment-watchdog.py |
       (cd "$launcher_dir" && sbx agent-exp -- bash -Eeuo pipefail -c '
         scratch="$(mktemp -d "${TMPDIR:?}/backscroll-exp.XXXXXX")"
-        trap '\''rm -rf -- "$scratch"'\'' EXIT
+        cleanup() {
+          local rc=$?
+          chmod -R u+rwX -- "$scratch" 2>/dev/null || true
+          if ! rm -rf -- "$scratch" && (( rc == 0 )); then
+            rc=1
+          fi
+          exit "$rc"
+        }
+        trap cleanup EXIT
         cd "$scratch"
         tar -xf -
         chmod +x ./backscroll

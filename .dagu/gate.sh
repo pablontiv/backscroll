@@ -55,7 +55,16 @@ smoke() {
   sbx agent-exp -- bash -Eeuo pipefail -c '
     trap "exit 10" ERR
     scratch="$(mktemp -d "${TMPDIR:?}/backscroll-smoke.XXXXXX")"
-    trap '\''rm -rf -- "$scratch"'\'' EXIT
+    cleanup() {
+      local rc=$?
+      trap - ERR
+      chmod -R u+rwX -- "$scratch" 2>/dev/null || true
+      if ! rm -rf -- "$scratch" && (( rc == 0 )); then
+        rc=1
+      fi
+      exit "$rc"
+    }
+    trap cleanup EXIT
     cd "$scratch"
     export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/xdg"
     export BACKSCROLL_CONFIG_DIR="$scratch/config" BACKSCROLL_DATABASE_PATH="$scratch/index.db"
