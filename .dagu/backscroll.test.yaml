@@ -14,7 +14,16 @@ cases:
         prepare_worktree: skipped
         implement: skipped
         escalate: skipped
-        handler_on.exit: succeeded
+        handler_on.exit: &cleanup_handler
+          status: succeeded
+          called_with:
+            run:
+              contains: |-
+                delivery="$RUN_STATE/dagu/delivery.sh"
+                if [[ ! -d "$RUN_STATE/dagu" ]]; then
+                  delivery="$REPO_ROOT/.dagu/delivery.sh"
+                fi
+                bash "$delivery" cleanup
 
   - name: reviewed candidate merges and redispatches
     mocks: &delivery_mocks
@@ -51,9 +60,7 @@ cases:
         handler_on.success:
           called_with:
             with: {dag: dispatch, params: {TRIGGER_DAG: backscroll}}
-        handler_on.exit:
-          called_with:
-            run: {contains: 'delivery.sh" cleanup'}
+        handler_on.exit: *cleanup_handler
 
   - name: gate rejection consumes one attempt and a corrected candidate merges
     mocks: &retry_then_pass
@@ -121,8 +128,17 @@ cases:
       steps:
         implement: {status: failed, attempts: 2}
         escalate: aborted
-        handler_on.failure: succeeded
-        handler_on.exit: succeeded
+        handler_on.failure: &infrastructure_handler
+          status: succeeded
+          called_with:
+            run:
+              contains: |-
+                delivery="$RUN_STATE/dagu/delivery.sh"
+                if [[ ! -d "$RUN_STATE/dagu" ]]; then
+                  delivery="$REPO_ROOT/.dagu/delivery.sh"
+                fi
+                bash "$delivery" infrastructure
+        handler_on.exit: *cleanup_handler
 
   - name: preflight failure cleans up the standalone checkout before implementation
     mocks:
@@ -140,6 +156,21 @@ cases:
         handler_on.failure: succeeded
         handler_on.exit: succeeded
 
+  - name: failed reservation prevents freezing or fetching
+    mocks:
+      <<: *delivery_mocks
+      reserve:
+        results:
+          - exit_code: 1
+    expect:
+      status: failed
+      steps:
+        reserve: failed
+        freeze_dagu: aborted
+        fetch_base: aborted
+        handler_on.failure: *infrastructure_handler
+        handler_on.exit: *cleanup_handler
+
   - name: failed freeze prevents fetching or preparing the checkout
     mocks:
       <<: *delivery_mocks
@@ -154,5 +185,5 @@ cases:
         fetch_base: aborted
         prepare_worktree: aborted
         implement: aborted
-        handler_on.failure: succeeded
-        handler_on.exit: succeeded
+        handler_on.failure: *infrastructure_handler
+        handler_on.exit: *cleanup_handler

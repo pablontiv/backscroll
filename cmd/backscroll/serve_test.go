@@ -296,6 +296,8 @@ func TestServeConcurrentClientsSnapshotAndRestart(t *testing.T) {
 	if err := lease.Release(); err != nil {
 		t.Fatal(err)
 	}
+	// The restarted listener reuses the URL, not the old server's connections.
+	client.CloseIdleConnections()
 	shutdown()
 	if err := os.Remove(session); err != nil {
 		t.Fatal(err)
