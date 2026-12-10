@@ -218,6 +218,17 @@ type ListOptions struct {
 // ListItemsV2 lists indexed sessions using v2 filter grammar.
 // Supports --order (timestamp:asc|desc), --limit, --offset, --after, and --before.
 func (d *Database) ListItemsV2(opts ListOptions) ([]SessionEntry, error) {
+	return d.ListItemsV2Context(context.Background(), opts)
+}
+
+// ListItemsV2Context is ListItemsV2 with cancellation.
+func (d *Database) ListItemsV2Context(ctx context.Context, opts ListOptions) ([]SessionEntry, error) {
+	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
 	query := `
 		SELECT si.source_path, si.project, MAX(si.timestamp) as ts,COALESCE(si.session_id,'')
 		FROM search_items si
@@ -256,7 +267,7 @@ func (d *Database) ListItemsV2(opts ListOptions) ([]SessionEntry, error) {
 	}
 	query, args = appendPagination(query, args, opts.Limit, opts.Offset)
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query items v2: %w", err)
 	}
@@ -278,7 +289,7 @@ func (d *Database) ListItemsV2(opts ListOptions) ([]SessionEntry, error) {
 
 		sessions = append(sessions, entry)
 	}
-	if err := rows.Close(); err != nil {
+	if err := errors.Join(rows.Close(), rows.Err()); err != nil {
 		return nil, fmt.Errorf("iterate items: %w", err)
 	}
 
@@ -294,7 +305,7 @@ func (d *Database) ListItemsV2(opts ListOptions) ([]SessionEntry, error) {
 	placeholder := strings.Repeat("?,", len(paths))
 	placeholder = placeholder[:len(placeholder)-1]
 
-	tagRows, err := d.db.Query(
+	tagRows, err := tx.QueryContext(ctx,
 		"SELECT source_path, COALESCE(session_id,''),tag FROM scoped_session_tags WHERE source_path IN ("+placeholder+") ORDER BY source_path, tag",
 		paths...,
 	)
@@ -589,6 +600,11 @@ type TemplateRow struct {
 
 // AggregateTemplates returns templates meeting min_support and optional filters.
 func (d *Database) AggregateTemplates(opts TemplateQueryOpts) ([]TemplateRow, error) {
+	return d.AggregateTemplatesContext(context.Background(), opts)
+}
+
+// AggregateTemplatesContext is AggregateTemplates with cancellation.
+func (d *Database) AggregateTemplatesContext(ctx context.Context, opts TemplateQueryOpts) ([]TemplateRow, error) {
 	minSupport := opts.MinSupport
 	if minSupport < 1 {
 		minSupport = 3
@@ -617,7 +633,7 @@ func (d *Database) AggregateTemplates(opts TemplateQueryOpts) ([]TemplateRow, er
 	query += ` GROUP BY mt.id HAVING cnt >= ? ORDER BY cnt DESC, mt.signature ASC`
 	args = append(args, minSupport)
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := d.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query templates: %w", err)
 	}
@@ -677,6 +693,11 @@ type CorrectionCandidate struct {
 // ordered by max confidence descending. Detectors are sorted by name within
 // each ordinal for determinism.
 func (d *Database) AggregateCorrections(opts CorrectionAggOpts) ([]CorrectionCandidate, error) {
+	return d.AggregateCorrectionsContext(context.Background(), opts)
+}
+
+// AggregateCorrectionsContext is AggregateCorrections with cancellation.
+func (d *Database) AggregateCorrectionsContext(ctx context.Context, opts CorrectionAggOpts) ([]CorrectionCandidate, error) {
 	if opts.Origin != "" && !models.ValidMessageOrigin(opts.Origin) {
 		return nil, fmt.Errorf("invalid correction origin %q", opts.Origin)
 	}
@@ -724,7 +745,7 @@ func (d *Database) AggregateCorrections(opts CorrectionAggOpts) ([]CorrectionCan
 
 	query, args = appendPagination(query, args, opts.Limit, opts.Offset)
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := d.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query corrections: %w", err)
 	}
@@ -825,6 +846,11 @@ type LoadSequencesOpts struct {
 // LoadToolSequences loads tool sequences for PrefixSpan mining.
 // Returns per-session sequences derived from tool_events, with categories applied.
 func (d *Database) LoadToolSequences(opts LoadSequencesOpts) ([]sequences.Sequence, error) {
+	return d.LoadToolSequencesContext(context.Background(), opts)
+}
+
+// LoadToolSequencesContext is LoadToolSequences with cancellation.
+func (d *Database) LoadToolSequencesContext(ctx context.Context, opts LoadSequencesOpts) ([]sequences.Sequence, error) {
 	mapper, err := categories.Load()
 	if err != nil {
 		return nil, fmt.Errorf("load categories: %w", err)
@@ -834,7 +860,7 @@ func (d *Database) LoadToolSequences(opts LoadSequencesOpts) ([]sequences.Sequen
 	query := cte + `SELECT session_path, session_identity, tool_name, command_head
 		FROM eligible_tool_events ORDER BY session_path, session_identity, session_ordinal ASC, id ASC`
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := d.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query tool_events: %w", err)
 	}

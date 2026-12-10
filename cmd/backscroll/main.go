@@ -242,7 +242,7 @@ func runContextWithDependencies(ctx context.Context, stdout, stderr io.Writer, a
 		root.SilenceUsage = true
 	}
 	root.SetArgs(args)
-	commandErr := root.ExecuteContext(ctx)
+	command, commandErr := root.ExecuteContextC(ctx)
 	if staged == nil {
 		return commandErr
 	}
@@ -273,6 +273,11 @@ func runContextWithDependencies(ctx context.Context, stdout, stderr io.Writer, a
 	}
 	if commandErr != nil {
 		return commandErr
+	}
+	// A server that has shut down cleanly on SIGTERM/Ctrl-C should not fail
+	// merely because the same signal canceled its release staging wait.
+	if class, _ := startupCommandClassFor(command); class == startupRequestRead && waitErr == context.Canceled {
+		return nil
 	}
 	return waitErr
 }

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 
+	"github.com/pablontiv/backscroll/internal/services"
 	"github.com/pablontiv/backscroll/internal/storage"
 )
 
@@ -34,7 +36,7 @@ func writeFailurePattern(w io.Writer, prefix string, index int, tool string, sig
 	}
 }
 
-func renderFailurePatterns(stdout, stderr io.Writer, db *storage.Database, opts storage.AggregateOptions, trend, jsonFormat, robotFormat, allProjects bool) (retErr error) {
+func renderFailurePatterns(ctx context.Context, stdout, stderr io.Writer, db *storage.Database, opts storage.AggregateOptions, trend, jsonFormat, robotFormat, allProjects bool) (retErr error) {
 	// Preserve required-output failures across the extracted renderer.
 	w := &requiredOutputWriter{Writer: stdout}
 	stdout = w
@@ -111,11 +113,7 @@ func renderFailurePatterns(stdout, stderr io.Writer, db *storage.Database, opts 
 		}
 		return nil
 	}
-	rows, err := db.AggregateFailures(opts)
-	if err != nil {
-		return err
-	}
-	census, err := db.FailureCensus(opts)
+	rows, census, err := (services.QueryService{DB: db}).Failures(ctx, opts)
 	if err != nil {
 		return err
 	}

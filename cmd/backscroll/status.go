@@ -89,27 +89,10 @@ func runStatus(ctx context.Context, stdout, stderr io.Writer, cfg *config.Config
 
 	// Format output
 	if output == outputJSON {
-		// JSON output
-		data := map[string]interface{}{
-			"database": map[string]interface{}{
-				"path":   cfg.DatabasePath,
-				"exists": true,
-				"size":   dbSize,
-			},
-			"index": map[string]interface{}{
-				"usable":           stats.TotalFiles > 0,
-				"total_files":      stats.TotalFiles,
-				"total_messages":   stats.TotalMessages,
-				"indexed_at":       stats.IndexedAt,
-				"total_chunks":     stats.TotalChunks,
-				"total_embeddings": stats.TotalEmbeddings,
-				"total_vectors":    stats.TotalVectors,
-			},
-			"config": map[string]interface{}{
-				"session_dirs":             cfg.SessionDirs,
-				"active_inputs":            activeInputNames,
-				"using_declarative_inputs": usingDeclarative,
-			},
+		data := statusPayload(cfg.DatabasePath, dbSize, stats)
+		data["config"] = map[string]any{
+			"session_dirs": cfg.SessionDirs, "active_inputs": activeInputNames,
+			"using_declarative_inputs": usingDeclarative,
 		}
 		if err := json.NewEncoder(stdout).Encode(data); err != nil {
 			return fmt.Errorf("encode JSON: %w", err)
@@ -182,6 +165,17 @@ func runStatus(ctx context.Context, stdout, stderr io.Writer, cfg *config.Config
 	}
 
 	return nil
+}
+
+func statusPayload(path string, dbSize int64, stats storage.Stats) map[string]any {
+	return map[string]any{
+		"database": map[string]any{"path": path, "exists": true, "size": dbSize},
+		"index": map[string]any{
+			"usable": stats.TotalFiles > 0, "total_files": stats.TotalFiles, "total_messages": stats.TotalMessages,
+			"indexed_at": stats.IndexedAt, "total_chunks": stats.TotalChunks,
+			"total_embeddings": stats.TotalEmbeddings, "total_vectors": stats.TotalVectors,
+		},
+	}
 }
 
 func recoveryDiagnosticsForIndex(ctx context.Context, db *storage.Database, activePath string) ([]compat.Diagnostic, error) {

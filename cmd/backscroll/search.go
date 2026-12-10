@@ -241,22 +241,7 @@ func runSearch(ctx context.Context, stdout, stderr io.Writer, cfg *config.Config
 		formatter := picokitoutput.NewFormatter(format, maxTokens)
 		// For JSON, --fields selects the payload: minimal (v0 default) or full struct
 		if fields == "minimal" {
-			minimal := make([]minimalSearchResult, len(results))
-			for i, r := range results {
-				minimal[i] = minimalSearchResult{
-					SessionID:    r.SessionID,
-					SourcePath:   r.SourcePath,
-					UUID:         normalizedSearchUUID(r.UUID),
-					Ordinal:      r.Ordinal,
-					Snippet:      r.Snippet,
-					Score:        r.Score,
-					Role:         r.Role,
-					Timestamp:    r.Timestamp,
-					MatchStage:   r.MatchStage,
-					DroppedTerms: r.DroppedTerms,
-				}
-			}
-			if err := formatter.WriteJSON(stdout, minimal); err != nil {
+			if err := formatter.WriteJSON(stdout, minimalSearchResults(results)); err != nil {
 				return fmt.Errorf("write results: %w", err)
 			}
 		} else if err := formatter.WriteJSON(stdout, modelResults); err != nil {
@@ -441,6 +426,18 @@ type minimalSearchResult struct {
 	Timestamp    time.Time `json:"timestamp"`
 	MatchStage   string    `json:"match_stage,omitempty"`
 	DroppedTerms []string  `json:"dropped_terms,omitempty"`
+}
+
+func minimalSearchResults(results []storage.SearchResult) []minimalSearchResult {
+	minimal := make([]minimalSearchResult, len(results))
+	for i, r := range results {
+		minimal[i] = minimalSearchResult{
+			SessionID: r.SessionID, SourcePath: r.SourcePath, UUID: normalizedSearchUUID(r.UUID),
+			Ordinal: r.Ordinal, Snippet: r.Snippet, Score: r.Score, Role: r.Role, Timestamp: r.Timestamp,
+			MatchStage: r.MatchStage, DroppedTerms: r.DroppedTerms,
+		}
+	}
+	return minimal
 }
 
 func searchModelResults(results []storage.SearchResult) []models.SearchResult {

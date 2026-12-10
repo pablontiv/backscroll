@@ -287,7 +287,7 @@ func OpenCompatible(ctx context.Context, path string) (*Database, *compat.Diagno
 	if ctx == nil {
 		return nil, nil, errors.New("open compatible database: nil context")
 	}
-	inspect, err := openReadOnlyContext(ctx, path)
+	inspect, err := OpenReadOnlyContext(ctx, path)
 	if errors.Is(err, fs.ErrNotExist) {
 		db, created, createErr := createDatabaseExclusively(ctx, path, defaultDatabaseCreationDeps())
 		if createErr != nil || created {
@@ -295,7 +295,7 @@ func OpenCompatible(ctx context.Context, path string) (*Database, *compat.Diagno
 		}
 		// Another opener won the exclusive creation race. Treat its path as an
 		// existing database and inspect it rather than setting up over it.
-		inspect, err = openReadOnlyContext(ctx, path)
+		inspect, err = OpenReadOnlyContext(ctx, path)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -362,10 +362,11 @@ func OpenCompatible(ctx context.Context, path string) (*Database, *compat.Diagno
 // OpenReadOnly opens an existing SQLite database in read-only mode.
 // Fails fast if the database file does not exist.
 func OpenReadOnly(path string) (*Database, error) {
-	return openReadOnlyContext(context.Background(), path)
+	return OpenReadOnlyContext(context.Background(), path)
 }
 
-func openReadOnlyContext(ctx context.Context, path string) (*Database, error) {
+// OpenReadOnlyContext opens an existing WAL-aware read-only database with cancellation.
+func OpenReadOnlyContext(ctx context.Context, path string) (*Database, error) {
 	// Fail fast if DB file doesn't exist
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return nil, fmt.Errorf("backscroll database not found: %s: %w", path, fs.ErrNotExist)

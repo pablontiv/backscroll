@@ -1,6 +1,7 @@
 package sequences
 
 import (
+	"context"
 	"sort"
 )
 
@@ -9,26 +10,23 @@ import (
 // maxLen (default 6) is MANDATORY to prevent combinatorial explosion in repetitive sessions.
 // Output: patterns sorted by support (DESC) then lexicographic order.
 func Mine(sequences []Sequence, minSupport, minLen, maxLen int) []Pattern {
-	if minSupport < 1 || minLen < 1 || maxLen < 1 {
-		return nil
-	}
-	if len(sequences) == 0 {
-		return nil
-	}
+	patterns, _ := MineContext(context.Background(), sequences, minSupport, minLen, maxLen)
+	return patterns
+}
 
-	// Degenerate case: minSupport > len(sequences) means no pattern can be frequent
-	if minSupport > len(sequences) {
-		return nil
+// MineContext is Mine with cancellation. A canceled run discards partial results.
+func MineContext(ctx context.Context, sequences []Sequence, minSupport, minLen, maxLen int) ([]Pattern, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	if minLen > maxLen {
-		return nil
+	if minSupport < 1 || minLen < 1 || maxLen < minLen || minSupport > len(sequences) {
+		return nil, nil
 	}
 
 	var patterns []Pattern
 
 	// Single-item frequency pass
-	freq := sequenceFrequencies(sequences)
+	freq := sequenceFrequencies(ctx, sequences)
 
 	// Collect frequent 1-patterns
 	var onePatterns []Pattern
@@ -48,12 +46,18 @@ func Mine(sequences []Sequence, minSupport, minLen, maxLen int) []Pattern {
 
 	// Recursively extend each 1-pattern (stop if maxLen reached)
 	for _, base := range onePatterns {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(base.Items) < maxLen {
-			extended := mineExtensions(projectAll(sequences, base.Items), base, minSupport, minLen, maxLen)
+			extended := mineExtensions(ctx, projectAll(ctx, sequences, base.Items), base, minSupport, minLen, maxLen)
 			patterns = append(patterns, extended...)
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Sort: support DESC, then lexicographic
 	sort.Slice(patterns, func(i, j int) bool {
 		if patterns[i].Support != patterns[j].Support {
@@ -62,7 +66,10 @@ func Mine(sequences []Sequence, minSupport, minLen, maxLen int) []Pattern {
 		return lexicographic(patterns[i].Items) < lexicographic(patterns[j].Items)
 	})
 
-	return patterns
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return patterns, nil
 }
 
 // mineExtensions finds longer patterns by extending a base pattern.
@@ -74,17 +81,20 @@ func Mine(sequences []Sequence, minSupport, minLen, maxLen int) []Pattern {
 // sessions and 36,956 events were re-projected once per node of the search tree.
 // Incremental projection is equivalent because project() completes a pattern greedily
 // left-to-right, so projecting by [a,b] equals projecting by [a] and then by [b].
-func mineExtensions(projected []Sequence, base Pattern, minSupport, minLen, maxLen int) []Pattern {
+func mineExtensions(ctx context.Context, projected []Sequence, base Pattern, minSupport, minLen, maxLen int) []Pattern {
 	if len(projected) == 0 {
 		return nil
 	}
 
 	// Recursive case: mine extensions from projected database
 	// Step 1: Find frequent single items in the projected database
-	freq := sequenceFrequencies(projected)
+	freq := sequenceFrequencies(ctx, projected)
 
 	var patterns []Pattern
 	for item, count := range freq {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if count >= minSupport {
 			extended := append([]string(nil), base.Items...)
 			extended = append(extended, item)
@@ -101,7 +111,7 @@ func mineExtensions(projected []Sequence, base Pattern, minSupport, minLen, maxL
 			// CURRENT database by the single new item rather than re-deriving the
 			// whole prefix from the original sequences.
 			if len(extended) < maxLen {
-				subExtended := mineExtensions(projectAll(projected, []string{item}), Pattern{Items: extended}, minSupport, minLen, maxLen)
+				subExtended := mineExtensions(ctx, projectAll(ctx, projected, []string{item}), Pattern{Items: extended}, minSupport, minLen, maxLen)
 				patterns = append(patterns, subExtended...)
 			}
 		}
@@ -112,9 +122,12 @@ func mineExtensions(projected []Sequence, base Pattern, minSupport, minLen, maxL
 
 // sequenceFrequencies counts each item once per sequence in the supplied database.
 // The caller supplies either the initial corpus or the current projected suffixes.
-func sequenceFrequencies(db []Sequence) map[string]int {
+func sequenceFrequencies(ctx context.Context, db []Sequence) map[string]int {
 	freq := make(map[string]int)
 	for _, seq := range db {
+		if ctx.Err() != nil {
+			return nil
+		}
 		seen := make(map[string]bool)
 		for _, item := range seq.Items {
 			if !seen[item] {
@@ -169,9 +182,12 @@ func lexicographic(items []string) string {
 
 // projectAll projects every sequence in db by pattern, dropping the ones where the
 // pattern does not complete or leaves no suffix.
-func projectAll(db []Sequence, pattern []string) []Sequence {
+func projectAll(ctx context.Context, db []Sequence, pattern []string) []Sequence {
 	var out []Sequence
 	for _, seq := range db {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if proj := project(seq, pattern); len(proj) > 0 {
 			out = append(out, Sequence{SessionID: seq.SessionID, Items: proj})
 		}

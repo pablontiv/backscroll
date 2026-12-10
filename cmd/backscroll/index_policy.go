@@ -63,7 +63,7 @@ func prepareIndex(ctx context.Context, cfg *config.Config, class indexCommandCla
 }
 
 func prepareReadOnlyIndex(ctx context.Context, path string) (*storage.Database, *compat.Diagnostic, error) {
-	db, err := storage.OpenReadOnly(path)
+	db, err := storage.OpenReadOnlyContext(ctx, path)
 	if err != nil {
 		return nil, nil, err
 	}
