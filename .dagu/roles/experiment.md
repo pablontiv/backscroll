@@ -6,4 +6,6 @@ Start the script with `set -euo pipefail`. The worker runs it with networking bl
 
 Exercise every applicable acceptance criterion in the issue, including changed commands, flags, behavior, and relevant edge cases. Assert expected output and exit status, including intentional failures. Print the command, exit status, and observed output so QA can tie each assertion to the issue. For workflow-only changes, exercise the binary end-to-end on an isolated synthetic fixture and assert behavior relevant to the change. A version check or an unconditional `exit 0` is insufficient.
 
+If the script launches a background server or daemon, save its PID (`$!`) and clean it up in an `EXIT` trap. Only call `wait` with explicit child PIDs (for example, `wait "${client_pids[@]}"` after checking the array is nonempty). Never use bare `wait`: it also waits for the server and can deadlock. Print progress during long operations so the worker's inactivity watchdog can distinguish them from a stall.
+
 Keep the checkout untouched. Read the candidate sources as needed. Write only the script in the session directory. The worker runs the script with the compiled binary after this role exits. Keep the script self-contained and avoid host paths, host data, and network dependencies.
