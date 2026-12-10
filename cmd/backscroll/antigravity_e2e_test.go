@@ -48,9 +48,12 @@ func TestAntigravityPresetLifecycle(t *testing.T) {
 	logs := func(root, id string) string { return filepath.Join(root, "brain", id, ".system_generated", "logs") }
 	source := filepath.Join(logs(profile, "agy-fixture"), "transcript_full.jsonl")
 	export := filepath.Join(logs(standalone, "export"), "transcript_full.jsonl")
-	fixture := string(read(filepath.Join(fixturesDir(), "antigravity-full.jsonl")))
+	const viewBatch = `{"step_index":10,"type":"PLANNER_RESPONSE","source":"MODEL","tool_calls":[{"name":"view_file","args":{"AbsolutePath":"/workspace/agyviewquartz.go"}}]}
+{"step_index":11,"type":"GENERIC","source":"MODEL","status":"ERROR","content":"agyviewquartzerr: file does not exist"}
+`
+	fixture := string(read(filepath.Join(fixturesDir(), "antigravity-full.jsonl"))) + viewBatch
 	user := func(text string) string {
-		return `{"step_index":10,"type":"USER_INPUT","source":"USER_EXPLICIT","timestamp":"2026-09-01T12:01:00Z","content":"` + text + `"}` + "\n"
+		return `{"step_index":12,"type":"USER_INPUT","source":"USER_EXPLICIT","timestamp":"2026-09-01T12:01:00Z","content":"` + text + `"}` + "\n"
 	}
 	writeFile(t, source, fixture)
 	writeFile(t, export, user("agyexportquartz"))
@@ -73,13 +76,14 @@ func TestAntigravityPresetLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	recall := func(marker string, want int, filters ...string) {
+	recall := func(marker string, want int, filters ...string) []json.RawMessage {
 		t.Helper()
 		raw := cli(append([]string{"search", "--text", marker, "--json"}, filters...)...)
 		var rows []json.RawMessage
 		if err := json.Unmarshal([]byte(raw), &rows); err != nil || len(rows) != want {
 			t.Fatalf("search %q: want %d rows, got %s (%v)", marker, want, raw, err)
 		}
+		return rows
 	}
 	for _, marker := range []string{"agyhumanquartz", "agyassistantquartz", "agyoutputquartz"} {
 		recall(marker, 1, "--project", "agy-workspace", "--source-path", source, "--after", "2026-09-01", "--before", "2026-09-02")
@@ -88,6 +92,19 @@ func TestAntigravityPresetLifecycle(t *testing.T) {
 		recall(marker, 0, "--all-projects")
 	}
 	recall("agyechoquartz", 2, "--all-projects", "--content-type", "tool")
+	// Tool search is substring-based: the filename and error marker both
+	// match. Filter by role to check each row without relying on BM25 order.
+	recall("agyviewquartz", 2, "--all-projects", "--content-type", "tool")
+	for _, want := range []struct{ role, uuid, prefix string }{
+		{"assistant", "antigravity:agy-fixture:step:10#call:0", "view_file AbsolutePath="},
+		{"tool", "antigravity:agy-fixture:step:11#result", "agyviewquartzerr:"},
+	} {
+		rows := recall("agyviewquartz", 1, "--all-projects", "--content-type", "tool", "--role", want.role, "--fields", "full")
+		var got struct{ Role, UUID, Content string }
+		if err := json.Unmarshal(rows[0], &got); err != nil || got.Role != want.role || got.UUID != want.uuid || !strings.HasPrefix(got.Content, want.prefix) {
+			t.Fatalf("view_file %s: got %s (%v)", want.role, rows[0], err)
+		}
+	}
 	recall("agyexportquartz", 1, "--all-projects")
 	if out := cli("patterns", "--kind", "commands", "--project", "agy-workspace", "--json"); !strings.Contains(out, `"command_head":"printf"`) {
 		t.Fatalf("missing command pattern: %s", out)

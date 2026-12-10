@@ -556,6 +556,11 @@ native RFC 3339 timestamp when valid, and indexes only these records:
   `INVALID`, or a nonzero exit code signals failure; only `DONE` with exit zero
   signals success. `RUNNING`, `CANCELED`, and unsignalled outcomes stay unknown.
 
+Tool search uses substring matching over both calls and outputs. For example,
+if a filename fragment also appears in an error message, `--content-type tool`
+can return both rows. Add `--role assistant` to search only calls or
+`--role tool` to search only outputs.
+
 Administrative records (including `SYSTEM_MESSAGE`, `CHECKPOINT`, and
 `ERROR_MESSAGE`), unknown records, media and token/model telemetry are skipped,
 with no raw JSON fallback for unsupported records.
