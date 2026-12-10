@@ -46,37 +46,16 @@ func runConfig(stdout, stderr io.Writer, cfg *config.Config, snapshot *inputSnap
 	if snapshot == nil {
 		return fmt.Errorf("startup input snapshot unavailable")
 	}
-	defs, mode := cloneInputDefinitions(snapshot.definitions), snapshot.mode
-
-	// Format output
 	if output == outputJSON {
-		// JSON output with both config and inputs
-		inputSummaries := make([]map[string]interface{}, len(defs))
-		for i, def := range defs {
-			inputSummaries[i] = map[string]interface{}{
-				"id":      def.ID,
-				"format":  def.Decode.Format,
-				"include": def.Discover.Include,
-				"exclude": def.Discover.Exclude,
-			}
-		}
-
-		data := map[string]interface{}{
-			"database": map[string]interface{}{
-				"path": cfg.DatabasePath,
-			},
-			"session_dirs": cfg.SessionDirs,
-			"inputs": map[string]interface{}{
-				"mode":     mode.String(),
-				"count":    len(defs),
-				"manifest": inputSummaries,
-			},
+		data, err := configPayload(cfg, snapshot)
+		if err != nil {
+			return err
 		}
 		if err := json.NewEncoder(stdout).Encode(data); err != nil {
 			return fmt.Errorf("encode JSON: %w", err)
 		}
 	} else {
-		// Text output
+		defs, mode := cloneInputDefinitions(snapshot.definitions), snapshot.mode
 		if err := writeOutput(stdout, "Backscroll Configuration\n"); err != nil {
 			return err
 		}
@@ -123,4 +102,23 @@ func runConfig(stdout, stderr io.Writer, cfg *config.Config, snapshot *inputSnap
 	}
 
 	return nil
+}
+
+func configPayload(cfg *config.Config, snapshot *inputSnapshot) (map[string]any, error) {
+	if snapshot == nil {
+		return nil, fmt.Errorf("startup input snapshot unavailable")
+	}
+	defs := cloneInputDefinitions(snapshot.definitions)
+	manifest := make([]map[string]any, len(defs))
+	for i, def := range defs {
+		manifest[i] = map[string]any{
+			"id": def.ID, "format": def.Decode.Format,
+			"include": def.Discover.Include, "exclude": def.Discover.Exclude,
+		}
+	}
+	return map[string]any{
+		"database":     map[string]any{"path": cfg.DatabasePath},
+		"session_dirs": cfg.SessionDirs,
+		"inputs":       map[string]any{"mode": snapshot.mode.String(), "count": len(defs), "manifest": manifest},
+	}, nil
 }

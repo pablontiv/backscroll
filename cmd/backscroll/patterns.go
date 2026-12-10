@@ -142,6 +142,14 @@ func validatePatternsRequest(kind, project string, allProjects bool, limit, offs
 	return nil
 }
 
+// correctionLimit preserves the CLI's batch alias only at the default limit.
+func correctionLimit(limit, batch int) int {
+	if batch > 0 && limit == 20 {
+		return batch
+	}
+	return limit
+}
+
 func validatePatternsOrigin(kind, origin string) error {
 	if origin == "" {
 		return nil
@@ -164,6 +172,28 @@ func validatePatternsTimeBounds(after, before string) error {
 		}
 	}
 	return nil
+}
+
+type commandTrendBucket struct {
+	Week     string                         `json:"week"`
+	Patterns []storage.CommandPatternWeekly `json:"patterns"`
+}
+
+func groupCommandTrends(rows []storage.CommandPatternWeekly) []commandTrendBucket {
+	buckets := []commandTrendBucket{}
+	// Storage orders by descending week, so each week's rows are consecutive.
+	for _, row := range rows {
+		if len(buckets) == 0 || buckets[len(buckets)-1].Week != row.Week {
+			buckets = append(buckets, commandTrendBucket{Week: row.Week})
+		}
+		last := &buckets[len(buckets)-1]
+		last.Patterns = append(last.Patterns, row)
+	}
+	return buckets
+}
+
+func commandTrendPayload(count int, buckets []commandTrendBucket) map[string]any {
+	return map[string]any{"count": count, "kind": "commands", "trends": buckets}
 }
 
 func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Config,
@@ -207,7 +237,7 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 	if kind == "commands" {
 		if trend {
 			var excluded int
-			results, err := db.AggregateCommandsTrend(opts, &excluded)
+			results, err := db.AggregateCommandsTrendContext(ctx, opts, &excluded)
 			if err != nil {
 				return fmt.Errorf("aggregate commands trend: %w", err)
 			}
@@ -230,42 +260,20 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 				return nil
 			}
 
-			// Group results by week for text/json output
-			weekMap := make(map[string][]storage.CommandPatternWeekly)
-			var weeks []string
-			for _, r := range results {
-				if _, exists := weekMap[r.Week]; !exists {
-					weeks = append(weeks, r.Week)
-				}
-				weekMap[r.Week] = append(weekMap[r.Week], r)
-			}
-
+			buckets := groupCommandTrends(results)
 			if mode == outputJSON {
-				type trendBucket struct {
-					Week     string                         `json:"week"`
-					Patterns []storage.CommandPatternWeekly `json:"patterns"`
-				}
-				var trends []trendBucket
-				for _, w := range weeks {
-					trends = append(trends, trendBucket{Week: w, Patterns: weekMap[w]})
-				}
-				data := map[string]interface{}{
-					"count":  len(results),
-					"kind":   "commands",
-					"trends": trends,
-				}
-				if err := json.NewEncoder(stdout).Encode(data); err != nil {
+				if err := json.NewEncoder(stdout).Encode(commandTrendPayload(len(results), buckets)); err != nil {
 					return fmt.Errorf("encode JSON: %w", err)
 				}
 			} else if mode == outputRobot {
 				if err := writeOutput(stdout, "*** Trends ***\n"); err != nil {
 					return err
 				}
-				for weekIdx, w := range weeks {
-					if err := writeOutput(stdout, "week_%d=%s\n", weekIdx, w); err != nil {
+				for weekIdx, bucket := range buckets {
+					if err := writeOutput(stdout, "week_%d=%s\n", weekIdx, bucket.Week); err != nil {
 						return err
 					}
-					for i, p := range weekMap[w] {
+					for i, p := range bucket.Patterns {
 						if err := writeOutput(stdout, "week_%d_result_%d_tool_name=%s\n", weekIdx, i, p.ToolName); err != nil {
 							return err
 						}
@@ -287,11 +295,11 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 				if err := writeOutput(stdout, "==================================\n\n"); err != nil {
 					return err
 				}
-				for _, w := range weeks {
-					if err := writeOutput(stdout, "%s\n", w); err != nil {
+				for _, bucket := range buckets {
+					if err := writeOutput(stdout, "%s\n", bucket.Week); err != nil {
 						return err
 					}
-					for i, p := range weekMap[w] {
+					for i, p := range bucket.Patterns {
 						if err := writeOutput(stdout, "  %d. %s %s (%d times)\n", i+1, p.ToolName, p.CommandHead, p.Count); err != nil {
 							return err
 						}
@@ -452,11 +460,6 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 		}
 
 	} else if kind == "corrections" {
-		// --batch is alias for --limit
-		if batch > 0 && limit == 20 {
-			limit = batch
-		}
-
 		correctionOpts := storage.CorrectionAggOpts{
 			Tag:           tag,
 			Project:       project,
@@ -464,7 +467,7 @@ func runPatterns(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 			After:         after,
 			Before:        before,
 			MinConfidence: minConfidence,
-			Limit:         limit,
+			Limit:         correctionLimit(limit, batch),
 			Offset:        offset,
 			PendingOnly:   pending,
 		}

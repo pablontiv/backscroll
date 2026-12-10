@@ -58,37 +58,23 @@ func runValidate(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 	}
 	defer func() { retErr = closeIndexDB(db, retErr) }()
 
-	if err := db.Validate(); err != nil {
-		// FTS is derived data. Report its validation error without loading
-		// the corpus for recovery or masking it with unrelated row diagnostics.
-		var membershipErr *storage.FTSMembershipError
-		if !errors.As(err, &membershipErr) {
-			activePath, resolveErr := resolveActiveIndexPath(cfg.DatabasePath)
-			if resolveErr != nil {
-				return fmt.Errorf("resolve active index path: %w", resolveErr)
-			}
-			diagnostics, inspectErr := recoveryDiagnosticsForIndex(ctx, db, activePath)
-			if inspectErr != nil {
-				return fmt.Errorf("inspect recovery diagnostics: %w", inspectErr)
-			}
-			if len(diagnostics) > 0 {
-				return refuseDiagnostics(stdout, stderr, diagnostics, output == outputJSON)
-			}
-		}
-		if output == outputJSON {
-			if encodeErr := json.NewEncoder(stdout).Encode(map[string]any{"valid": false, "error": err.Error()}); encodeErr != nil {
-				return encodeErr
-			}
-			return err
-		}
-		if err := writeOutput(stdout, "❌ Validation failed: %v\n", err); err != nil {
-			return err
+	payload, diagnostics, err := validatePreparedIndex(ctx, db, cfg.DatabasePath)
+	if len(diagnostics) > 0 {
+		return refuseDiagnostics(stdout, stderr, diagnostics, output == outputJSON)
+	}
+	if output == outputJSON && payload != nil {
+		if encodeErr := json.NewEncoder(stdout).Encode(payload); encodeErr != nil {
+			return encodeErr
 		}
 		return err
 	}
-
-	if output == outputJSON {
-		return json.NewEncoder(stdout).Encode(map[string]any{"valid": true, "database_exists": true})
+	if err != nil {
+		if payload != nil {
+			if writeErr := writeOutput(stdout, "❌ Validation failed: %v\n", err); writeErr != nil {
+				return writeErr
+			}
+		}
+		return err
 	}
 	if err := writeOutput(stdout, "✓ Index validation passed\n"); err != nil {
 		return err
@@ -104,4 +90,32 @@ func runValidate(ctx context.Context, stdout, stderr io.Writer, cfg *config.Conf
 	}
 
 	return nil
+}
+
+// validatePreparedIndex is shared by the CLI and MCP after snapshot startup.
+func validatePreparedIndex(ctx context.Context, db *storage.Database, path string) (map[string]any, []compat.Diagnostic, error) {
+	err := db.ValidateContext(ctx)
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if err == nil {
+		return map[string]any{"valid": true, "database_exists": true}, nil, nil
+	}
+	// Report derived FTS errors without loading the corpus for recovery or
+	// masking them with unrelated row diagnostics.
+	var membershipErr *storage.FTSMembershipError
+	if !errors.As(err, &membershipErr) {
+		activePath, resolveErr := resolveActiveIndexPath(path)
+		if resolveErr != nil {
+			return nil, nil, fmt.Errorf("resolve active index path: %w", resolveErr)
+		}
+		diagnostics, inspectErr := recoveryDiagnosticsForIndex(ctx, db, activePath)
+		if inspectErr != nil {
+			return nil, nil, fmt.Errorf("inspect recovery diagnostics: %w", inspectErr)
+		}
+		if len(diagnostics) > 0 {
+			return nil, diagnostics, indexDiagnosticError{diagnostic: diagnostics[0]}
+		}
+	}
+	return map[string]any{"valid": false, "error": err.Error()}, nil, err
 }

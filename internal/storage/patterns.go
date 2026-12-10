@@ -97,6 +97,11 @@ ORDER BY cnt DESC, tool_name, command_head
 // NULL and empty command heads share the empty-string unknown group.
 // NULL timestamps are excluded and the count is reported via a reference parameter.
 func (d *Database) AggregateCommandsTrend(opts AggregateOptions, excludedPtr *int) ([]CommandPatternWeekly, error) {
+	return d.AggregateCommandsTrendContext(context.Background(), opts, excludedPtr)
+}
+
+// AggregateCommandsTrendContext reads weekly command counts with cancellation.
+func (d *Database) AggregateCommandsTrendContext(ctx context.Context, opts AggregateOptions, excludedPtr *int) ([]CommandPatternWeekly, error) {
 	cte, args := eligibleToolEvents(opts.Project, opts.Tag, opts.StartDate, opts.EndDate)
 	query := cte + `SELECT strftime('%Y-W%W', timestamp) AS week, tool_name, COALESCE(command_head, '') AS command_head, COUNT(*) as cnt
 FROM eligible_tool_events
@@ -109,7 +114,7 @@ ORDER BY week DESC, cnt DESC, tool_name, command_head
 
 	query, args = appendPagination(query, args, opts.Limit, opts.Offset)
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := d.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query commands trend: %w", err)
 	}
@@ -132,7 +137,7 @@ ORDER BY week DESC, cnt DESC, tool_name, command_head
 	}
 
 	if excludedPtr != nil {
-		if err := d.countUndatedPatternEvents(opts, excludedPtr); err != nil {
+		if err := countUndatedPatternEvents(ctx, d.db, opts, excludedPtr); err != nil {
 			return nil, err
 		}
 	}
@@ -215,11 +220,35 @@ ORDER BY cnt DESC, tool_name, is_error DESC, exit_code
 // AggregateFailuresTrend returns (week, tool_name, is_error, exit_code) failure signatures grouped by week.
 // NULL timestamps are excluded and the count is reported via a reference parameter.
 func (d *Database) AggregateFailuresTrend(opts AggregateOptions, excludedPtr *int) ([]FailurePatternWeekly, error) {
-	cte, args := eligibleToolEvents(opts.Project, opts.Tag, opts.StartDate, opts.EndDate)
-	weekly, err := d.FailureCensusTrend(opts)
+	rows, _, err := d.FailureTrendReportContext(context.Background(), opts, excludedPtr)
+	return rows, err
+}
+
+// FailureTrendReportContext reads the weekly failure page and its census in one snapshot.
+func (d *Database) FailureTrendReportContext(ctx context.Context, opts AggregateOptions, excludedPtr *int) ([]FailurePatternWeekly, []FailureCensusWeekly, error) {
+	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	defer tx.Rollback()
+	cte, args := eligibleToolEvents(opts.Project, opts.Tag, opts.StartDate, opts.EndDate)
+	weekly, err := failureCensusTrend(ctx, tx, cte, args)
+	if err != nil {
+		return nil, nil, err
+	}
+	results, err := failurePatternsTrend(ctx, tx, cte, args, opts, weekly)
+	if err != nil {
+		return nil, nil, err
+	}
+	if excludedPtr != nil {
+		if err := countUndatedPatternEvents(ctx, tx, opts, excludedPtr); err != nil {
+			return nil, nil, err
+		}
+	}
+	return results, weekly, nil
+}
+
+func failurePatternsTrend(ctx context.Context, tx *sql.Tx, cte string, args []any, opts AggregateOptions, weekly []FailureCensusWeekly) ([]FailurePatternWeekly, error) {
 	signalled := make(map[string]int, len(weekly))
 	for _, c := range weekly {
 		signalled[c.Week] = c.SignalledEvents
@@ -235,7 +264,7 @@ ORDER BY week DESC, cnt DESC, tool_name, is_error DESC, exit_code
 
 	query, args = appendPagination(query, args, opts.Limit, opts.Offset)
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query failures trend: %w", err)
 	}
@@ -272,21 +301,15 @@ ORDER BY week DESC, cnt DESC, tool_name, is_error DESC, exit_code
 		return nil, fmt.Errorf("rows: %w", err)
 	}
 
-	if excludedPtr != nil {
-		if err := d.countUndatedPatternEvents(opts, excludedPtr); err != nil {
-			return nil, err
-		}
-	}
-
 	return results, nil
 }
 
 // Missing-timestamp diagnostics share identity and scope, but deliberately omit
 // date bounds: NULL timestamps cannot be compared to either bound.
-func (d *Database) countUndatedPatternEvents(opts AggregateOptions, excluded *int) error {
+func countUndatedPatternEvents(ctx context.Context, db rowQuerier, opts AggregateOptions, excluded *int) error {
 	cte, args := eligibleToolEvents(opts.Project, opts.Tag, "", "")
 	query := cte + `SELECT COUNT(*) FROM eligible_tool_events WHERE timestamp IS NULL`
-	if err := d.db.QueryRow(query, args...).Scan(excluded); err != nil {
+	if err := db.QueryRowContext(ctx, query, args...).Scan(excluded); err != nil {
 		return fmt.Errorf("count undated pattern events: %w", err)
 	}
 	return nil
@@ -325,7 +348,15 @@ func failureCensus(ctx context.Context, db rowQuerier, cte string, args []any) (
 
 func (d *Database) FailureCensusTrend(opts AggregateOptions) ([]FailureCensusWeekly, error) {
 	cte, args := eligibleToolEvents(opts.Project, opts.Tag, opts.StartDate, opts.EndDate)
-	rows, err := d.db.Query(cte+`SELECT strftime('%Y-W%W', timestamp) AS week, COUNT(*), COUNT(is_error), COUNT(*)-COUNT(is_error)
+	return failureCensusTrend(context.Background(), d.db, cte, args)
+}
+
+type trendQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func failureCensusTrend(ctx context.Context, db trendQuerier, cte string, args []any) ([]FailureCensusWeekly, error) {
+	rows, err := db.QueryContext(ctx, cte+`SELECT strftime('%Y-W%W', timestamp) AS week, COUNT(*), COUNT(is_error), COUNT(*)-COUNT(is_error)
  FROM eligible_tool_events WHERE timestamp IS NOT NULL GROUP BY week ORDER BY week DESC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("weekly failure census: %w", err)

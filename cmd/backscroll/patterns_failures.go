@@ -16,6 +16,29 @@ type failureTrendBucket struct {
 	Patterns []storage.FailurePatternWeekly `json:"patterns"`
 }
 
+func groupFailureTrends(rows []storage.FailurePatternWeekly, census []storage.FailureCensusWeekly) ([]failureTrendBucket, storage.FailureCensus) {
+	byWeek := map[string][]storage.FailurePatternWeekly{}
+	for _, r := range rows {
+		byWeek[r.Week] = append(byWeek[r.Week], r)
+	}
+	buckets := make([]failureTrendBucket, 0, len(census))
+	var total storage.FailureCensus
+	for _, c := range census {
+		buckets = append(buckets, failureTrendBucket{c.Week, c.FailureCensus, nonNilSlice(byWeek[c.Week])})
+		total.TotalEvents += c.TotalEvents
+		total.SignalledEvents += c.SignalledEvents
+		total.UnsignalledEvents += c.UnsignalledEvents
+	}
+	return buckets, total
+}
+
+func failureTrendPayload(count int, buckets []failureTrendBucket, total storage.FailureCensus) map[string]any {
+	return map[string]any{
+		"count": count, "kind": "failures", "trends": buckets,
+		"total_events": total.TotalEvents, "signalled_events": total.SignalledEvents, "unsignalled_events": total.UnsignalledEvents,
+	}
+}
+
 func writeFailureCensus(w io.Writer, prefix string, c storage.FailureCensus, robot bool) {
 	if robot {
 		_, _ = fmt.Fprintf(w, "%stotal_events=%d\n%ssignalled_events=%d\n%sunsignalled_events=%d\n", prefix, c.TotalEvents, prefix, c.SignalledEvents, prefix, c.UnsignalledEvents)
@@ -47,43 +70,19 @@ func renderFailurePatterns(ctx context.Context, stdout, stderr io.Writer, db *st
 	}()
 	if trend {
 		var excluded int
-		rows, err := db.AggregateFailuresTrend(opts, &excluded)
-		if err != nil {
-			return err
-		}
-		census, err := db.FailureCensusTrend(opts)
+		rows, census, err := db.FailureTrendReportContext(ctx, opts, &excluded)
 		if err != nil {
 			return err
 		}
 		if excluded > 0 {
 			_, _ = fmt.Fprintf(stderr, "trend: %d events excluded (no timestamp)\n", excluded)
 		}
-		byWeek := map[string][]storage.FailurePatternWeekly{}
-		for _, r := range rows {
-			byWeek[r.Week] = append(byWeek[r.Week], r)
-		}
-		buckets := []failureTrendBucket{}
-		total := storage.FailureCensus{}
-		for _, c := range census {
-			patterns := byWeek[c.Week]
-			if patterns == nil {
-				patterns = []storage.FailurePatternWeekly{}
-			}
-			buckets = append(buckets, failureTrendBucket{c.Week, c.FailureCensus, patterns})
-			total.TotalEvents += c.TotalEvents
-			total.SignalledEvents += c.SignalledEvents
-			total.UnsignalledEvents += c.UnsignalledEvents
-		}
+		buckets, total := groupFailureTrends(rows, census)
 		if jsonFormat {
 			if len(rows) == 0 {
 				writeSearchHints(stderr, allProjects, true)
 			}
-			return json.NewEncoder(stdout).Encode(struct {
-				Count int    `json:"count"`
-				Kind  string `json:"kind"`
-				storage.FailureCensus
-				Trends []failureTrendBucket `json:"trends"`
-			}{len(rows), "failures", total, buckets})
+			return json.NewEncoder(stdout).Encode(failureTrendPayload(len(rows), buckets, total))
 		}
 		if robotFormat {
 			_, _ = fmt.Fprintln(stdout, "*** Trends ***")

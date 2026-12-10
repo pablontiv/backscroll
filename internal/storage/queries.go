@@ -427,6 +427,11 @@ func (d *Database) ListSessions(project string, recent int) ([]SessionEntry, err
 
 // Validate performs integrity checks on the database.
 func (d *Database) Validate() error {
+	return d.ValidateContext(context.Background())
+}
+
+// ValidateContext performs integrity checks with request cancellation.
+func (d *Database) ValidateContext(ctx context.Context) error {
 	// Check that all required tables exist
 	tables := []string{
 		"indexed_files",
@@ -439,7 +444,7 @@ func (d *Database) Validate() error {
 
 	for _, table := range tables {
 		var exists int
-		err := d.db.QueryRow(`
+		err := d.db.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM sqlite_master
 			WHERE type='table' AND name=?
 		`, table).Scan(&exists)
@@ -449,7 +454,7 @@ func (d *Database) Validate() error {
 	}
 
 	var orphanTags int
-	if err := d.db.QueryRow(`SELECT COUNT(*) FROM session_identity_tags tags WHERE NOT EXISTS(SELECT 1 FROM search_items si WHERE si.source_path=tags.source_path AND si.session_id=tags.session_id)`).Scan(&orphanTags); err != nil {
+	if err := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_identity_tags tags WHERE NOT EXISTS(SELECT 1 FROM search_items si WHERE si.source_path=tags.source_path AND si.session_id=tags.session_id)`).Scan(&orphanTags); err != nil {
 		return fmt.Errorf("check identity tags: %w", err)
 	}
 	if orphanTags != 0 {
@@ -457,7 +462,7 @@ func (d *Database) Validate() error {
 	}
 	// Check FTS5 virtual table
 	var ftsExists int
-	err := d.db.QueryRow(`
+	err := d.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM sqlite_master
 		WHERE type='table' AND name='messages_fts'
 	`).Scan(&ftsExists)
@@ -467,7 +472,7 @@ func (d *Database) Validate() error {
 
 	// Check FTS5 virtual table for tools
 	var toolFTSExists int
-	err = d.db.QueryRow(`
+	err = d.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM sqlite_master
 		WHERE type='table' AND name='tool_fts'
 	`).Scan(&toolFTSExists)
@@ -477,7 +482,7 @@ func (d *Database) Validate() error {
 
 	// Check for orphaned search_items (not in indexed_files)
 	var orphans int
-	err = d.db.QueryRow(`
+	err = d.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM search_items
 		WHERE source_path NOT IN (SELECT path FROM indexed_files)
 	`).Scan(&orphans)
@@ -489,7 +494,7 @@ func (d *Database) Validate() error {
 		return fmt.Errorf("found %d orphaned search_items", orphans)
 	}
 
-	return d.validateFTSMembership()
+	return d.validateFTSMembership(ctx)
 }
 
 // OptimizeFTS optimizes the FTS5 index for better query performance.
