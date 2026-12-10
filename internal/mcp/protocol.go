@@ -234,16 +234,19 @@ func callTool(ctx context.Context, tool toolDefinition, args json.RawMessage, re
 
 func setToolResult(structured map[string]any, err error, result map[string]any) {
 	var text string
-	if err == nil {
-		var encoded []byte
-		encoded, err = json.Marshal(structured)
-		text = string(encoded)
+	// A failed diagnostic can return a structured report alongside its error.
+	if structured != nil || err == nil {
+		encoded, encodeErr := json.Marshal(structured)
+		if encodeErr == nil {
+			result["structuredContent"] = json.RawMessage(encoded)
+			text = string(encoded)
+		} else if err == nil {
+			err = encodeErr
+		}
 	}
 	if err != nil {
 		result["isError"] = true
 		text = err.Error()
-	} else {
-		result["structuredContent"] = json.RawMessage(text)
 	}
 	result["content"] = []map[string]string{{"type": "text", "text": text}}
 }

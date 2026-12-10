@@ -14,6 +14,14 @@ func writeOutput(w io.Writer, format string, args ...any) error {
 	return nil
 }
 
+// nonNilSlice keeps empty collections as JSON arrays rather than null.
+func nonNilSlice[T any](rows []T) []T {
+	if rows == nil {
+		return []T{}
+	}
+	return rows
+}
+
 // requiredOutputWriter retains the first failure for output APIs (notably
 // Cobra help) that cannot propagate it. It never wraps advisory stderr.
 type requiredOutputWriter struct {

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 )
@@ -22,8 +23,8 @@ func (e *FTSMembershipError) Unwrap() error { return e.err }
 // Reading the virtual tables without MATCH would instead scan their external
 // content (including rows routed to the other index). The one-column docsize
 // records distinguish zero-token entries (x'00') from posting-bearing entries.
-func (d *Database) validateFTSMembership() error {
-	tx, err := d.db.Begin()
+func (d *Database) validateFTSMembership(ctx context.Context) error {
+	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin FTS membership validation: %w", err)
 	}
@@ -34,7 +35,7 @@ func (d *Database) validateFTSMembership() error {
 		{"tool_fts", "trigram", "si.content_type = 'tool'",
 			"CASE WHEN octet_length(si.text)<3 THEN 0 WHEN length(substr(si.text,1,3))=3 THEN 1 END"},
 	} {
-		if err := index.validate(tx); err != nil {
+		if err := index.validate(ctx, tx); err != nil {
 			return &FTSMembershipError{index: index.name, err: err}
 		}
 	}
@@ -45,7 +46,7 @@ type ftsMembershipIndex struct {
 	name, tokenizer, eligible, tokenEvidence string
 }
 
-func (index ftsMembershipIndex) validate(tx *sql.Tx) error {
+func (index ftsMembershipIndex) validate(ctx context.Context, tx *sql.Tx) error {
 	// Walk the compact docsize table and look up content by primary key. An
 	// out-of-route zero-token entry is harmless: it has no searchable postings.
 	var unexpected int
@@ -53,7 +54,7 @@ func (index ftsMembershipIndex) validate(tx *sql.Tx) error {
 	query := fmt.Sprintf(`SELECT COUNT(*), COALESCE(MIN(ds.id),0)
 		FROM main.%s_docsize ds LEFT JOIN main.search_items si ON si.id=ds.id
 		WHERE ds.sz<>x'00' AND (si.id IS NULL OR NOT (%s))`, index.name, index.eligible)
-	if err := tx.QueryRow(query).Scan(&unexpected, &first); err != nil {
+	if err := tx.QueryRowContext(ctx, query).Scan(&unexpected, &first); err != nil {
 		return err
 	}
 	if unexpected != 0 {
@@ -72,7 +73,7 @@ func (index ftsMembershipIndex) validate(tx *sql.Tx) error {
 	SELECT id, actual, expected, CASE WHEN expected IS NULL THEN text END
 	FROM evidence WHERE expected IS NULL OR expected<>actual
 	ORDER BY id`, index.tokenEvidence, index.name, index.eligible)
-	rows, err := tx.Query(query)
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return err
 	}
@@ -94,12 +95,12 @@ func (index ftsMembershipIndex) validate(tx *sql.Tx) error {
 				// One scratch document at a time, using the actual SQLite
 				// tokenizer (including its Unicode rules). No corpus rebuild
 				// or instance scan. All TEMP state is rolled back on return.
-				if _, err := tx.Exec(fmt.Sprintf(`CREATE VIRTUAL TABLE temp.validate_%s USING fts5(text, content='', detail=none, tokenize='%s')`, index.name, index.tokenizer)); err != nil {
+				if _, err := tx.ExecContext(ctx, fmt.Sprintf(`CREATE VIRTUAL TABLE temp.validate_%s USING fts5(text, content='', detail=none, tokenize='%s')`, index.name, index.tokenizer)); err != nil {
 					return err
 				}
 				probeReady = true
 			}
-			expected.Bool, err = index.probe(tx, text.String)
+			expected.Bool, err = index.probe(ctx, tx, text.String)
 			if err != nil {
 				return err
 			}
@@ -126,7 +127,7 @@ func (index ftsMembershipIndex) validate(tx *sql.Tx) error {
 	if unexpected != 0 {
 		return membershipDifference(unexpected, first, "unexpected (tokenless content has postings)")
 	}
-	return index.checkTotals(tx)
+	return index.checkTotals(ctx, tx)
 }
 
 // SQLite FTS5's documented averages record (_data row 1) stores the row
@@ -134,9 +135,9 @@ func (index ftsMembershipIndex) validate(tx *sql.Tx) error {
 // against docsize, e.g. a malformed FTS5 delete supplying only part of the
 // original text can remove the docsize entry without removing all postings.
 // See https://sqlite.org/fts5.html#the_fts_index_averages_record.
-func (index ftsMembershipIndex) checkTotals(tx *sql.Tx) error {
+func (index ftsMembershipIndex) checkTotals(ctx context.Context, tx *sql.Tx) error {
 	var totals []byte
-	if err := tx.QueryRow("SELECT block FROM main." + index.name + "_data WHERE id=1").Scan(&totals); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT block FROM main."+index.name+"_data WHERE id=1").Scan(&totals); err != nil {
 		return err
 	}
 	var documents, tokens uint64
@@ -149,7 +150,7 @@ func (index ftsMembershipIndex) checkTotals(tx *sql.Tx) error {
 		}
 	}
 
-	rows, err := tx.Query("SELECT sz FROM main." + index.name + "_docsize")
+	rows, err := tx.QueryContext(ctx, "SELECT sz FROM main."+index.name+"_docsize")
 	if err != nil {
 		return err
 	}
@@ -192,16 +193,16 @@ func ftsVarint(data []byte) (uint64, int) {
 	return 0, 0
 }
 
-func (index ftsMembershipIndex) probe(tx *sql.Tx, text string) (bool, error) {
+func (index ftsMembershipIndex) probe(ctx context.Context, tx *sql.Tx, text string) (bool, error) {
 	table := "validate_" + index.name
-	if _, err := tx.Exec(fmt.Sprintf("INSERT INTO temp.%s(rowid,text) VALUES(1,?)", table), text); err != nil {
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("INSERT INTO temp.%s(rowid,text) VALUES(1,?)", table), text); err != nil {
 		return false, err
 	}
 	var hasTokens bool
-	if err := tx.QueryRow(fmt.Sprintf("SELECT sz<>x'00' FROM temp.%s_docsize WHERE id=1", table)).Scan(&hasTokens); err != nil {
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf("SELECT sz<>x'00' FROM temp.%s_docsize WHERE id=1", table)).Scan(&hasTokens); err != nil {
 		return false, err
 	}
-	_, err := tx.Exec(fmt.Sprintf("INSERT INTO temp.%s(%s) VALUES('delete-all')", table, table))
+	_, err := tx.ExecContext(ctx, fmt.Sprintf("INSERT INTO temp.%s(%s) VALUES('delete-all')", table, table))
 	return hasTokens, err
 }
 

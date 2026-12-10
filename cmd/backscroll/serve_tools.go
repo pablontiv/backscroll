@@ -18,7 +18,7 @@ import (
 	"github.com/pablontiv/backscroll/internal/storage"
 )
 
-type mcpQuery func(context.Context, services.QueryService, string) (map[string]any, error)
+type mcpQuery func(context.Context, services.QueryService, startupResult) (map[string]any, error)
 
 type mcpScope struct {
 	Project     string `json:"project"`
@@ -41,6 +41,7 @@ type mcpSearchArgs struct {
 	Before      string `json:"before"`
 	Role        string `json:"role"`
 	ContentType string `json:"content_type"`
+	Fields      string `json:"fields"`
 	Tag         string `json:"tag"`
 	Limit       int    `json:"limit"`
 	Offset      int    `json:"offset"`
@@ -55,7 +56,7 @@ func searchTool(args mcpSearchArgs) (mcpQuery, error) {
 	if args.MaxTokens < 0 {
 		return nil, fmt.Errorf("max_tokens must be >= 0")
 	}
-	after, before, err := validateAndParseSearchRequest(args.Query, "minimal", args.ContentType, args.After, args.Before, args.Limit, args.Offset, args.Relax)
+	after, before, err := validateAndParseSearchRequest(args.Query, args.Fields, args.ContentType, args.After, args.Before, args.Limit, args.Offset, args.Relax)
 	if err != nil {
 		return nil, err
 	}
@@ -64,27 +65,20 @@ func searchTool(args mcpSearchArgs) (mcpQuery, error) {
 		After: after, Before: before, Role: args.Role, ContentType: args.ContentType, Tag: args.Tag,
 		Limit: args.Limit, Offset: args.Offset,
 	}}
-	return func(ctx context.Context, service services.QueryService, _ string) (map[string]any, error) {
+	return func(ctx context.Context, service services.QueryService, _ startupResult) (map[string]any, error) {
 		response, err := service.Search(ctx, req)
 		if err != nil {
 			return nil, err
 		}
-		results := minimalSearchResults(response.Results)
-		count := len(results)
-		if args.MaxTokens > 0 {
-			for len(results) > 0 {
-				// Include field and record boundaries as in CLI JSON.
-				encoded, err := json.MarshalIndent(results, "", "  ")
-				if err != nil {
-					return nil, err
-				}
-				if picokitoutput.TokenCount(string(encoded)) <= args.MaxTokens {
-					break
-				}
-				results = results[:len(results)-1]
-			}
+		var payload map[string]any
+		if args.Fields == "full" {
+			payload, err = mcpSearchPayload(searchModelResults(response.Results), args.MaxTokens)
+		} else {
+			payload, err = mcpSearchPayload(minimalSearchResults(response.Results), args.MaxTokens)
 		}
-		payload := map[string]any{"results": results, "count": len(results), "omitted": count - len(results)}
+		if err != nil {
+			return nil, err
+		}
 		if args.Relax {
 			payload["relaxation_stages"] = response.Provenance.RelaxationStages
 		}
@@ -93,6 +87,22 @@ func searchTool(args mcpSearchArgs) (mcpQuery, error) {
 		}
 		return payload, nil
 	}, nil
+}
+
+func mcpSearchPayload[T any](results []T, maxTokens int) (map[string]any, error) {
+	count := len(results)
+	for maxTokens > 0 && len(results) > 0 {
+		// Budget the selected projection, including field and record boundaries.
+		encoded, err := json.MarshalIndent(results, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if picokitoutput.TokenCount(string(encoded)) <= maxTokens {
+			break
+		}
+		results = results[:len(results)-1]
+	}
+	return map[string]any{"results": results, "count": len(results), "omitted": count - len(results)}, nil
 }
 
 type mcpContextArgs struct {
@@ -109,7 +119,7 @@ func contextTool(args mcpContextArgs) (mcpQuery, error) {
 	if err := services.ValidateContextRequest(req); err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context, service services.QueryService, _ string) (map[string]any, error) {
+	return func(ctx context.Context, service services.QueryService, _ startupResult) (map[string]any, error) {
 		response, err := service.Context(ctx, req)
 		if err != nil {
 			switch {
@@ -165,11 +175,14 @@ func listTool(args mcpListArgs) (mcpQuery, error) {
 	if err := validateListNumbers(limit, limit, args.Offset); err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context, service services.QueryService, _ string) (map[string]any, error) {
+	return func(ctx context.Context, service services.QueryService, _ startupResult) (map[string]any, error) {
 		sessions, err := service.List(ctx, storage.ListOptions{
 			Project: args.Project, AllProjects: args.AllProjects, Order: args.Order, Limit: limit, Offset: args.Offset,
 		})
-		return map[string]any{"sessions": nonNilSlice(sessions), "count": len(sessions)}, err
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"sessions": nonNilSlice(sessions), "count": len(sessions)}, nil
 	}, nil
 }
 
@@ -180,6 +193,11 @@ type mcpPatternsArgs struct {
 	Tag           string  `json:"tag"`
 	MinSupport    int     `json:"min_support"`
 	MinConfidence float64 `json:"min_confidence"`
+	Pending       bool    `json:"pending"`
+	Batch         int     `json:"batch"`
+	Trend         bool    `json:"trend"`
+	MinLength     int     `json:"min_length"`
+	MaxLength     int     `json:"max_length"`
 	After         string  `json:"after"`
 	Before        string  `json:"before"`
 	Limit         int     `json:"limit"`
@@ -190,10 +208,10 @@ func patternsTool(args mcpPatternsArgs) (mcpQuery, error) {
 	if err := args.mcpScope.validate(); err != nil {
 		return nil, err
 	}
-	if err := validatePatternsRequest(args.Kind, args.Project, args.AllProjects, args.Limit, args.Offset, false); err != nil {
+	if err := validatePatternsRequest(args.Kind, args.Project, args.AllProjects, args.Limit, args.Offset, args.Trend); err != nil {
 		return nil, err
 	}
-	if err := validatePatternsNumbers(args.MinSupport, args.MinConfidence, 0, 2, 6); err != nil {
+	if err := validatePatternsNumbers(args.MinSupport, args.MinConfidence, args.Batch, args.MinLength, args.MaxLength); err != nil {
 		return nil, err
 	}
 	if err := validatePatternsOrigin(args.Kind, args.Origin); err != nil {
@@ -202,54 +220,83 @@ func patternsTool(args mcpPatternsArgs) (mcpQuery, error) {
 	if err := validatePatternsTimeBounds(args.After, args.Before); err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context, service services.QueryService, _ string) (map[string]any, error) {
+	return func(ctx context.Context, service services.QueryService, _ startupResult) (map[string]any, error) {
 		opts := storage.AggregateOptions{
 			Project: args.Project, Tag: args.Tag, StartDate: args.After, EndDate: args.Before, Limit: args.Limit, Offset: args.Offset,
 		}
 		switch args.Kind {
 		case "commands":
+			if args.Trend {
+				rows, err := service.DB.AggregateCommandsTrendContext(ctx, opts, nil)
+				if err != nil {
+					return nil, err
+				}
+				return commandTrendPayload(len(rows), groupCommandTrends(rows)), nil
+			}
 			rows, err := service.Commands(ctx, opts)
-			return patternPayload(args.Kind, rows), err
+			return patternPayload(emptyPatternKind(args.Kind, len(rows)), rows, err)
 		case "failures":
+			if args.Trend {
+				rows, census, err := service.DB.FailureTrendReportContext(ctx, opts, nil)
+				if err != nil {
+					return nil, err
+				}
+				buckets, total := groupFailureTrends(rows, census)
+				return failureTrendPayload(len(rows), buckets, total), nil
+			}
 			rows, census, err := service.Failures(ctx, opts)
-			payload := patternPayload(args.Kind, rows)
+			payload, err := patternPayload(args.Kind, rows, err)
+			if err != nil {
+				return nil, err
+			}
 			payload["total_events"] = census.TotalEvents
 			payload["signalled_events"] = census.SignalledEvents
 			payload["unsignalled_events"] = census.UnsignalledEvents
-			return payload, err
+			return payload, nil
 		case "templates":
 			rows, err := service.Templates(ctx, storage.TemplateQueryOpts{
 				MinSupport: args.MinSupport, Project: args.Project, Tag: args.Tag, After: args.After, Before: args.Before,
 			})
-			return patternPayload(args.Kind, services.PatternPage(rows, args.Limit, args.Offset)), err
+			return patternPayload(emptyPatternKind(args.Kind, len(rows)), services.PatternPage(rows, args.Limit, args.Offset), err)
 		case "corrections":
 			rows, err := service.Corrections(ctx, storage.CorrectionAggOpts{
 				MinConfidence: args.MinConfidence, Origin: models.MessageOrigin(args.Origin), Project: args.Project,
-				Tag: args.Tag, After: args.After, Before: args.Before, Limit: args.Limit, Offset: args.Offset,
+				Tag: args.Tag, After: args.After, Before: args.Before, Offset: args.Offset,
+				Limit: correctionLimit(args.Limit, args.Batch), PendingOnly: args.Pending,
 			})
-			return patternPayload(args.Kind, rows), err
+			return patternPayload(args.Kind, rows, err)
 		default: // sequences (kind validated above)
 			rows, total, err := service.Sequences(ctx, storage.LoadSequencesOpts{
 				Project: args.Project, Tag: args.Tag, After: args.After, Before: args.Before,
-			}, args.MinSupport, 2, 6, args.Limit, args.Offset)
-			return patternPayload(args.Kind, services.FormatSequencePatterns(rows, total)), err
+			}, args.MinSupport, args.MinLength, args.MaxLength, args.Limit, args.Offset)
+			return patternPayload(args.Kind, services.FormatSequencePatterns(rows, total), err)
 		}
 	}, nil
 }
 
-func patternPayload[T any](kind string, rows []T) map[string]any {
-	return map[string]any{"kind": kind, "patterns": nonNilSlice(rows), "count": len(rows)}
+func patternPayload[T any](kind string, rows []T, err error) (map[string]any, error) {
+	if err != nil {
+		return nil, err
+	}
+	payload := map[string]any{"patterns": nonNilSlice(rows), "count": len(rows)}
+	if kind != "" {
+		payload["kind"] = kind
+	}
+	return payload, nil
 }
 
-func nonNilSlice[T any](rows []T) []T {
-	if rows == nil {
-		return []T{}
+// The CLI's empty flat command/template responses omit kind. For templates,
+// this is based on eligibility before pagination, not the size of the page.
+func emptyPatternKind(kind string, count int) string {
+	if count == 0 {
+		return ""
 	}
-	return rows
+	return kind
 }
 
 func statusTool(struct{}) (mcpQuery, error) {
-	return func(ctx context.Context, service services.QueryService, path string) (map[string]any, error) {
+	return func(ctx context.Context, service services.QueryService, startup startupResult) (map[string]any, error) {
+		path := startup.Config.DatabasePath
 		response, err := service.Status(ctx, services.StatusRequest{})
 		if err != nil {
 			return nil, err
@@ -262,10 +309,28 @@ func statusTool(struct{}) (mcpQuery, error) {
 	}, nil
 }
 
-func runMCPQuery(ctx context.Context, policy startupPolicyFunc, stderr io.Writer, query mcpQuery) (payload map[string]any, retErr error) {
-	// Exactly the same preflight, canonical lock and committed WAL handoff as
-	// a CLI snapshot-read invocation. No startup work for protocol discovery.
-	startup := policy(context.WithValue(ctx, mcpSnapshotContextKey{}, true), stderr, startupSnapshotRead)
+func configTool(struct{}) (mcpQuery, error) {
+	return func(_ context.Context, _ services.QueryService, startup startupResult) (map[string]any, error) {
+		return configPayload(startup.Config, startup.inputs)
+	}, nil
+}
+
+func validateTool(struct{}) (mcpQuery, error) {
+	return func(ctx context.Context, service services.QueryService, startup startupResult) (map[string]any, error) {
+		payload, diagnostics, err := validatePreparedIndex(ctx, service.DB, startup.Config.DatabasePath)
+		if len(diagnostics) > 0 {
+			payload = diagnosticPayload(diagnostics[0])
+		}
+		return payload, err
+	}, nil
+}
+
+func runMCPQuery(ctx context.Context, policy startupPolicyFunc, stderr io.Writer, class startupCommandClass, query mcpQuery) (_ map[string]any, retErr error) {
+	// Use the tool's CLI startup class only after validating arguments.
+	if class == startupSnapshotRead {
+		ctx = context.WithValue(ctx, mcpSnapshotContextKey{}, true)
+	}
+	startup := policy(ctx, stderr, class)
 	defer func() { retErr = startup.release(retErr) }()
 	if startup.Failure != nil {
 		return nil, startup.Failure
@@ -274,25 +339,29 @@ func runMCPQuery(ctx context.Context, policy startupPolicyFunc, stderr io.Writer
 	if err != nil {
 		return nil, err
 	}
-	db, diag, err := prepareIndex(ctx, cfg, indexDataRead)
-	if diag != nil {
-		return nil, indexDiagnosticError{diagnostic: *diag, cause: err}
+	var service services.QueryService
+	if class == startupSnapshotRead {
+		db, diag, err := prepareIndex(ctx, cfg, indexDataRead)
+		if diag != nil {
+			return nil, indexDiagnosticError{diagnostic: *diag, cause: err}
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer func() { retErr = closeIndexDB(db, retErr) }()
+		service.DB = db
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer func() { retErr = closeIndexDB(db, retErr) }()
-	payload, err = query(ctx, services.QueryService{DB: db}, cfg.DatabasePath)
-	if err != nil {
+	payload, err := query(ctx, service, startup)
+	if payload == nil {
 		return nil, err
 	}
 	status, snapshot := "completed", false
 	if startup.Warning != nil {
 		switch startup.Warning.Code {
 		case compat.CodeSyncInProgress, syncCancelled:
-			status, snapshot = string(startup.Warning.Code), true
+			status, snapshot = string(startup.Warning.Code), class == startupSnapshotRead
 		}
 	}
 	payload["snapshot_read"], payload["sync_status"] = snapshot, status
-	return payload, nil
+	return payload, err
 }

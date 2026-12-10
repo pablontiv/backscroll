@@ -100,18 +100,17 @@ func continuationFor(d compat.Diagnostic, activePath string) compat.Diagnostic {
 	return d
 }
 
+func diagnosticPayload(d compat.Diagnostic) map[string]any {
+	payload := map[string]any{"code": string(d.Code), "summary": d.Summary}
+	if len(d.Continuation) > 0 {
+		payload["continuation_argv"] = d.Continuation
+	}
+	return payload
+}
+
 func writeDiagnostic(stdout, stderr io.Writer, d compat.Diagnostic, jsonMode bool) error {
 	if jsonMode {
-		payload := struct {
-			Code         string   `json:"code"`
-			Summary      string   `json:"summary"`
-			Continuation []string `json:"continuation_argv,omitempty"`
-		}{
-			Code:         string(d.Code),
-			Summary:      d.Summary,
-			Continuation: d.Continuation,
-		}
-		return json.NewEncoder(stdout).Encode(payload)
+		return json.NewEncoder(stdout).Encode(diagnosticPayload(d))
 	}
 	_, err := fmt.Fprintf(stderr, "diagnostic: %s: %s\n", d.Code, strings.TrimSpace(d.Summary))
 	if err != nil {

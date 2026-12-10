@@ -10,7 +10,7 @@ import (
 	"github.com/pablontiv/backscroll/internal/services"
 )
 
-func makeMCPTool[T any](policy startupPolicyFunc, stderr io.Writer, name, description string, schema map[string]any, defaults T, prepare func(T) (mcpQuery, error)) mcp.Tool {
+func makeMCPTool[T any](policy startupPolicyFunc, stderr io.Writer, class startupCommandClass, name, description string, schema map[string]any, defaults T, prepare func(T) (mcpQuery, error)) mcp.Tool {
 	allowed := schema["properties"].(map[string]any)
 	return mcp.Tool{
 		Name: name, Description: description, InputSchema: schema,
@@ -37,7 +37,7 @@ func makeMCPTool[T any](policy startupPolicyFunc, stderr io.Writer, name, descri
 			if err != nil {
 				return nil, err
 			}
-			return runMCPQuery(ctx, policy, stderr, query)
+			return runMCPQuery(ctx, policy, stderr, class, query)
 		},
 	}
 }
@@ -71,6 +71,7 @@ func mcpCatalog(policy startupPolicyFunc, stderr io.Writer) []mcp.Tool {
 		"content_type": enum("text", "code", "tool", "reasoning"), "tag": text, "relax": boolean,
 		"limit":  map[string]any{"type": "integer", "minimum": 0, "maximum": 300, "default": 20},
 		"offset": nonnegative, "max_tokens": nonnegative,
+		"fields": map[string]any{"type": "string", "enum": []string{"minimal", "full"}, "default": "minimal"},
 	}, "query")
 	window := map[string]any{"type": "integer", "minimum": 0, "maximum": 50, "default": 5}
 	neighborhood := object(map[string]any{
@@ -94,14 +95,23 @@ func mcpCatalog(policy startupPolicyFunc, stderr io.Writer) []mcp.Tool {
 		"min_support":    map[string]any{"type": "integer", "minimum": 0, "default": 3},
 		"min_confidence": map[string]any{"type": "number", "minimum": 0, "maximum": 1, "default": 0.6},
 		"after":          text, "before": text, "limit": limit, "offset": nonnegative,
+		"pending":    map[string]any{"type": "boolean", "default": false, "description": "Corrections only: omit candidates with a correction annotation."},
+		"batch":      map[string]any{"type": "integer", "minimum": 0, "default": 0, "description": "Corrections only: a positive batch replaces a limit of 20."},
+		"trend":      map[string]any{"type": "boolean", "default": false, "description": "Weekly buckets for commands and failures."},
+		"min_length": map[string]any{"type": "integer", "minimum": 0, "default": 2, "description": "Minimum sequence length (0 uses 2)."},
+		"max_length": map[string]any{"type": "integer", "minimum": 0, "default": 6, "description": "Maximum sequence length (0 uses 6)."},
 	}, "kind")
+	patterns["if"] = map[string]any{"required": []string{"trend"}, "properties": map[string]any{"trend": map[string]any{"const": true}}}
+	patterns["then"] = map[string]any{"properties": map[string]any{"kind": enum("commands", "failures")}}
 	return []mcp.Tool{
-		makeMCPTool(policy, stderr, "backscroll_search", "Search the ranked perennial index. Dates use YYYY-MM-DD (after inclusive, before exclusive).", search, mcpSearchArgs{Limit: 20}, searchTool),
-		makeMCPTool(policy, stderr, "backscroll_context", "Retrieve indexed records around an exact UUID or source path and ordinal.", neighborhood,
+		makeMCPTool(policy, stderr, startupSnapshotRead, "backscroll_search", "Search the ranked perennial index. Dates use YYYY-MM-DD (after inclusive, before exclusive).", search, mcpSearchArgs{Limit: 20, Fields: "minimal"}, searchTool),
+		makeMCPTool(policy, stderr, startupSnapshotRead, "backscroll_context", "Retrieve indexed records around an exact UUID or source path and ordinal.", neighborhood,
 			mcpContextArgs{Before: 5, After: 5, MaxTokens: services.DefaultContextMaxTokens}, contextTool),
-		makeMCPTool(policy, stderr, "backscroll_list", "List indexed sessions. Use recent or limit, not both; recent requires descending order.", list, mcpListArgs{Order: "timestamp:desc"}, listTool),
-		makeMCPTool(policy, stderr, "backscroll_patterns", "Aggregate patterns. Origin applies to corrections only. Dates use YYYY-MM-DD or RFC3339 (after inclusive, before exclusive).",
-			patterns, mcpPatternsArgs{Limit: 20, MinSupport: 3, MinConfidence: 0.6}, patternsTool),
-		makeMCPTool(policy, stderr, "backscroll_status", "Report the database path, index health, counts, and freshness.", object(map[string]any{}), struct{}{}, statusTool),
+		makeMCPTool(policy, stderr, startupSnapshotRead, "backscroll_list", "List indexed sessions. Use recent or limit, not both; recent requires descending order.", list, mcpListArgs{Order: "timestamp:desc"}, listTool),
+		makeMCPTool(policy, stderr, startupSnapshotRead, "backscroll_patterns", "Aggregate patterns. Origin applies to corrections only. Dates use YYYY-MM-DD or RFC3339 (after inclusive, before exclusive).",
+			patterns, mcpPatternsArgs{Limit: 20, MinSupport: 3, MinConfidence: 0.6, MinLength: 2, MaxLength: 6}, patternsTool),
+		makeMCPTool(policy, stderr, startupSnapshotRead, "backscroll_status", "Report the database path, index health, counts, and freshness.", object(map[string]any{}), struct{}{}, statusTool),
+		makeMCPTool(policy, stderr, startupMetadataRead, "backscroll_config", "Show the effective database path, session directories, and active input manifests.", object(map[string]any{}), struct{}{}, configTool),
+		makeMCPTool(policy, stderr, startupSnapshotRead, "backscroll_validate", "Check prepared index integrity, including FTS5 membership and routing.", object(map[string]any{}), struct{}{}, validateTool),
 	}
 }

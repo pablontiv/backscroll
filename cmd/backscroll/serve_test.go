@@ -122,6 +122,7 @@ func TestServeValidationAndDiscoveryWithoutIndex(t *testing.T) {
 		{"search", `{"query":"marker","all_projects":true,"project":"p"}`, "exactly one project scope"},
 		{"search", `{"query":"marker","all_projects":true,"after":"yesterday"}`, "after"},
 		{"search", `{"query":"marker","all_projects":true,"max_tokens":-1}`, "max_tokens"},
+		{"search", `{"query":"marker","all_projects":true,"fields":"brief"}`, "fields"},
 		{"search", `{"query":"marker","all_projects":true,"limit":10,"limit":20}`, `duplicate member "limit"`},
 		{"search", `{"query":"marker","all_projects":true,"limit":null}`, "omit optional arguments"},
 		{"list", `{"all_projects":true,"limit":"10"}`, "invalid tool arguments"},
@@ -133,7 +134,16 @@ func TestServeValidationAndDiscoveryWithoutIndex(t *testing.T) {
 		{"patterns", `{"all_projects":true,"kind":"commands","origin":"human"}`, "origin"},
 		{"patterns", `{"all_projects":true,"kind":"commands","min_support":-1}`, "support"},
 		{"patterns", `{"all_projects":true,"kind":"commands","after":"yesterday"}`, "after"},
+		{"patterns", `{"all_projects":true,"kind":"corrections","pending":"true"}`, "invalid tool arguments"},
+		{"patterns", `{"all_projects":true,"kind":"corrections","batch":1.5}`, "invalid tool arguments"},
+		{"patterns", `{"all_projects":true,"kind":"corrections","batch":-1}`, "batch"},
+		{"patterns", `{"all_projects":true,"kind":"sequences","trend":true}`, "trend"},
+		{"patterns", `{"all_projects":true,"kind":"sequences","min_length":7,"max_length":0}`, "min-length"},
+		{"patterns", `{"all_projects":true,"kind":"commands","max_length":-1}`, "max-length"},
+		{"patterns", `{"all_projects":true,"kind":"templates","max_length":1,"min_length":0}`, "min-length"},
 		{"status", `{"root":"/etc"}`, "invalid tool arguments"},
+		{"config", `{"project":"x"}`, "invalid tool arguments"},
+		{"validate", `{"repair":true}`, "invalid tool arguments"},
 	}
 	for _, tc := range invalid {
 		fmt.Fprintln(&in, mcpFrame("tools/call", "backscroll_"+tc.tool, tc.args))
@@ -148,15 +158,40 @@ func TestServeValidationAndDiscoveryWithoutIndex(t *testing.T) {
 		t.Fatalf("wrong discovery output: %s", &out)
 	}
 	tools := decodeMap(t, frames[1])["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 6 || !strings.Contains(frames[0], `"io.modelcontextprotocol/tasks":{}`) {
+	if len(tools) != 8 || !strings.Contains(frames[0], `"io.modelcontextprotocol/tasks":{}`) {
 		t.Fatalf("catalog count=%d", len(tools))
 	}
+	schemas := map[string]map[string]any{}
 	for _, tool := range tools {
 		definition := tool.(map[string]any)
+		name := definition["name"].(string)
+		schemas[name] = definition["inputSchema"].(map[string]any)
 		a := definition["annotations"].(map[string]any)
-		readOnly := definition["name"] != "backscroll_sync"
+		readOnly := name != "backscroll_sync"
 		if a["readOnlyHint"] != readOnly || a["idempotentHint"] != readOnly || a["openWorldHint"] != false {
 			t.Fatalf("annotations: %v", a)
+		}
+	}
+	for _, name := range []string{"backscroll_config", "backscroll_validate"} {
+		if want := decodeMap(t, `{"type":"object","properties":{},"additionalProperties":false}`); !reflect.DeepEqual(schemas[name], want) {
+			t.Errorf("%s schema = %v, want %v", name, schemas[name], want)
+		}
+	}
+	fields := schemas["backscroll_search"]["properties"].(map[string]any)["fields"]
+	if want := decodeMap(t, `{"type":"string","enum":["minimal","full"],"default":"minimal"}`); !reflect.DeepEqual(fields, want) {
+		t.Errorf("search fields schema = %v, want %v", fields, want)
+	}
+	properties := schemas["backscroll_patterns"]["properties"].(map[string]any)
+	for _, tc := range []struct {
+		name, kind string
+		defaultVal any
+	}{
+		{"pending", "boolean", false}, {"trend", "boolean", false},
+		{"batch", "integer", float64(0)}, {"min_length", "integer", float64(2)}, {"max_length", "integer", float64(6)},
+	} {
+		p, ok := properties[tc.name].(map[string]any)
+		if !ok || p["type"] != tc.kind || p["default"] != tc.defaultVal || (tc.kind == "integer" && p["minimum"] != float64(0)) {
+			t.Errorf("patterns %s schema = %v", tc.name, p)
 		}
 	}
 	for i, tc := range invalid {
@@ -236,6 +271,15 @@ func TestServeConcurrentClientsSnapshotAndRestart(t *testing.T) {
 	if budget["count"] != float64(0) || budget["omitted"] != float64(1) || budget["relaxation_stages"] == nil {
 		t.Fatalf("search budget/provenance: %v", budget)
 	}
+	full := call(t, endpoint, "search", `{"query":"zephyrquartz","project":"alpha","fields":"full"}`)
+	assertCLI(t, full["results"], "", "search", "--text", "zephyrquartz", "--project", "alpha", "--fields", "full")
+	for _, name := range []string{"config", "validate"} {
+		payload := call(t, endpoint, name, `{}`)
+		if payload["snapshot_read"] != false || payload["sync_status"] != "completed" {
+			t.Fatalf("%s owner result: %v", name, payload)
+		}
+		assertCLI(t, stripMCPFreshness(payload), "", name)
+	}
 	contextArgs := fmt.Sprintf(`{"source_path":%q,"ordinal":0}`, session)
 	neighborhood := call(t, endpoint, "context", contextArgs)
 	delete(neighborhood, "snapshot_read")
@@ -274,6 +318,15 @@ func TestServeConcurrentClientsSnapshotAndRestart(t *testing.T) {
 	defer tx.Rollback()
 	if _, err := tx.Exec(`UPDATE search_items SET text='uncommitted' WHERE uuid='one-u'`); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO messages_fts(rowid,text) VALUES(999999,'uncommitted orphan')`); err != nil {
+		t.Fatal(err)
+	}
+	if got := call(t, endpoint, "validate", `{}`); got["snapshot_read"] != true || got["sync_status"] != "sync_in_progress" || got["valid"] != true {
+		t.Fatalf("validate did not see the committed snapshot: %v", got)
+	}
+	if got := call(t, endpoint, "config", `{}`); got["snapshot_read"] != false || got["sync_status"] != "sync_in_progress" {
+		t.Fatalf("config follower result: %v", got)
 	}
 	// A request under the writer's lease sees the old committed row and never syncs.
 	var calls sync.WaitGroup

@@ -1,6 +1,6 @@
 # Serving Backscroll over MCP
 
-`backscroll serve` exposes five read-only query tools and one sync tool using the stateless MCP
+`backscroll serve` exposes seven read-only query and diagnostic tools and one sync tool using the stateless MCP
 [`2026-07-28` revision](https://modelcontextprotocol.io/specification/2026-07-28/basic).
 Start one server for a trusted client or shared set of agent tasks. Clients can
 reuse it without sharing a conversation, handshake, or session ID. The CLI
@@ -70,28 +70,47 @@ curl -sS http://127.0.0.1:8765/mcp \
 
 | Tool | Purpose |
 | --- | --- |
-| `backscroll_search` | Ranked search, with CLI minimal-result fields, filters, opt-in `relax`, and optional `max_tokens` for the result array. Reports `count`, `omitted`, and retrieval provenance where applicable. |
+| `backscroll_search` | Ranked search with CLI `fields: "minimal"` (default) or `"full"`, filters, opt-in `relax`, and optional `max_tokens` for the selected projection of the result array. Reports `count`, `omitted`, and retrieval provenance where applicable. |
 | `backscroll_context` | Exact neighborhood by `uuid` or `source_path` plus `ordinal`; preserves CLI window and budget semantics. |
 | `backscroll_list` | Indexed sessions with `recent` or order/pagination. |
 | `backscroll_patterns` | Commands, failures, templates, sequences, and corrections. `after` (inclusive) and `before` (exclusive) filter every kind before aggregation or mining, just as in the CLI. |
 | `backscroll_status` | Database path, index health, counts, and last indexed timestamp. |
+| `backscroll_config` | Effective database path, session directories, and active input manifest inventory, as in `config --json`. No arguments. |
+| `backscroll_validate` | Prepared-index integrity checks, including FTS membership and routing, as in `validate --json`. No arguments. |
 | `backscroll_sync` | Synchronize the configured inputs, either as a Tasks job or inline. Takes only the optional boolean `async_only`. |
 
 Search, list, and patterns require `project` or `all_projects: true`; the server
 never guesses a client's project from its own working directory. Inline tools
 return `structuredContent` plus a text representation. Query validation and
 tool execution errors use `isError: true`; invalid sync arguments are JSON-RPC
-`-32602`. `tools/list` documents the accepted arguments.
+`-32602`. A failed integrity check can carry the CLI validation report in
+`structuredContent` even though `isError` is true. `tools/list` documents the
+accepted arguments.
+
+Patterns supports `trend: true` only for commands and failures. It returns
+weekly `trends` instead of flat `patterns`, with both overall and per-week
+census counts for failures. For corrections, `pending: true` excludes annotated
+candidates before pagination; a positive `batch` replaces a `limit` of 20
+(the default). Sequences use `min_length` and `max_length` (default 2 and 6;
+zero also selects the respective default). As in the CLI, `pending` and `batch`
+have no effect outside corrections, and lengths have no effect outside
+sequences, but numeric bounds are still validated before startup.
 
 Starting the listener and listing tools do not open the database. Each valid
-query runs the [canonical startup coordinator](adr/0003-coordinar-sync-entre-procesos.md)
-as a snapshot-read invocation, then queries SQLite through the shared query
-service. The owner prepares and syncs the configured inputs, releases the lease,
-and returns `snapshot_read: false` and `sync_status: "completed"`. When another
-request or process already holds the lock, a follower looks at committed WAL
-state and returns `snapshot_read: true` and `sync_status: "sync_in_progress"`.
-If the snapshot is not ready, the tool reports a retryable `sync_in_progress`
-error. Disconnecting an HTTP request cancels its inline startup and query work.
+read-only tool runs the [canonical startup coordinator](adr/0003-coordinar-sync-entre-procesos.md).
+An owner prepares and syncs the configured inputs, releases the lease, and
+returns `snapshot_read: false` and `sync_status: "completed"`. Under contention:
+
+- Query tools and `backscroll_validate` are snapshot reads. They inspect the
+  committed WAL state and return `snapshot_read: true` with
+  `sync_status: "sync_in_progress"`, or a retryable `sync_in_progress` error
+  if the snapshot is not ready.
+- `backscroll_config` is a metadata read. It returns preflight-validated
+  configuration without opening the database, even if there is no committed
+  snapshot yet. It reports `snapshot_read: false` and
+  `sync_status: "sync_in_progress"`.
+
+Disconnecting an HTTP request cancels its inline startup and query work.
 The perennial index survives server restarts.
 
 ## Synchronization tasks

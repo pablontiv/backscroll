@@ -107,6 +107,20 @@ func TestProtocolValidation(t *testing.T) {
 	}
 }
 
+func TestToolErrorCanIncludeStructuredReport(t *testing.T) {
+	t.Parallel()
+	s := testServer(func(context.Context, json.RawMessage) (map[string]any, error) {
+		return map[string]any{"valid": false}, errors.New("integrity check failed")
+	})
+	w := httptest.NewRecorder()
+	s.HTTP("").ServeHTTP(w, post(requestBody("tools/call", `,"name":"probe"`), "tools/call", "probe"))
+	for _, want := range []string{`"isError":true`, `"structuredContent":{"valid":false}`, `"text":"integrity check failed"`} {
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("missing %s in HTTP %d: %s", want, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestHTTPAccess(t *testing.T) {
 	t.Parallel()
 	h := New("dev", nil).HTTP("test-secret")
