@@ -119,6 +119,30 @@ func TestServeMutationTransports(t *testing.T) {
 	}
 }
 
+func TestMCPMutationValidationBeforeStartup(t *testing.T) {
+	_, cleanup := testEnv(t)
+	defer cleanup()
+	c := newStartupCoordinator()
+	c.tryAcquire = func(string) (startupLease, bool, error) {
+		t.Fatal("invalid mutation attempted to acquire the startup lease")
+		return nil, false, nil
+	}
+	svc := newMCPTaskService(t.Context(), c, io.Discard, time.Hour)
+	defer svc.close()
+	handler := taskServer(c, svc)
+	for _, tc := range []struct{ tool, args, want string }{
+		{"backscroll_annotate", `{"kind":"test","label":"x"}`, "--uuid"},
+		{"backscroll_annotate", `{"uuid":"example","kind":"test","label":"x","ordinal":-1}`, "non-negative"},
+		{"backscroll_recover", `{"dry_run":true}`, "nonempty server filesystem path"},
+		{"backscroll_recover", `{"from":"stranded.db","dry_run":"true"}`, "invalid tool arguments"},
+	} {
+		result := callTaskMCP(t, t.Context(), handler, "tools/call", tc.tool, tc.args, "", false, 200)["result"].(map[string]any)
+		if result["isError"] != true || !strings.Contains(fmt.Sprint(result["content"]), tc.want) {
+			t.Errorf("%s %s: %v", tc.tool, tc.args, result)
+		}
+	}
+}
+
 func TestMCPMutationContentionAndPostInstallSync(t *testing.T) {
 	active, cleanup := testEnv(t)
 	defer cleanup()

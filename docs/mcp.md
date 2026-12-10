@@ -174,7 +174,9 @@ and cancelled tasks report an `error` object with `code` and `message` instead.
   the latest retained task is a cancelled sync, MCP query tools use the snapshot with
   `sync_status: "sync_cancelled"` instead of implicitly retrying it. Use an
   explicit `backscroll_sync` to retry; this does not change CLI startup policy.
-- V22 stores task records in `mcp_tasks`. `--task-ttl` accepts a Go duration
+- V22 stores task records in `mcp_tasks`. Rebuild stores its job kind and
+  rebuild stage in the progress JSON, leaving the V22 phase constraint and
+  existing sync records unchanged. `--task-ttl` accepts a Go duration
   of at least `1ms` (default `1h`). Expiry is fixed at creation, not extended by
   polls; it also bounds worker lifetime. Expired handles immediately become
   unavailable. Expired records and cancellation markers are pruned lazily under

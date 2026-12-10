@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"strings"
 	"sync"
 	"time"
 
@@ -35,17 +34,10 @@ const (
 	rebuildJob indexJob = "rebuild"
 )
 
-// Rebuild uses a distinct phase namespace throughout its lifetime. The V22
-// journal needs no schema change; existing unprefixed phases are sync jobs.
-func (job indexJob) syncPhase(phase string) string {
-	if job == rebuildJob {
-		return "rebuild_" + phase
-	}
-	return phase
-}
+const rebuildRunning = "running"
 
 func taskJob(task storage.SyncTask) indexJob {
-	if strings.HasPrefix(task.Phase, "rebuild_") {
+	if task.Progress.Job == string(rebuildJob) {
 		return rebuildJob
 	}
 	return syncJob
@@ -180,7 +172,11 @@ func (s *mcpTaskService) publish(ctx context.Context, checked startupResult, lea
 	if err := s.ctx.Err(); err != nil {
 		return mcp.Task{}, err
 	}
-	task, err := db.CreateMCPTask(ctx, hex.EncodeToString(id[:]), time.Now(), s.ttl, job.syncPhase("discovery"))
+	var jobName string // Keep the original progress format for sync jobs.
+	if job == rebuildJob {
+		jobName = string(job)
+	}
+	task, err := db.CreateMCPTask(ctx, hex.EncodeToString(id[:]), time.Now(), s.ttl, jobName)
 	if err != nil {
 		return mcp.Task{}, err
 	}
@@ -252,22 +248,23 @@ func (s *mcpTaskService) run(task storage.SyncTask, db *storage.Database, checke
 	}()
 
 	ctx = context.WithValue(jobCtx, inputSnapshotKey{}, checked.inputs)
-	phase, files, last := "discovery", 0, time.Now()
+	phase, progress, last := task.Phase, task.Progress, time.Now()
 	ctx = withSyncProgress(ctx, func(next string, count int) error {
 		if next == phase && time.Since(last) < 250*time.Millisecond {
 			return nil
 		}
-		phase, files, last = next, count, time.Now()
-		return db.UpdateSyncTaskProgress(jobCtx, task.ID, job.syncPhase(phase), files)
+		phase, progress.Files, last = next, count, time.Now()
+		return db.UpdateMCPTaskProgress(jobCtx, task.ID, phase, progress)
 	})
 	checkSignal()
 	err := s.coordinator.syncService.sync(ctx, checked.Config, s.progress, startupPhaseTiming{})
 	if err == nil && job == rebuildJob {
-		err = db.UpdateSyncTaskProgress(jobCtx, task.ID, "rebuild_running", files)
+		progress.Stage = rebuildRunning
+		err = db.UpdateMCPTaskProgress(jobCtx, task.ID, phase, progress)
 	}
 	var payload map[string]any
 	if err == nil {
-		payload, err = s.runPrepared(ctx, checked.Config, job, files)
+		payload, err = s.runPrepared(ctx, checked.Config, job, progress.Files)
 	}
 	cause := context.Cause(ctx)
 	cancel(nil)
@@ -301,7 +298,15 @@ func taskError(code, message string) []byte {
 }
 
 func wireTask(t storage.SyncTask) mcp.Task {
-	return mcp.Task{ID: t.ID, Status: t.Status, Phase: t.Phase, Progress: t.Progress, Result: t.Result, Error: t.Error, ExpiresAt: t.ExpiresAt}
+	phase := t.Phase
+	if taskJob(t) == rebuildJob {
+		if t.Progress.Stage == rebuildRunning {
+			phase = rebuildRunning
+		}
+		phase = "rebuild_" + phase
+	}
+	progress := json.RawMessage(fmt.Sprintf(`{"files":%d}`, t.Progress.Files))
+	return mcp.Task{ID: t.ID, Status: t.Status, Phase: phase, Progress: progress, Result: t.Result, Error: t.Error, ExpiresAt: t.ExpiresAt}
 }
 
 func (s *mcpTaskService) Get(ctx context.Context, id string, cancel bool) (_ mcp.Task, retErr error) {

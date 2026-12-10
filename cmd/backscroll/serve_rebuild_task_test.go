@@ -15,7 +15,7 @@ import (
 )
 
 func TestMCPRebuildTaskLifecycle(t *testing.T) {
-	_, cleanup := testEnv(t)
+	path, cleanup := testEnv(t)
 	defer cleanup()
 	root := t.TempDir()
 	writeInputManifest(t, "", "claude", root, []string{"*.jsonl"}, nil)
@@ -78,8 +78,14 @@ func TestMCPRebuildTaskLifecycle(t *testing.T) {
 		t.Fatal(attached)
 	}
 	working := taskResult(t, callTaskMCP(t, t.Context(), peerHTTP, "tasks/get", "", "", id, true, 200))
-	if working["status"] != "working" || working["phase"] != "rebuild_running" || working["progress"].(map[string]any)["files"] != float64(1) {
+	if working["status"] != "working" || working["phase"] != "rebuild_running" || !reflect.DeepEqual(working["progress"], map[string]any{"files": float64(1)}) {
 		t.Fatal(working)
+	}
+	// Another process can recover the job kind and stage from a V22 row,
+	// without writing a wire-only phase into the constrained phase column.
+	stored, err := readSyncTask(t.Context(), path, id)
+	if err != nil || stored.Phase != "commit" || stored.Progress.Job != "rebuild" || stored.Progress.Stage != "running" {
+		t.Fatalf("unexpected rebuild journal entry: %+v, %v", stored, err)
 	}
 	for _, tool := range []string{"backscroll_sync", "backscroll_annotate"} {
 		args := `{}`
