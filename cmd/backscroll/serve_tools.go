@@ -352,8 +352,8 @@ func runMCPQuery(ctx context.Context, policy startupPolicyFunc, stderr io.Writer
 		service.DB = db
 	}
 	payload, err := query(ctx, service, startup)
-	if payload == nil {
-		return nil, err
+	if payload == nil || startupClassRetainsLease(class) {
+		return payload, err
 	}
 	status, snapshot := "completed", false
 	if startup.Warning != nil {

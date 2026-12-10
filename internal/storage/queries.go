@@ -792,6 +792,11 @@ func (d *Database) UpsertAnnotation(itemUUID, sourcePath string, ordinal int, ki
 // UpsertAnnotationWithOrdinal distinguishes an omitted ordinal (nil) from an
 // explicitly supplied value. Explicit negative ordinals never reach a write.
 func (d *Database) UpsertAnnotationWithOrdinal(itemUUID, sourcePath string, suppliedOrdinal *int, kind, label string) error {
+	return d.UpsertAnnotationContext(context.Background(), itemUUID, sourcePath, suppliedOrdinal, kind, label)
+}
+
+// UpsertAnnotationContext resolves and writes an annotation with cancellation.
+func (d *Database) UpsertAnnotationContext(ctx context.Context, itemUUID, sourcePath string, suppliedOrdinal *int, kind, label string) error {
 	ordinal := -1
 	if suppliedOrdinal != nil {
 		ordinal = *suppliedOrdinal
@@ -810,12 +815,12 @@ func (d *Database) UpsertAnnotationWithOrdinal(itemUUID, sourcePath string, supp
 		return fmt.Errorf("must provide either --uuid or both --path and --ordinal")
 	}
 	// Resolve and write in one transaction, using the same exact boundary as context.
-	tx, err := d.db.BeginTx(context.Background(), nil)
+	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	anchor, err := resolveContextRecordAnchor(context.Background(), tx, q)
+	anchor, err := resolveContextRecordAnchor(ctx, tx, q)
 	if err != nil {
 		// Keep annotation diagnostics at its public resolution boundary while
 		// preserving shared context error identity through wrapping.
@@ -827,7 +832,7 @@ func (d *Database) UpsertAnnotationWithOrdinal(itemUUID, sourcePath string, supp
 	if itemUUID != "" && ((sourcePath != "" && sourcePath != anchor.sourcePath) || (ordinal >= 0 && int64(ordinal) != anchor.ordinal)) {
 		return fmt.Errorf("uuid and path/ordinal refer to different messages: uuid=%q resolved to (%q,%d), caller provided (%q,%d)", itemUUID, anchor.sourcePath, anchor.ordinal, sourcePath, ordinal)
 	}
-	_, err = tx.Exec(`
+	_, err = tx.ExecContext(ctx, `
 		INSERT OR REPLACE INTO annotations
 		(item_uuid, source_path, ordinal, kind, label, source, created_at)
 		VALUES (?, ?, ?, ?, ?, 'agent', ?)

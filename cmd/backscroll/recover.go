@@ -36,42 +36,11 @@ func newRecoverCmd(stdout, stderr io.Writer, syncService *startupSyncService, ex
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			startup := startupResultFrom(cmd)
-			if startup.timing.report != nil {
-				defer startup.timing.report.render(stderr)
-			}
-			cfg := startup.Config
-			if cfg == nil {
-				loaded, err := config.Load()
-				if err != nil {
-					return fmt.Errorf("load config for recovery: %w", err)
-				}
-				cfg = loaded
-			}
-			report, err := execute(cmd.Context(), recovery.Options{
-				ActivePath: cfg.DatabasePath,
-				FromPath:   from,
-				DryRun:     dryRun,
-			})
+			outcome, err := runRecovery(cmd.Context(), stderr, startup, syncService, execute, from, dryRun)
 			if err != nil {
-				if backupPath, ok := recovery.RestorableBackupPath(err); ok {
-					_, _ = fmt.Fprintf(stderr, "manual recovery backup path: %s\n", backupPath)
-				}
-				return fmt.Errorf("recovery failed: %w", err)
+				return err
 			}
-			if !dryRun {
-				if err := syncService.sync(cmd.Context(), cfg, stderr, startup.timing); err != nil {
-					installedPath := report.ActivePath
-					if installedPath == "" {
-						installedPath = cfg.DatabasePath
-					}
-					_, _ = fmt.Fprintf(stderr, "recovery replacement installed at: %s\n", installedPath)
-					if report.BackupPath != "" {
-						_, _ = fmt.Fprintf(stderr, "manual recovery backup path: %s\n", report.BackupPath)
-					}
-					return fmt.Errorf("post-recovery sync: %w", err)
-				}
-			}
-			return printRecoveryReport(stdout, report, dryRun)
+			return printRecoveryReport(stdout, outcome.Report, dryRun)
 		},
 	}
 	cmd.SetOut(stdout)
@@ -80,6 +49,54 @@ func newRecoverCmd(stdout, stderr io.Writer, syncService *startupSyncService, ex
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "plan and report recovery without writing files")
 	_ = cmd.MarkFlagRequired("from")
 	return cmd
+}
+
+type recoveryOutcome struct {
+	recovery.Report
+	installed bool
+}
+
+// runRecovery assumes the caller retains the remediation lease through return.
+func runRecovery(ctx context.Context, stderr io.Writer, startup startupResult, syncService *startupSyncService,
+	execute func(context.Context, recovery.Options) (recovery.Report, error), from string, dryRun bool) (recoveryOutcome, error) {
+	if startup.timing.report != nil {
+		defer startup.timing.report.render(stderr)
+	}
+	cfg := startup.Config
+	if cfg == nil {
+		loaded, err := config.Load()
+		if err != nil {
+			return recoveryOutcome{}, fmt.Errorf("load config for recovery: %w", err)
+		}
+		cfg = loaded
+	}
+	report, err := execute(ctx, recovery.Options{ActivePath: cfg.DatabasePath, FromPath: from, DryRun: dryRun})
+	outcome := recoveryOutcome{Report: report}
+	if err != nil {
+		if backupPath, ok := recovery.RestorableBackupPath(err); ok {
+			_, _ = fmt.Fprintf(stderr, "manual recovery backup path: %s\n", backupPath)
+		}
+		return outcome, fmt.Errorf("recovery failed: %w", err)
+	}
+	if dryRun {
+		return outcome, nil
+	}
+	outcome.installed = true
+	if startup.inputs != nil {
+		ctx = context.WithValue(ctx, inputSnapshotKey{}, startup.inputs)
+	}
+	if err := syncService.sync(ctx, cfg, stderr, startup.timing); err != nil {
+		installedPath := report.ActivePath
+		if installedPath == "" {
+			installedPath = cfg.DatabasePath
+		}
+		_, _ = fmt.Fprintf(stderr, "recovery replacement installed at: %s\n", installedPath)
+		if report.BackupPath != "" {
+			_, _ = fmt.Fprintf(stderr, "manual recovery backup path: %s\n", report.BackupPath)
+		}
+		return outcome, fmt.Errorf("post-recovery sync: %w", err)
+	}
+	return outcome, nil
 }
 
 type singleUseStringValue struct {

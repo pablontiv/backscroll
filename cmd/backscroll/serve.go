@@ -26,7 +26,7 @@ func newServeCmd(stdout, stderr io.Writer, policy startupPolicyFunc, coordinator
 	var listen, tokenEnv, token, network string
 	cmd := &cobra.Command{
 		Use:          "serve",
-		Short:        "Serve Backscroll queries and sync tasks over stateless MCP",
+		Short:        "Serve Backscroll queries and index maintenance over stateless MCP",
 		SilenceUsage: true,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.NoArgs(cmd, args); err != nil {
@@ -51,7 +51,7 @@ func newServeCmd(stdout, stderr io.Writer, policy startupPolicyFunc, coordinator
 			progress := &mcpProgressWriter{out: stderr}
 			tasks := newMCPTaskService(cmd.Context(), coordinator, progress, taskTTL)
 			defer tasks.close()
-			server := mcp.NewWithTasks(version, mcpCatalog(policy, progress), tasks)
+			server := mcp.NewWithTasks(version, mcpCatalog(policy, progress, coordinator.syncService), tasks, tasks.rebuildTool())
 			if stdio {
 				err := server.Stdio(cmd.Context(), cmd.InOrStdin(), stdout)
 				if errors.Is(err, context.Canceled) && cmd.Context().Err() == context.Canceled {
@@ -62,7 +62,7 @@ func newServeCmd(stdout, stderr io.Writer, policy startupPolicyFunc, coordinator
 			return listenMCP(cmd.Context(), stderr, network, listen, server.HTTP(token))
 		},
 	}
-	cmd.Flags().DurationVar(&taskTTL, "task-ttl", defaultTaskTTL, "Lifetime of MCP sync task handles (at least 1ms)")
+	cmd.Flags().DurationVar(&taskTTL, "task-ttl", defaultTaskTTL, "Lifetime of MCP task handles (at least 1ms)")
 	cmd.Flags().BoolVar(&stdio, "stdio", false, "Exchange newline-delimited MCP frames on stdin and stdout")
 	cmd.Flags().StringVar(&listen, "listen", "127.0.0.1:0", "HTTP listening IP:port (0 selects a free port)")
 	cmd.Flags().BoolVar(&allowNonLoopback, "allow-non-loopback", false, "Permit non-loopback HTTP binding (requires a bearer token)")

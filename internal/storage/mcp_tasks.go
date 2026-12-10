@@ -14,7 +14,7 @@ import (
 
 const syncTaskColumns = `task_id, status, phase, progress_json, result_json, error_json, expires_at`
 
-// SyncTask is the durable state of an MCP synchronization job.
+// SyncTask is the durable state of an MCP index maintenance job.
 type SyncTask struct {
 	ID, Status, Phase       string
 	Progress, Result, Error json.RawMessage
@@ -52,7 +52,12 @@ func scanSyncTask(row *sql.Row) (SyncTask, error) {
 
 // CreateSyncTask publishes a working task. The caller holds the startup lease.
 func (d *Database) CreateSyncTask(ctx context.Context, id string, now time.Time, ttl time.Duration) (SyncTask, error) {
-	t := SyncTask{ID: id, Status: "working", Phase: "discovery", Progress: json.RawMessage(`{"files":0}`),
+	return d.CreateMCPTask(ctx, id, now, ttl, "discovery")
+}
+
+// CreateMCPTask publishes a working task in its initial phase under the startup lease.
+func (d *Database) CreateMCPTask(ctx context.Context, id string, now time.Time, ttl time.Duration, phase string) (SyncTask, error) {
+	t := SyncTask{ID: id, Status: "working", Phase: phase, Progress: json.RawMessage(`{"files":0}`),
 		ExpiresAt: time.UnixMilli(now.UnixMilli() + ttl.Milliseconds()).UTC()}
 	_, err := d.db.ExecContext(ctx, `INSERT INTO mcp_tasks (task_id,status,phase,progress_json,created_at,updated_at,expires_at)
 		VALUES (?, 'working', ?, ?, ?, ?, ?)`, id, t.Phase, string(t.Progress), now.UnixMilli(), now.UnixMilli(), t.ExpiresAt.UnixMilli())

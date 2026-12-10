@@ -92,3 +92,19 @@ func TestTasksRequestNegotiation(t *testing.T) {
 		t.Fatalf("invalid requests had side effects: %+v", stub)
 	}
 }
+
+func TestAdditionalTaskTool(t *testing.T) {
+	sync, rebuild := &taskStub{}, &taskStub{}
+	s := NewWithTasks("dev", nil, sync, TaskTool{Name: "backscroll_rebuild", Start: rebuild.Start, Inline: rebuild.Sync})
+	for _, caps := range []string{`{}`, `{"extensions":{"io.modelcontextprotocol/tasks":{}}}`} {
+		frame := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"backscroll_rebuild","_meta":{%q:%q,%q:%s}}}`,
+			versionKey, ProtocolVersion, capabilitiesKey, caps)
+		r := s.dispatch(t.Context(), []byte(frame), nil)
+		if r.Error != nil {
+			t.Fatal(r.Error)
+		}
+	}
+	if rebuild.synced != 1 || rebuild.started != 1 || sync.started != 0 || sync.synced != 0 {
+		t.Fatalf("rebuild routed incorrectly: sync=%+v rebuild=%+v", sync, rebuild)
+	}
+}

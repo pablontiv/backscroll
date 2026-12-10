@@ -252,7 +252,7 @@ On `search`, `--fields minimal|full` controls machine-output density, while `--m
 
 ## Optional: Agent Integration
 
-Nothing requires an agent. Use the CLI directly or start `backscroll serve` to share the index with stateless MCP `2026-07-28` clients. It binds to loopback by default and prints the `/mcp` URL on stderr; use `backscroll serve --stdio` for newline-delimited JSON-RPC. The [MCP guide](docs/mcp.md) covers query tools, durable `backscroll_sync` tasks, request metadata, and bearer authentication.
+Nothing requires an agent. Use the CLI directly or start `backscroll serve` to share the index with stateless MCP `2026-07-28` clients. It binds to loopback by default and prints the `/mcp` URL on stderr; use `backscroll serve --stdio` for newline-delimited JSON-RPC. The [MCP guide](docs/mcp.md) covers query and mutation tools, durable sync and rebuild tasks, and the recovery trust boundary. Give access only to trusted clients.
 
 Agents use the same commands with `--robot --fields minimal --max-tokens N`. The discoverable `.claude/skills/backscroll/SKILL.md` is a minimal shim. It tells the runtime to execute `backscroll --skill` and follow stdout. `cmd/backscroll/backscroll_skill.md` is the authoritative instruction source. `backscroll skill` and the compatibility alias print those exact embedded instructions without ordinary startup effects.
 
