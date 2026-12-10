@@ -24,6 +24,19 @@ export HEAD_SHA
 touch "$ARTIFACTS"/{gate.log,qa.log,diff.md,ci.log}
 printf 'https://example.invalid/pr/1\n' > "$RUN_STATE/pr.url"
 
+# Completed GitHub Actions checks from PR #236. Add a neutral check to cover
+# both allowed conclusions alongside the protected candidate.
+PR_CHECKS="$(jq -cn '
+  def check($conclusion): {__typename: "CheckRun", name: ., status: "COMPLETED", conclusion: $conclusion};
+  (["ci / Test & Build", "Race (command)", "Race (storage)", "Race (runtime)",
+    "gitleaks / Secret scanning", "candidate"] | map(check("SUCCESS"))) +
+  (["ci / Tidy", "ci / Lint", "ci / Vulnerability check",
+    "Native durability (${{ matrix.os }})", "Skill install (${{ matrix.os }})", "release"]
+    | map(check("SKIPPED"))) +
+  ["Optional check" | check("NEUTRAL")]
+')"
+export PR_CHECKS
+
 # Mock only GitHub and polling delay. Branch push uses a real local bare repo.
 cat > "$tmp/bin/sleep" <<'MOCK'
 #!/usr/bin/env bash
@@ -44,9 +57,17 @@ case "$1 $2" in
       case "$SCENARIO:$polls" in
         pass:1) ;;
         pass:2) rollup="[$candidate,$external]" ;;
-        pass:3) rollup="[$candidate,${external/PENDING/SUCCESS}]" ;;
+        pass:3)
+          rollup="$(jq -c --argjson external "${external/PENDING/SUCCESS}" '. + [$external]' <<< "$PR_CHECKS")"
+          ;;
         pass:4) [[ -f "$ATTEMPT_DIR/merge-command" ]]; state=MERGED ;;
         fail:1) rollup="[$candidate,${external/PENDING/FAILURE}]" ;;
+        failed_check:1)
+          rollup="$(jq -c 'map(if .name == "ci / Test & Build" then .conclusion = "FAILURE" else . end)' <<< "$PR_CHECKS")"
+          ;;
+        skipped_candidate:1)
+          rollup="$(jq -c 'map(if .name == "candidate" then .conclusion = "SKIPPED" else . end)' <<< "$PR_CHECKS")"
+          ;;
         wrong_head:1) head=another-sha ;;
         *) exit 90 ;;
       esac
@@ -70,7 +91,7 @@ MOCK
 chmod +x "$tmp/bin/"*
 export PATH="$tmp/bin:$PATH"
 
-for scenario in pass fail wrong_head; do
+for scenario in pass fail failed_check skipped_candidate wrong_head; do
   export SCENARIO="$scenario" ATTEMPT_DIR="$tmp/$scenario"
   mkdir "$ATTEMPT_DIR"
   printf '%s\n' "$HEAD_SHA" >"$ATTEMPT_DIR/candidate"
@@ -90,6 +111,19 @@ for scenario in pass fail wrong_head; do
       bash "$script" finish | jq -e '.outcome == "retry"'
       printf '3\n' >"$RUN_STATE/count"
       bash "$script" finish | jq -e '.outcome == "exhausted"'
+      ;;
+    failed_check|skipped_candidate)
+      bash "$script" deliver
+      [[ $(cat "$ATTEMPT_DIR/stage") == ci && ! -e "$ATTEMPT_DIR/merge-command" ]]
+      if [[ "$scenario" == failed_check ]]; then
+        failed_name='ci / Test & Build' failed_conclusion=FAILURE
+      else
+        failed_name=candidate failed_conclusion=SKIPPED
+      fi
+      jq -e --arg name "$failed_name" --arg conclusion "$failed_conclusion" \
+        'length == 1 and .[0].name == $name and .[0].conclusion == $conclusion' \
+        < <(sed -n '/^\[$/,/^\]$/p' "$ATTEMPT_DIR/diagnostics")
+      bash "$script" finish | jq -e '.outcome == "retry"'
       ;;
     wrong_head)
       if bash "$script" deliver; then exit 1; fi

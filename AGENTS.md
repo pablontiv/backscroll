@@ -241,6 +241,8 @@ The repository-owned delivery workflow is [`.dagu/backscroll.yaml`](.dagu/backsc
 
 Run `.dagu/gate.sh` from the repository root for local validation, or select `code` or `dagu` to run one portion. The code gate requires a C compiler on PATH (or configured through `CC`) for the race detector. It runs `just check`, `just ci`, and an isolated smoke test of the compiled PR binary in `sbx agent-exp`. QA exercises the staged binary against the issue's acceptance criteria in `sbx agent-ro`, using a temporary home, config, and database. The delivery workflow validates all visible GitHub checks for the reviewed SHA and explicitly squash-merges a passing PR against `main`.
 
+PR CI verification accepts `SUCCESS`, `SKIPPED`, and `NEUTRAL` for completed `CheckRun` entries, including push-only jobs such as `durability`, `skill-install`, and `release` and jobs from reusable workflows such as `go-ci`. The `candidate` check run must complete with `SUCCESS`. Every `StatusContext` must report `SUCCESS`, and `mergeStateStatus` must equal `CLEAN` before the workflow requests a merge.
+
 ## Config Resolution Order
 
 1. Environment variables: `BACKSCROLL_DATABASE_PATH`, `BACKSCROLL_SESSION_DIRS`

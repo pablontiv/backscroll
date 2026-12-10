@@ -60,8 +60,10 @@ ci_result() {
   jq -c '
     def result:
       if .__typename == "CheckRun" and (.name | type) == "string" then
-        if .status == "COMPLETED" and (.conclusion | type) == "string" and .conclusion != "" then
-          .conclusion
+        if .status == "COMPLETED" then
+          if .conclusion == "SUCCESS" or (.name != "candidate" and (.conclusion | IN("SKIPPED", "NEUTRAL"))) then
+            "SUCCESS"
+          else "FAILURE" end
         elif (.status | IN("QUEUED", "IN_PROGRESS", "PENDING", "REQUESTED", "WAITING")) then
           "PENDING"
         else error("Invalid check run: \(.)") end
