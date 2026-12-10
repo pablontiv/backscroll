@@ -675,6 +675,14 @@
       "AppliedVersion": 21,
       "HasSourceMetadata": false,
       "Provenance": "Migration v21 restricts FTS updates to indexed payload changes and indexes pending echo candidates."
+    },
+    {
+      "Fixture": "v22.sql",
+      "ProvenanceSHA256": "f9ff602816f54916b24cf815eb2eb22845e5ded9a9b7f6d1beb11f5899dda63f",
+      "Signature": "sha256:9219e670ba8cc76d432c7deb568b60ca477f17d0e937cd870ee7bb9c1fcf471c",
+      "AppliedVersion": 22,
+      "HasSourceMetadata": false,
+      "Provenance": "Canonical V22 MCP sync tasks development schema, derived from v21.sql and applyV22."
     }
   ]
 }

@@ -95,6 +95,13 @@ func (c *startupCoordinator) coordinate(ctx context.Context, cfg *config.Config,
 		return startupLockFailure(cfg, err)
 	}
 	if acquired {
+		if class == startupSnapshotRead && mcpSyncWasCancelled(ctx, cfg.DatabasePath) {
+			// A read tool must not silently restart work the client cancelled.
+			// Check under the lease so no new sync task can publish in between.
+			return releaseOwnedStartupResult(startupResult{Config: cfg, Warning: &startupWarning{
+				Code: syncCancelled, Summary: "last sync task was cancelled; using last committed index snapshot",
+			}}, lease, startupStageSyncLock)
+		}
 		return c.runOwned(ctx, cfg, progress, class, lease, timing)
 	}
 

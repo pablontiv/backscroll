@@ -426,7 +426,15 @@ func (s *startupSyncService) sync(ctx context.Context, cfg *config.Config, progr
 	return nil
 }
 
+type syncProgressKey struct{}
+type syncProgressFunc func(phase string, files int) error
+
+func withSyncProgress(ctx context.Context, observe syncProgressFunc) context.Context {
+	return context.WithValue(ctx, syncProgressKey{}, observe)
+}
+
 func (s *startupSyncService) syncWithProgress(ctx context.Context, cfg *config.Config, progress io.Writer, timing startupPhaseTiming) (retErr error) {
+	observe, _ := ctx.Value(syncProgressKey{}).(syncProgressFunc)
 	diag := s.diagnostics
 	report := timing.report
 	standalone := report == nil
@@ -522,6 +530,11 @@ func (s *startupSyncService) syncWithProgress(ctx context.Context, cfg *config.C
 	// Discover first, then establish a single parser contract for every path.
 	// This makes hashing, parsing, and replay selection global rather than input-local.
 	var claims []discoveredPathClaim
+	if observe != nil {
+		if err := observe("discovery", 0); err != nil {
+			return err
+		}
+	}
 	for _, def := range defs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -554,6 +567,11 @@ func (s *startupSyncService) syncWithProgress(ctx context.Context, cfg *config.C
 			}
 			claims = append(claims, discoveredPathClaim{path: ref, def: def, reader: reader, fingerprint: fingerprint})
 		}
+		if observe != nil {
+			if err := observe("discovery", len(claims)); err != nil {
+				return err
+			}
+		}
 	}
 	uniqueClaims, err := deduplicatePathClaims(ctx, claims)
 	if err != nil {
@@ -570,6 +588,11 @@ func (s *startupSyncService) syncWithProgress(ctx context.Context, cfg *config.C
 	for _, claim := range uniqueClaims {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if observe != nil {
+			if err := observe("hashing", len(states)); err != nil {
+				return err
+			}
 		}
 		ref, reader := claim.path, claim.reader
 		existingMeta, exists := existingMetadata[ref]
@@ -657,6 +680,11 @@ func (s *startupSyncService) syncWithProgress(ctx context.Context, cfg *config.C
 		reason, replaySelected := replaySet[ref]
 		if !state.naturalParse && !replaySelected {
 			continue
+		}
+		if observe != nil {
+			if err := observe("parsing", len(indexedFiles)); err != nil {
+				return err
+			}
 		}
 		if replaySelected {
 			if reason&replaySemantics != 0 {
@@ -789,6 +817,11 @@ func (s *startupSyncService) syncWithProgress(ctx context.Context, cfg *config.C
 		report.beginPhase("Database", &report.database, &report.hasDatabase)
 	}
 
+	if observe != nil {
+		if err := observe("commit", len(indexedFiles)); err != nil {
+			return err
+		}
+	}
 	// Sync all files
 	if len(indexedFiles) > 0 {
 		if err := s.syncFiles(ctx, db, indexedFiles); err != nil {
