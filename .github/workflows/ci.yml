@@ -49,6 +49,21 @@ jobs:
   gitleaks:
     uses: pablontiv/crossbeam/.github/workflows/gitleaks.yml@v2
 
+  queue-policy:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify queue policy offline
+        run: |
+          set -euo pipefail
+          env -u GH_TOKEN -u GITHUB_TOKEN node .dagu/vendor/a4s/packages/factory/src/queue-conformance.mjs --lane pablontiv/backscroll "$PWD" .dagu/delivery.sh
+          env -i PATH=/nonexistent "$(command -v bash)" .dagu/next-issue.sh --policy-version |
+            diff -u <(printf '1\n') -
+
   durability:
     name: Native durability (${{ matrix.os }})
     if: github.event_name != 'pull_request'
@@ -106,7 +121,7 @@ jobs:
               bash tests/test-install-isolation.sh
 
   candidate:
-    needs: [ci, race, gitleaks]
+    needs: [ci, race, gitleaks, queue-policy]
     if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     permissions: {}
@@ -116,9 +131,10 @@ jobs:
           CI_RESULT: ${{ needs.ci.result }}
           RACE_RESULT: ${{ needs.race.result }}
           GITLEAKS_RESULT: ${{ needs.gitleaks.result }}
+          QUEUE_POLICY_RESULT: ${{ needs.queue-policy.result }}
         run: |
           set -euo pipefail
-          for result in "$CI_RESULT" "$RACE_RESULT" "$GITLEAKS_RESULT"; do
+          for result in "$CI_RESULT" "$RACE_RESULT" "$GITLEAKS_RESULT" "$QUEUE_POLICY_RESULT"; do
             if [[ "$result" != success ]]; then
               echo "::error::required candidate dependency was $result"
               exit 1
@@ -127,10 +143,10 @@ jobs:
 
   release:
     uses: pablontiv/crossbeam/.github/workflows/go-release.yml@v2
-    needs: [ci, race, gitleaks, durability, skill-install]
+    needs: [ci, race, gitleaks, queue-policy, durability, skill-install]
     if: github.event_name == 'push'
     with:
-      quality-gate-jobs: '["ci","race","gitleaks","durability","skill-install"]'
+      quality-gate-jobs: '["ci","race","gitleaks","queue-policy","durability","skill-install"]'
       binary-name: backscroll
     permissions:
       contents: write

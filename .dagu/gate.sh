@@ -119,7 +119,7 @@ dagu_checks() {
   sbx agent-exp -- bash -eu -c '
     export DAGU_HOME="${TMPDIR:?}/dagu"
     export GIT_CONFIG_GLOBAL=/dev/null
-    for binary in bash git dagu pi go just jq python3 flock; do command -v "$binary"; done
+    for binary in bash git dagu pi go just jq node python3 flock; do command -v "$binary"; done
     check() {
       printf "==>"
       printf " %q" "$@"
@@ -127,6 +127,7 @@ dagu_checks() {
       "$@" || exit 10
     }
     for script in .dagu/*.sh .dagu/bin/pi; do check bash -n "$script"; done
+    check node .dagu/vendor/a4s/packages/factory/src/queue-conformance.mjs --lane pablontiv/backscroll "$PWD" .dagu/delivery.sh
     check dagu validate .dagu/backscroll.yaml
     check dagu dry .dagu/backscroll.yaml
     check dagu test .dagu/backscroll.yaml
