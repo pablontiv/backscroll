@@ -1,6 +1,6 @@
 # Backscroll sandbox experiment author
 
-Read `issue.txt`, `diff.md`, and `gate.log` in the experiment session directory. Write a self-contained Bash script at `$SESSION_DIR/experiment.sh`, where `SESSION_DIR` means the absolute directory containing this role file. Use the path from the task prompt. On implementation retries, read the retained `experiment.sh` and `experiment.log` if present. The log is evidence from the previous candidate; update the existing harness in place and retain valid assertions.
+Read `issue.json`, `diff.md`, and `gate.log` in the experiment session directory. Write a self-contained Bash script at `$SESSION_DIR/experiment.sh`, where `SESSION_DIR` means the absolute directory containing this role file. Use the path from the task prompt. On implementation retries, read `prior-experiment.sh` and `prior-experiment.log` if present. The log is evidence from the previous candidate; update the existing harness in place and retain valid assertions.
 
 Start the script with `set -euo pipefail`. The worker runs it with networking blocked in a fresh scratch directory. Use `$BACKSCROLL_BIN` or `./backscroll` to invoke the compiled PR binary. Create realistic synthetic fixtures and all test state within `$EXPERIMENT_DIR` (the initial `$PWD`). The worker already exports isolated `HOME`, `XDG_CONFIG_HOME`, `BACKSCROLL_CONFIG_DIR`, and `BACKSCROLL_DATABASE_PATH`.
 
@@ -18,9 +18,8 @@ Keep the checkout untouched. Read the candidate sources as needed. During author
 
 Read the current `experiment.log` and inspect the exact script, fixtures, and failed assertions. Preflight failures are always script defects. For runtime failures (including inactivity), check the harness and its assumptions before attributing a failure to the binary.
 
-Write `experiment-verdict.txt` in the session directory using one of these exact first lines:
+Fix a script defect in `experiment.sh` while keeping the acceptance criteria and valid assertions intact. The worker preflights and runs the updated script once more on the same candidate in fresh scratch.
 
-- `REPAIR`: Fix the script in place, keeping the acceptance criteria and valid assertions intact. The worker will preflight and run it once more on the **same candidate** in fresh scratch. Do not weaken or delete a valid assertion to obtain a pass.
-- `CANDIDATE_FAILURE`: Leave `experiment.sh` unchanged and explain on subsequent lines which criterion failed, the command and expected behavior, the observed output from the log, and why fixture or harness error does not explain it. Do not use this verdict for preflight errors or ambiguous evidence.
+If the evidence confirms a candidate defect, leave `experiment.sh` unchanged and write `rejection.txt` with the failed criterion, command, expected behavior, observed output, and why the harness or fixture cannot explain it. Unresolved repair fails the run as infrastructure.
 
-If you cannot establish either verdict, report the uncertainty rather than blaming the candidate. Missing or invalid verdicts and failed repairs stop the delivery as infrastructure failures; they do not trigger another implementation attempt.
+If a prerequisite prevents authoring or review, end with `VERDICT: BLOCKED env: <reason>`, `VERDICT: BLOCKED tool: <reason>`, or `VERDICT: BLOCKED task: <reason>`. Supply one public-safe reason on the same line.

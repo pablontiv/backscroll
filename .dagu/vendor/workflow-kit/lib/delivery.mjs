@@ -1,0 +1,353 @@
+import { mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, lstat, positive, requireThat, run, text } from './runtime.mjs';
+import { context, emit, json, oid, readFile, readJson, writeJson } from './lane.mjs';
+import { findIssue } from './select.mjs';
+import { prune } from './prune.mjs';
+
+export function gh(c, args, overrides = {}) {
+  return checked('gh', args, EXIT.transient, { env: { ...process.env, GH_PROMPT_DISABLED: '1' }, ...overrides });
+}
+export function issueView(c, fields = 'number,title,body,labels,state,url,comments') {
+  return json(gh(c, ['issue', 'view', c.issue, '--repo', c.config.repo, '--json', fields]));
+}
+const issueUrl = c => `https://github.com/${c.config.repo}/issues/${c.issue}`;
+
+export function selectRun(c) {
+  if (c.experiment && c.config.sandbox === 'none' && !c.issue) return emit({ number: 0 });
+  const number = findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue);
+  emit(number === undefined ? { number: 0 } : { number });
+}
+
+function owned(c, issue) {
+  requireThat(/^[1-9][0-9]*$/.test(issue), 'Missing reserved issue');
+  const name = `${c.experiment ? 'experiment' : 'issue'}-${issue}-${c.runId}`;
+  const path = join(c.config.root, '.dagu', 'worktrees', name);
+  const branch = `${c.config.prefix}${name}`;
+  requireThat(branch !== c.config.base, 'Reserved branch would collide with the base');
+  requireThat([c.state, c.config.lanePath].every(dir => dir !== path && !dir.startsWith(`${path}/`)),
+    'State and trusted lane scripts must be outside the candidate checkout');
+  return { issue, path, branch, checkout: c.config.checkout };
+}
+
+export function reserve(c) {
+  const r = owned(c, c.issue);
+  requireThat(findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue) === Number(c.issue),
+    'Issue is no longer eligible', EXIT.transient);
+  directory(c.state, { create: true });
+  locked(c.state, () => {
+    directory(c.runState, { create: true });
+    directory(c.sessions, { create: true });
+    directory(dirname(r.path), { create: true });
+    const leases = join(c.state, 'reservations');
+    directory(leases, { create: true });
+    const lease = join(leases, r.issue);
+    requireThat(!lstat(lease) || readFile(lease, 1024).trim() === c.runId, 'Issue is reserved by another run', EXIT.transient);
+    const existing = readJson(c.reservation);
+    requireThat(!lstat(join(c.runState, 'cleaned.json')), 'Use a fresh root run ID after cleanup');
+    if (existing) requireThat(sameReservation(existing, r), 'Run already owns a different checkout');
+    else {
+      requireThat(!lstat(r.path) && !lstat(join(c.runState, 'checkout-started')), 'Reserved checkout path already exists', EXIT.unavailable);
+      writeJson(c.reservation, r);
+    }
+    atomicWrite(lease, `${c.runId}\n`);
+  }, true);
+  emit({ ...r, max_attempts: c.config.max, run_state: c.runState, sessions: c.sessions });
+}
+
+const sameReservation = (saved, expected) => Object.keys(expected).every(key => saved[key] === expected[key]);
+export function reservation(c, optional = false) {
+  if (!directory(c.runState, { missing: true })) {
+    requireThat(optional, 'Run has not been reserved');
+    return;
+  }
+  const saved = readJson(c.reservation);
+  if (optional && !saved) return;
+  requireThat(saved && (!c.issue || saved.issue === c.issue), 'Run does not own the requested issue');
+  const expected = owned(c, saved.issue);
+  requireThat(sameReservation(saved, expected), 'Invalid checkout reservation');
+  directory(dirname(expected.path));
+  return expected;
+}
+
+export function gitEnv() {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG(?:_COUNT|_KEY_\d+|_VALUE_\d+|_PARAMETERS)?)$/.test(key)) delete env[key];
+  }
+  return env;
+}
+export function gitRun(cwd, args, overrides = {}) {
+  return run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env: gitEnv(), ...overrides });
+}
+/** @param {number} [status] */
+export function git(cwd, args, status = EXIT.unavailable) {
+  const result = gitRun(cwd, args);
+  requireThat(result.status === 0, `git ${args[0]} failed (${result.status})`, status);
+  return result.stdout.toString('utf8');
+}
+
+export function cleanup(c) {
+  if (!directory(c.state, { missing: true })) return;
+  locked(c.state, () => {
+    const r = reservation(c, true);
+    if (!r) return;
+    locked(join(c.runState, '.run.lock'), () => {
+      const leases = join(c.state, 'reservations');
+      directory(leases);
+      const lease = join(leases, r.issue);
+      if (r.checkout === 'worktree') {
+        // Use Git's registry rather than trusting candidate-controlled .git.
+        const paths = git(c.config.root, ['worktree', 'list', '--porcelain', '-z']).split('\0');
+        if (paths.includes(`worktree ${r.path}`)) git(c.config.root, ['worktree', 'remove', '--force', r.path]);
+        if (lstat(join(c.runState, 'checkout-started')) && gitRun(c.config.root, ['show-ref', '--verify', '--quiet', `refs/heads/${r.branch}`]).status === 0) {
+          git(c.config.root, ['branch', '-D', '--', r.branch]);
+        }
+      }
+      if (lstat(join(c.runState, 'checkout-started'))) rmSync(r.path, { recursive: true, force: true });
+      if (lstat(lease) && readFile(lease, 1024).trim() === c.runId) rmSync(lease);
+      rmSync(join(c.runState, 'checkout-started'), { force: true });
+      rmSync(join(c.runState, 'checkout-ready.json'), { force: true });
+      rmSync(join(c.runState, 'prepared.json'), { force: true });
+      writeJson(join(c.runState, 'cleaned.json'), true);
+      rmSync(c.reservation);
+    });
+  }, true);
+}
+
+export function withRun(c, action) {
+  directory(c.runState);
+  return locked(join(c.runState, '.run.lock'), () => {
+    const r = reservation(c);
+    const leases = join(c.state, 'reservations');
+    directory(leases);
+    requireThat(readFile(join(leases, r.issue), 1024).trim() === c.runId, 'Run lost the issue reservation', EXIT.transient);
+    return action({ ...c, ...r });
+  });
+}
+
+export function hook(c, name, { required = false, phase = c.step, env = {}, sandbox = false, liveStderr = false } = {}) {
+  const root = join(c.config.lanePath, 'hooks');
+  const file = join(root, `${name}.sh`);
+  if (!lstat(file)) {
+    requireThat(!required, `Missing required lane hook: ${name}.sh`, EXIT.unavailable);
+    return { status: EXIT.pass, output: '' };
+  }
+  directory(root);
+  const script = readFile(file);
+  const laneEnv = { ...c.config.env, STATE_DIR: c.state, RUN_ID: c.runId, ISSUE_NUM: c.issue,
+    RUN_STATE: c.runState, SESSIONS: c.sessions, WORKTREE: c.path, WORKTREE_BRANCH: c.branch,
+    DRAFT_DIR: c.experiment ? join(c.runState, 'review') : '', HOOK_PHASE: phase, ...env };
+  const result = run(sandbox ? 'sbx' : 'bash', sandbox
+    ? ['agent-exp', '--', 'bash', '-eu', '-c', 'export DAGU_HOME="$(mktemp -d)/dagu"; exec bash -s -- "$1"', 'bash', phase]
+    : ['--noprofile', '--norc', file, phase], {
+    cwd: c.path, env: sandbox ? { PATH: process.env.PATH, HOME: process.env.HOME, WORKFLOW_PHASE: phase } : { ...gitEnv(), ...laneEnv },
+    input: sandbox ? script : undefined, stdio: [sandbox ? 'pipe' : 'ignore', 'pipe', liveStderr ? 'inherit' : 'pipe'],
+  });
+  const output = result.stdout.toString('utf8');
+  const log = `${output}${result.stderr?.toString('utf8') ?? ''}`;
+  const status = [0, 10, 11, 69, 75, 124].includes(result.status) ? result.status : EXIT.unavailable;
+  return { status, output, log };
+}
+
+function createCheckout(c, supplied) {
+  const start = join(c.runState, 'checkout-started');
+  requireThat(!lstat(c.path) && !lstat(start), 'Checkout already exists or preparation was interrupted; clean up before retrying', EXIT.unavailable);
+  const base = c.config.base;
+  if (!supplied) git(c.config.root, ['fetch', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], EXIT.transient);
+  const sha = git(c.config.root, ['rev-parse', '--verify', `${supplied ?? `refs/remotes/origin/${base}`}\u005e{commit}`]).trim();
+  requireThat(oid.test(sha), 'Invalid resolved base', EXIT.unavailable);
+  if (c.checkout === 'worktree') {
+    requireThat(gitRun(c.config.root, ['show-ref', '--verify', '--quiet', `refs/heads/${c.branch}`]).status === 1,
+      'Reserved branch already exists', EXIT.unavailable);
+  }
+  atomicWrite(start, `${sha}\n`);
+  if (c.checkout === 'worktree') {
+    git(c.config.root, ['worktree', 'add', '-b', c.branch, c.path, sha]);
+  } else {
+    const url = git(c.config.root, ['remote', 'get-url', 'origin']).trim();
+    // A relative filesystem remote is relative to the primary checkout, not
+    // to the run-owned checkout. Keep SSH/scp-style and scheme URLs intact.
+    const origin = /^([^/:]+:|\/)/.test(url) ? url : resolve(c.config.root, url);
+    mkdirSync(c.path, { mode: 0o700 });
+    git(c.path, ['init', '--quiet', '--template=', `--initial-branch=${c.branch}`]);
+    git(c.path, ['fetch', '--no-tags', '--', c.config.root, sha]);
+    git(c.path, ['remote', 'add', 'origin', origin]);
+    git(c.path, ['update-ref', `refs/remotes/origin/${base}`, sha]);
+    const name = gitRun(c.config.root, ['config', '--get', 'user.name']).stdout.toString('utf8').trim();
+    const email = gitRun(c.config.root, ['config', '--get', 'user.email']).stdout.toString('utf8').trim();
+    git(c.path, ['config', 'user.name', name || 'Workflow Kit']);
+    git(c.path, ['config', 'user.email', email || 'workflow-kit@localhost']);
+    git(c.path, ['config', 'core.excludesFile', '/dev/null']);
+    git(c.path, ['config', 'core.attributesFile', '/dev/null']);
+    git(c.path, ['reset', '--hard', sha]);
+  }
+  const roles = c.experiment ? ['runner', 'reviewer'] : ['implement', 'qa', 'experiment_author'];
+  for (const role of roles) directory(join(c.sessions, role), { create: true });
+  if (c.experiment) directory(join(c.runState, 'review'), { create: true });
+  function sbx(profile, args, cwd = c.path) {
+    const result = run('sbx', [profile, '--', ...args], { cwd, env: { ...gitEnv(), GIT_CONFIG_GLOBAL: '/dev/null' } });
+    process.stderr.write(result.stdout);
+    requireThat(result.status === 0, `Managed Pi/Git preflight failed in ${profile}`, EXIT.unavailable);
+  }
+  if (c.config.sandbox === 'sbx') {
+    sbx('agent-dev', ['pi', '--version']);
+    sbx('agent-ro', ['pi', '--version'], c.experiment ? join(c.runState, 'review') : c.path);
+    if (!c.experiment) {
+      sbx('agent-dev', ['env', 'GIT_CONFIG_GLOBAL=/dev/null', 'git', '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-m', 'Sandbox Git preflight']);
+      sbx('agent-ro', ['env', 'GIT_CONFIG_GLOBAL=/dev/null', 'git', 'log', '--oneline', `${sha}..HEAD`]);
+      git(c.path, ['reset', '--soft', sha]);
+    }
+  }
+  return { base_commit: sha, path: c.path, branch: c.branch };
+}
+
+export function prepareRun(c) {
+  const prepared = join(c.runState, 'prepared.json');
+  const ready = join(c.runState, 'checkout-ready.json');
+  const supplied = c.values['base-commit'] ?? process.env.BASE_COMMIT;
+  requireThat(!supplied || oid.test(supplied), 'Invalid pinned base commit');
+  const prior = readJson(prepared);
+  const result = prior ?? readJson(ready) ?? createCheckout(c, supplied);
+  const sha = result.base_commit;
+  requireThat((!supplied || supplied === sha) && directory(c.path), 'Conflicting prepare retry');
+  if (prior) return emit(prior);
+  writeJson(ready, result);
+  if (!c.experiment) {
+    const directoryPath = join(c.config.lanePath, 'hooks');
+    requireThat(directory(directoryPath, { missing: true }) && lstat(join(directoryPath, 'gate-code.sh'))?.isFile(),
+      'Missing required lane hook: gate-code.sh', EXIT.unavailable);
+  }
+  for (const name of c.experiment ? ['preflight'] : ['preflight', 'install']) {
+    const result = hook(c, name, { phase: 'prepare', env: { BASE_COMMIT: sha } });
+    if (result.log) process.stderr.write(result.log);
+    requireThat(result.status === 0, `${name} failed during preparation`, result.status === EXIT.reject ? EXIT.unavailable : result.status);
+  }
+  const snapshot = issueView(c);
+  const eligible = snapshot?.number === Number(c.issue) && snapshot.state === 'OPEN' && snapshot.url?.toLowerCase() === issueUrl(c).toLowerCase() &&
+    typeof snapshot.title === 'string' && typeof snapshot.body === 'string' && Array.isArray(snapshot.comments) &&
+    Array.isArray(snapshot.labels) && snapshot.labels.every(label => text(label?.name)) &&
+    !snapshot.labels.some(({ name }) => name === 'blocked' || name === 'deferred') &&
+    snapshot.labels.some(({ name }) => name === 'experiment') === c.experiment;
+  requireThat(eligible, 'Issue changed or selected snapshot is malformed', EXIT.transient);
+  writeJson(join(c.runState, 'issue.json'), snapshot);
+  writeJson(prepared, result);
+  emit(result);
+}
+
+export function commentOnce(c, kind, body) {
+  const marker = `<!-- workflow-kit:${c.dag}:${c.runId}:${kind} -->`;
+  const expected = `${body}\n\n${marker}`;
+  const user = json(gh(c, ['api', 'user']));
+  requireThat(text(user?.login), 'Could not identify the comment author', EXIT.transient);
+  const pages = json(gh(c, ['api', '--paginate', '--slurp', `repos/${c.config.repo}/issues/${c.issue}/comments?per_page=100`]));
+  requireThat(Array.isArray(pages) && pages.length > 0 && pages.every(Array.isArray), 'Invalid issue comments response', EXIT.transient);
+  const matches = pages.flat().filter(item => item?.user?.login === user.login && typeof item.body === 'string' && item.body.endsWith(marker));
+  requireThat(matches.length <= 1 && (!matches.length || matches[0].body === expected), 'An existing run comment differs', EXIT.transient);
+  if (!matches.length) gh(c, ['issue', 'comment', c.issue, '--repo', c.config.repo, '--body-file', '-'], { input: expected, stdio: ['pipe', 'pipe', 'inherit'] });
+}
+
+export function issueClose(c) {
+  const { state } = issueView(c, 'state');
+  requireThat(['OPEN', 'CLOSED'].includes(state), 'Invalid issue state', EXIT.transient);
+  if (state === 'OPEN') gh(c, ['issue', 'close', c.issue, '--repo', c.config.repo]);
+}
+export const blockIssue = c => gh(c, ['issue', 'edit', c.issue, '--repo', c.config.repo, '--add-label', 'blocked']);
+
+export function notifyRun(c, kind, message, rca = false) {
+  const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
+  const args = ['notify', '--required', '--project', c.config.root, '--title', `${c.config.name} ${kind} (#${c.issue ?? 'unknown'})`];
+  if (rca && c.issue) args.push('--state-file', join(c.state, `t3-thread-issue-${c.issue}`));
+  const env = { ...process.env, T3_NOTIFY_MODEL: process.env.T3_NOTIFY_MODEL || (rca ? 'gemini-4-hydrogen' : 'gemini-4-neon') };
+  const input = rca ? `[dag-rca]\ndag: ${c.dag}\nrepo: ${c.config.repo}\nrun_id: ${c.runId}\nissue: ${c.issue ?? 'unknown'}\n${message}\nApply dag-rca. Link any root-cause issue as a native Blocked by dependency.\n` : message;
+  try {
+    const result = run('timeout', ['--signal=KILL', '10s', process.execPath, cli, ...args], { input, env, stdio: ['pipe', 'pipe', 'inherit'] });
+    return result.status === 0;
+  } catch (error) {
+    console.error(`workflow-kit notification (best effort): ${error.message}`);
+    return false;
+  }
+}
+
+export function enqueueRca(c, kind, detail, stage, releasable = false) {
+  if (c.experiment || !['delivery_escalation', 'infrastructure'].includes(kind) ||
+      ![c.config.name, c.dag, c.runId].every(value => text(value) && identifier.test(value)) ||
+      (c.issue && !positive.test(c.issue))) return false;
+  const dags = process.env.DAGU_DAGS_DIR || join(process.env.DAGU_HOME || join(process.env.HOME ?? '', '.dagu'), 'dags');
+  try {
+    const names = ['dag-rca.yaml', 'dag-rca.yml'].filter(name => lstat(join(dags, name)));
+    if (names.length !== 1 || !lstat(realpathSync(join(dags, names[0])))?.isFile()) return false;
+    // If the originating step has not reserved state yet, preserve its detail
+    // in the legacy alert instead of queuing a handoff we cannot persist.
+    if (!directory(c.runState, { missing: true })) return false;
+    writeJson(join(c.runState, `rca-${kind}.json`), { detail, stage, releasable, issue: c.issue, dag: c.dag, runId: c.runId });
+    const params = `LANE=${c.config.name} DAG=${c.dag} RUN_ID=${c.runId} ISSUE=${c.issue ?? ''} KIND=${kind}`;
+    if (run(process.env.DAGU_BIN || process.env.DAGU_EXECUTABLE || 'dagu',
+      ['--context', 'local', 'enqueue', 'dag-rca', '--params', params], { timeout: 5000, killSignal: 'SIGKILL' }).status === 0) return true;
+  } catch { /* Missing registration, state or CLI: retain the legacy alert. */ }
+  console.error('workflow-kit: dag-rca enqueue unavailable; notifying T3 directly');
+  return false;
+}
+
+export function notifyEscalation(c, kind, detail, stage = undefined, releasable = false) {
+  const marker = join(c.runState, 'escalation-notified.json');
+  if (readJson(marker)) return;
+  if ((kind === 'delivery escalation' && enqueueRca(c, 'delivery_escalation', detail, stage, releasable)) ||
+      notifyRun(c, kind, detail, true)) writeJson(marker, true);
+}
+
+export function infrastructure(c, stage = c.values.stage ?? 'unknown') {
+  const r = reservation(c, true);
+  const block = r && readJson(join(c.runState, 'harness-block.json'));
+  const issue = c.issue ?? r?.issue;
+  if (r && readJson(join(c.runState, 'ci-deadline-alert.json'))) return true;
+  const ci = r && stage === 'CI deadline (124)' && readJson(join(c.runState, 'pr-ci.json'));
+  const remote = ci?.pr ? `PR: https://github.com/${c.config.repo}/pull/${ci.pr} (${ci.head})\nConfirm remote merge state before recovery.\n` : '';
+  const detail = `Stage: ${stage}\n${remote}${block ? `${block.kind}: ${block.summary}\n` : ''}Run artifacts: ${c.runState}`;
+  const affected = { ...c, issue };
+  return enqueueRca(affected, 'infrastructure', detail, stage) || notifyRun(affected, 'infrastructure failure', detail, true);
+}
+
+export function pruneRun(c) {
+  try { prune([c.state, c.dag, c.runId]); }
+  catch (error) { console.error(`workflow-kit prune (best effort): ${error.message}`); }
+}
+
+export function delivery(args) {
+  const c = context(args, 'delivery');
+  switch (c.step) {
+    case 'select': return selectRun(c);
+    case 'prune': return pruneRun(c);
+    case 'reserve': return reserve(c);
+    case 'prepare': return withRun(c, prepareRun);
+    case 'cleanup': return cleanup(c);
+    case 'infrastructure': infrastructure(c); return;
+    case 'close': return withRun(c, r => {
+      const ledger = readJson(join(r.runState, 'attempt-ledger.json'));
+      const commit = ledger?.result?.commit;
+      requireThat(ledger?.result?.outcome === 'pass' && oid.test(commit) && (!r.values.commit || r.values.commit === commit), 'No confirmed delivery to close');
+      commentOnce(r, 'delivered', `Delivered to ${r.config.base} at ${commit} via Dagu run ${r.runId}.`);
+      issueClose(r);
+    });
+    case 'escalate': return withRun(c, r => {
+      const ledger = readJson(join(r.runState, 'attempt-ledger.json'));
+      requireThat(['blocked', 'exhausted'].includes(ledger?.result?.outcome), 'No terminal rejection to escalate');
+      const block = ledger.result.outcome === 'blocked' && readJson(join(r.runState, 'harness-block.json'));
+      const detail = block ? `${block.step}: ${block.summary}` : `Delivery exhausted ${ledger.count} implementation attempts at ${ledger.result.stage}. Full diagnostics are retained privately.`;
+      const ownership = join(r.runState, 'escalation-hold.json');
+      // Persist before adding the label so a delivery retry cannot mistake its
+      // own hold for a pre-existing operator hold. Never release task blocks.
+      if (readJson(ownership) === undefined) {
+        const { labels } = issueView(r, 'labels');
+        requireThat(Array.isArray(labels) && labels.every(label => text(label?.name)), 'Invalid label read-back', EXIT.transient);
+        writeJson(ownership, ledger.result.outcome === 'exhausted' && !labels.some(label => label.name === 'blocked'));
+      }
+      blockIssue(r);
+      commentOnce(r, ledger.result.outcome, `${detail}\n\nDagu run ${r.runId}.`);
+      notifyEscalation(r, 'delivery escalation', `${detail}\nRun artifacts: ${r.runState}`,
+        block?.step ?? ledger.result.stage, readJson(ownership) === true);
+    });
+    default: throw new KitError(EXIT.usage, 'Unknown delivery operation');
+  }
+}

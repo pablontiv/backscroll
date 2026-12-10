@@ -92,7 +92,11 @@ The weekly run executes `ci`, targeted race, gitleaks, queue-policy, native dura
 
 The local gate does not repeat serial behavior assertions under `-race`; the complete plain suite already supplies those assertions. `just coverage-check` remains the advisory per-package floor report. Native OS and skill-install matrices belong to post-merge runners because they depend on runner operating systems rather than additional source-level assertions.
 
-Run `bash .dagu/gate.sh dagu` to check the selector and lifecycle commands against the offline delivery eligibility v1 fixtures, alongside Dagu validation and the shell and Spec 101 suites. The gate runs inside `sbx agent-exp` and requires Node on the sandbox PATH. See the [vendored suite README](../.dagu/vendor/a4s/README.md) for the pinned revision and standalone command.
+Run `bash .dagu/gate.sh verify` to check the [workflow-kit pin](../.dagu/lane.env), the checksum manifest, and the Pi shim executable. Run `bash .dagu/gate.sh dagu` to validate the candidate workflow in `sbx agent-exp` with a fresh Dagu home and Node 22 or later. On the managed NixOS launcher, the lane exposes the already-granted Dagu binary on the gate PATH so it remains available under the scratch HOME. The gate checks both the root and embedded attempt Spec 101 suites alongside the shell and Node tests. `bash .dagu/gate.sh code` checks documentation parity, runs the Go gates, compiles the candidate, and smoke-tests the binary in a separate sandbox.
+
+The `queue-policy` job pins Node 22 and runs `bash .dagu/tests/queue-policy.test.sh`. The [vendored eligibility suite](../.dagu/vendor/a4s/README.md) mocks GitHub and checks issue selection and lifecycle. A fixture adapter translates its input to workflow-kit's reservation and attempt ledger and then calls the same `delivery escalate` and `delivery close` commands used by the DAG. The job also checks that `next-issue.sh --policy-version` prints `1` with a Node-only PATH.
+
+The delivery run evaluates the reviewed PR head with workflow-kit's protected-branch checks and the lane's extra required `candidate` check. If `main` moves, the child attempt revalidates against the new base before a guarded squash merge. The root closes the issue after the kit records the confirmed commit.
 
 ## Test execution design
 

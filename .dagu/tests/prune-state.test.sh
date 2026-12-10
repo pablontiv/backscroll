@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-prune="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/prune-state.sh"
+prune="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../vendor/workflow-kit/cli.mjs"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 state="$tmp/state"
@@ -12,6 +12,11 @@ for bucket in runs pi; do
   touch "$state/$bucket/notes"
 done
 touch "$state/t3-thread-issue-42" "$tmp/outside/keep"
+mkdir "$state/reservations"
+printf 'current\n' >"$state/reservations/1"
+printf 'older-active\n' >"$state/reservations/2"
+printf 'expired\n' >"$state/reservations/3"
+printf 'retryable\n' >"$state/reservations/4"
 
 real_dagu="$(command -v dagu)"
 export DAGU_BIN="$tmp/bin/dagu" TEST_HISTORY="$tmp/history.json" TEST_STORE="$tmp/store"
@@ -28,9 +33,9 @@ esac
 EOF
 chmod +x "$tmp/bin/dagu"
 
-sweep() { bash "$prune" "$state" backscroll current; }
+sweep() { node "$prune" prune "$state" backscroll current; }
 assert_expired_present() {
-  [[ -d "$state/runs/expired" && -d "$state/pi/expired" ]]
+  [[ -d "$state/runs/expired" && -d "$state/pi/expired" && -f "$state/reservations/3" ]]
 }
 
 # Missing current or older IDs, truncated history, malformed data and a
@@ -62,6 +67,7 @@ for bucket in runs pi; do
   [[ ! -e "$state/$bucket/expired" && -L "$state/$bucket/symlink" && -f "$state/$bucket/notes" ]]
 done
 [[ -f "$state/t3-thread-issue-42" && -f "$tmp/outside/keep" ]]
+[[ -f "$state/reservations/1" && -f "$state/reservations/2" && -f "$state/reservations/4" && ! -e "$state/reservations/3" ]]
 
 # A symlinked bucket must not expose its target to deletion.
 mkdir "$tmp/outside/expired"
@@ -70,15 +76,15 @@ ln -s "$tmp/outside" "$state/pi"
 if sweep; then exit 1; fi
 [[ -d "$tmp/outside/expired" ]]
 
-# Exercise the real CLI across date partitions. Move a genuine run record
-# outside the default 30-day window without changing the system clock.
+# Exercise the real CLI against the experiment layout across date partitions.
+# Move a genuine run outside the default 30-day window without changing the clock.
 export DAGU_HOME="$tmp/dagu" DAGU_BIN="$real_dagu"
 dag="$DAGU_HOME/dags/retention-fixture.yaml"
-real_state="$tmp/real-state"
-mkdir -p "${dag%/*}" "$real_state/"{runs,pi}/{current,older,expired}
+real_state="$tmp/real-state/experiment"
+mkdir -p "${dag%/*}" "$real_state/runs/"{current,older,expired}/pi/runner "$tmp/real-state/runs/expired"
 {
   printf 'hist_retention_days: 365\nshell: bash\nsteps:\n  - id: noop\n    run: "true"\n'
-  printf '  - id: sweep\n    run: |\n      bash %q %q retention-fixture "$DAG_RUN_ID"\n' "$prune" "$real_state"
+  printf '  - id: sweep\n    run: |\n      node %q prune %q retention-fixture "$DAG_RUN_ID"\n' "$prune" "$real_state"
 } > "$dag"
 "$real_dagu" --context local start --quiet --only noop --run-id older "$dag"
 store="$DAGU_HOME/data/dag-runs/retention-fixture/dag-runs"
@@ -87,8 +93,6 @@ older_day="$(date -u -d '60 days ago' +%Y/%m/%d)"
 mkdir -p "$store/$older_day"
 mv -- "$older_record" "$store/$older_day/dag-run_${older_day//\//}_000000Z_older"
 "$real_dagu" --context local start --quiet --only sweep --run-id current "$dag"
-for bucket in runs pi; do
-  [[ -d "$real_state/$bucket/current" && -d "$real_state/$bucket/older" ]]
-  [[ ! -e "$real_state/$bucket/expired" ]]
-done
-printf 'Delivery state retention checks passed.\n'
+[[ -d "$real_state/runs/current/pi/runner" && -d "$real_state/runs/older/pi/runner" ]]
+[[ ! -e "$real_state/runs/expired" && -d "$tmp/real-state/runs/expired" ]]
+printf 'Delivery and experiment state retention checks passed.\n'

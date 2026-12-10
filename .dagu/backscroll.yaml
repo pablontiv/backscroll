@@ -1,4 +1,4 @@
-description: Deliver eligible backscroll issues through a standalone checkout, sandbox experiment, QA, and protected PR landing
+description: Deliver eligible Backscroll issues through a standalone checkout, sandbox experiment, QA, and protected PR landing
 type: graph
 labels: [backscroll]
 hist_retention_runs: 50
@@ -12,133 +12,80 @@ params:
 
 env:
   - REPO_ROOT: /home/shared/harness/backscroll
-  - GH_REPO: pablontiv/backscroll
-  - BASE: main
-  - STATE_DIR: /home/shared/harness/.backscroll-delivery
-  - RUN_STATE: ${env.STATE_DIR}/runs/${context.run.id}
-  - SESSIONS: ${env.STATE_DIR}/pi/${context.run.id}
-  - ARTIFACTS: ${context.paths.artifacts_dir}
-  - IMPL_MODEL: openai-codex/gpt-6.2-sol
-  - QA_MODEL: anthropic/claude-opus-5-5
+  - BOOTSTRAP: ${env.REPO_ROOT}/.dagu
+  - RUN_ID: ${context.run.id}
+  - DAGU_DIR: /home/shared/harness/.backscroll-delivery/runs/${context.run.id}/dagu
+  - ENGINE: delivery
   - PATH: /home/pones/bin:/home/pones/.local/bin:/run/current-system/sw/bin:/home/pones/.local/opt/dagu:/nix/store/ifybrwbk9v444cbc1nw2w40l7dfkxpjd-gcc-wrapper-16.2.0/bin:/usr/local/bin:/usr/bin:/bin
 
 steps:
   - id: prune_state
-    env:
-      - DAG_NAME: ${context.dag.name}
-      - RUN_ID: ${context.run.id}
     run: |
-      if ! bash "$REPO_ROOT/.dagu/prune-state.sh" "$STATE_DIR" "$DAG_NAME" "$RUN_ID"; then
-        echo 'WARNING: Delivery state retention could not finish; continuing delivery.' >&2
-      fi
+      set -eu
+      bash "$BOOTSTRAP/gate.sh" verify
+      node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" delivery prune --lane "$BOOTSTRAP/lane.env"
 
   - id: select_issue
     depends: [prune_state]
-    retry_policy: &network_retry {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30}
+    retry_policy: &network_retry {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [75]}
     env:
       - REQUESTED_ISSUE: ${params.ISSUE}
-    run: bash "$REPO_ROOT/.dagu/delivery.sh" select
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" delivery select --lane "$BOOTSTRAP/lane.env"
     output:
       number: {from: stdout, decode: json, select: .number}
-      title: {from: stdout, decode: json, select: .title}
-      body: {from: stdout, decode: json, select: .body}
-      url: {from: stdout, decode: json, select: .url}
-      comments: {from: stdout, decode: json, select: .comments}
 
   - id: reserve
     depends: [select_issue]
-    preconditions: &issue_selected
+    preconditions: &selected
       - condition: ${select_issue.output.number}
         expected: 're:^[1-9][0-9]*$'
+    retry_policy: *network_retry
     env:
       - ISSUE_NUM: ${select_issue.output.number}
-      - RUN_ID: ${context.run.id}
       - MAX_ATTEMPTS: ${params.MAX_ATTEMPTS}
-    outputs:
-      - name: path
-      - name: branch
-      - name: max_attempts
-    run: bash "$REPO_ROOT/.dagu/delivery.sh" reserve
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" delivery reserve --lane "$BOOTSTRAP/lane.env" --max-attempts "$MAX_ATTEMPTS"
+    output:
+      path: {from: stdout, decode: json, select: .path}
+      sessions: {from: stdout, decode: json, select: .sessions}
 
   - id: freeze_dagu
     depends: [reserve]
-    preconditions: *issue_selected
-    run: bash "$REPO_ROOT/.dagu/freeze-dagu.sh"
-
-  - id: fetch_base
-    depends: [freeze_dagu]
-    preconditions: *issue_selected
-    retry_policy: *network_retry
-    env:
-      - WORKTREE: ${steps.reserve.outputs.path}
-      - WORKTREE_BRANCH: ${steps.reserve.outputs.branch}
-    outputs:
-      - name: base_commit
-    run: bash "$RUN_STATE/dagu/delivery.sh" fetch
+    preconditions: *selected
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" freeze --repo "$REPO_ROOT" --output "$DAGU_DIR"
 
   - id: prepare_worktree
-    depends: [fetch_base]
-    preconditions: *issue_selected
+    depends: [freeze_dagu]
+    preconditions: *selected
+    retry_policy: *network_retry
+    # Fetch, sandbox preflight, pinned-base install, and issue snapshot.
     env:
-      - WORKTREE: ${steps.reserve.outputs.path}
-      - WORKTREE_BRANCH: ${steps.reserve.outputs.branch}
-      - BASE_COMMIT: ${steps.fetch_base.outputs.base_commit}
-    run: bash "$RUN_STATE/dagu/delivery.sh" prepare
-
-  - id: render_issue
-    depends: [prepare_worktree]
-    preconditions: *issue_selected
-    action: template.render
-    with:
-      data:
-        number: ${select_issue.output.number}
-        title: ${select_issue.output.title}
-        body: ${select_issue.output.body}
-        comments: ${select_issue.output.comments}
-        url: ${select_issue.output.url}
-        repo: ${env.GH_REPO}
-        base: ${env.BASE}
-      template: |
-        GitHub issue #{{ .number }} for {{ .repo }} against origin/{{ .base }}.
-
-        {{ .title }}
-        {{ .url }}
-
-        {{ .body }}
-        {{- if .comments }}
-
-        Comments
-        {{ .comments }}
-        {{- end }}
-    stdout: {artifact: issue.txt}
+      - ROOT_ARTIFACTS: ${context.paths.artifacts_dir}
+    run: |
+      set -eu
+      node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" delivery prepare --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
+      mkdir -p -- "$ROOT_ARTIFACTS"
+      cp -- "${DAGU_DIR%/*}/issue.json" "$ROOT_ARTIFACTS/issue.json"
 
   - id: implement
-    depends: [render_issue]
-    preconditions: *issue_selected
+    depends: [prepare_worktree]
+    preconditions: *selected
     output: IMPLEMENT_RUN
     action: dag.run
-    working_dir: ${steps.reserve.outputs.path}
+    working_dir: ${reserve.output.path}
     with:
       dag: backscroll-attempt
       params:
-        GH_REPO: ${env.GH_REPO}
-        ISSUE_NUM: ${select_issue.output.number}
-        ISSUE_TITLE: ${select_issue.output.title}
-        BASE: ${env.BASE}
-        WORKTREE: ${steps.reserve.outputs.path}
-        RUN_STATE: ${env.RUN_STATE}
-        DAGU_DIR: ${env.RUN_STATE}/dagu
-        SESSIONS: ${env.SESSIONS}
-        ARTIFACTS: ${env.ARTIFACTS}
-        MAX_ATTEMPTS: ${steps.reserve.outputs.max_attempts}
+        WORKTREE: ${reserve.output.path}
+        RUN_ID: ${context.run.id}
+        DAGU_DIR: ${env.DAGU_DIR}
+        SESSIONS: ${reserve.output.sessions}
+        ROOT_ARTIFACTS: ${context.paths.artifacts_dir}
+        MAX_ATTEMPTS: ${params.MAX_ATTEMPTS}
         EXPERIMENT_IDLE_SECONDS: ${params.EXPERIMENT_IDLE_SECONDS}
-        IMPL_MODEL: ${env.IMPL_MODEL}
-        QA_MODEL: ${env.QA_MODEL}
         PATH: ${env.PATH}
-        WORKTREE_BRANCH: ${steps.reserve.outputs.branch}
     repeat_policy:
       repeat: while
-      limit: ${params.MAX_ATTEMPTS}
+      # base_moved may repeat even when the implementation budget is spent.
       interval_sec: 1
       condition: ${IMPLEMENT_RUN.outputValues.outcome}
       expected: retry
@@ -146,13 +93,20 @@ steps:
   - id: escalate
     depends: [implement]
     preconditions:
-      - condition: "${implement.outputs.outcome}"
-        expected: exhausted
+      - condition: ${implement.outputs.outcome}
+        expected: 're:^(exhausted|blocked)$'
+    retry_policy: *network_retry
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" delivery escalate --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
+
+  - id: land
+    depends: [implement]
+    preconditions:
+      - condition: ${implement.outputs.outcome}
+        expected: pass
     retry_policy: *network_retry
     env:
-      - ISSUE_NUM: ${select_issue.output.number}
-      - RUN_ID: ${context.run.id}
-    run: bash "$RUN_STATE/dagu/delivery.sh" escalate
+      - LANDED_COMMIT: ${implement.outputs.commit}
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" delivery close --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR" --commit "$LANDED_COMMIT"
 
 handler_on:
   success:
@@ -164,32 +118,17 @@ handler_on:
 
   failure:
     id: report_failure
-    retry_policy: *network_retry
     env:
-      - ISSUE_NUM: ${select_issue.output.number}
       - REQUESTED_ISSUE: ${params.ISSUE}
-      - RUN_ID: ${context.run.id}
       - FAILED_STEPS: |
-          select_issue:${select_issue.exit_code} reserve:${reserve.exit_code} freeze_dagu:${freeze_dagu.exit_code}
-          fetch_base:${fetch_base.exit_code} prepare_worktree:${prepare_worktree.exit_code} render_issue:${render_issue.exit_code}
-          implement:${implement.exit_code} escalate:${escalate.exit_code}
-    run: |
-      delivery="$RUN_STATE/dagu/delivery.sh"
-      if [[ ! -d "$RUN_STATE/dagu" ]]; then
-        delivery="$REPO_ROOT/.dagu/delivery.sh"
-      fi
-      bash "$delivery" infrastructure
+          prune_state:${prune_state.exit_code} select_issue:${select_issue.exit_code} reserve:${reserve.exit_code}
+          freeze_dagu:${freeze_dagu.exit_code} prepare_worktree:${prepare_worktree.exit_code}
+          implement:${implement.exit_code} escalate:${escalate.exit_code} land:${land.exit_code}
+    run: bash "$BOOTSTRAP/root-handler.sh" infrastructure --stage "$FAILED_STEPS"
 
   exit:
     id: remove_worktree
-    env:
-      - RUN_ID: ${context.run.id}
-    run: |
-      delivery="$RUN_STATE/dagu/delivery.sh"
-      if [[ ! -d "$RUN_STATE/dagu" ]]; then
-        delivery="$REPO_ROOT/.dagu/delivery.sh"
-      fi
-      bash "$delivery" cleanup
+    run: bash "$BOOTSTRAP/root-handler.sh" cleanup
 ---
 name: backscroll-attempt
 type: graph
@@ -204,31 +143,26 @@ harness:
 artifacts: {enabled: true}
 
 params:
-  - GH_REPO: ""
-  - ISSUE_NUM: ""
-  - ISSUE_TITLE: ""
-  - BASE: main
   - WORKTREE: ""
-  - RUN_STATE: ""
+  - RUN_ID: ""
   - DAGU_DIR: ""
   - SESSIONS: ""
-  - ARTIFACTS: ""
+  - ROOT_ARTIFACTS: ""
   - MAX_ATTEMPTS: "3"
   - EXPERIMENT_IDLE_SECONDS: "120"
-  - IMPL_MODEL: ""
-  - QA_MODEL: ""
   - PATH: ""
-  - WORKTREE_BRANCH: ""
 
 env:
-  - ATTEMPT_DIR: ${params.RUN_STATE}/attempts/${context.run.id}
+  - ATTEMPT_ID: ${context.run.id}
 
 steps:
   - id: begin
-    run: bash "$DAGU_DIR/attempt.sh" begin
+    run: bash "$DAGU_DIR/attempt-step.sh" begin
     output:
       implement: {from: stdout, decode: json, select: .implement}
       validate: {from: stdout, decode: json, select: .validate}
+      impl_model: {from: stdout, decode: json, select: .impl_model}
+      qa_model: {from: stdout, decode: json, select: .qa_model}
 
   - id: implement
     continue_on: {skipped: true}
@@ -238,51 +172,64 @@ steps:
         expected: "true"
     action: harness.run
     env:
-      - PATH: ${params.DAGU_DIR}/bin:${params.PATH}
-      - BACKSCROLL_PI_PROFILE: agent-dev
+      - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
+      - A4S_PI_PROFILE: agent-dev
     with:
       prompt: |
         Read ${params.SESSIONS}/implement/implementation.md for the issue, attempt budget,
         and any diagnostics from previous attempts. Implement the issue and
         commit the candidate in the current worktree.
-      model: ${params.IMPL_MODEL}
+      model: ${begin.output.impl_model}
+      thinking: medium
       append_system_prompt: ${params.SESSIONS}/implement/role.md
       session_dir: ${params.SESSIONS}/implement
       no_session: false
+    stdout: {artifact: impl.log}
 
-  - id: fetch_integration
+  - id: verify_implementation
     continue_on: {skipped: true}
     depends: [implement]
     preconditions:
       - condition: ${begin.output.validate}
         expected: "true"
-    retry_policy: {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30}
-    run: git fetch origin "refs/heads/$BASE:refs/remotes/origin/$BASE"
+    env:
+      - IMPL_STDOUT: ${context.paths.artifacts_dir}/impl.log
+    run: bash "$DAGU_DIR/attempt-step.sh" verify-impl --artifact "$IMPL_STDOUT"
+    output:
+      validate: {from: stdout, decode: json, select: .validate}
 
   - id: inspect_diff
     continue_on: {skipped: true}
-    depends: [fetch_integration]
+    depends: [verify_implementation]
+    retry_policy: &attempt_network_retry {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [75]}
     preconditions:
-      - condition: ${begin.output.validate}
+      - condition: ${verify_implementation.output.validate}
         expected: "true"
-    run: bash "$DAGU_DIR/attempt.sh" inspect
+    run: bash "$DAGU_DIR/attempt-step.sh" inspect
     output:
       valid: {from: stdout, decode: json, select: .valid}
-      touches_dagu: {from: stdout, decode: json, select: .touches_dagu}
-      touches_code: {from: stdout, decode: json, select: .touches_code}
 
-  - id: gate
+  - id: install
     continue_on: {skipped: true}
     depends: [inspect_diff]
     preconditions:
       - condition: ${inspect_diff.output.valid}
         expected: "true"
-    env:
-      - TOUCHES_CODE: ${inspect_diff.output.touches_code}
-      - TOUCHES_DAGU: ${inspect_diff.output.touches_dagu}
-    run: bash "$DAGU_DIR/attempt.sh" gate
+    retry_policy: *attempt_network_retry
+    run: bash "$DAGU_DIR/attempt-step.sh" install
     output:
       passed: {from: stdout, decode: json, select: .passed}
+
+  - id: gate
+    continue_on: {skipped: true}
+    depends: [install]
+    preconditions:
+      - condition: ${install.output.passed}
+        expected: "true"
+    run: bash "$DAGU_DIR/attempt-step.sh" gate
+    output:
+      passed: {from: stdout, decode: json, select: .passed}
+      author_experiment: {from: stdout, decode: json, select: .author_experiment}
 
   - id: experiment_author
     continue_on: {skipped: true}
@@ -290,21 +237,25 @@ steps:
     preconditions:
       - condition: ${gate.output.passed}
         expected: "true"
+      - condition: ${gate.output.author_experiment}
+        expected: "true"
     action: harness.run
-    env: &experiment_author_env
-      - PATH: ${params.DAGU_DIR}/bin:${params.PATH}
-      - BACKSCROLL_PI_PROFILE: agent-ro
+    env:
+      - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
+      - A4S_PI_PROFILE: agent-ro
     with:
       prompt: |
-        Read ${params.SESSIONS}/experiment/issue.txt, diff.md, and gate.log in
-        that directory. Follow role.md to test the compiled candidate against the
-        issue's acceptance criteria. If experiment.sh and experiment.log exist,
-        review them and reuse the harness; the log is from the previous candidate.
-      model: ${params.QA_MODEL}
-      tools: read,grep,find,ls,write,bash
-      append_system_prompt: ${params.SESSIONS}/experiment/role.md
-      session_dir: ${params.SESSIONS}/experiment
+        Read issue.json, diff.md, and gate.log in ${params.SESSIONS}/experiment_author/.
+        Write ${params.SESSIONS}/experiment_author/experiment.sh to exercise the
+        candidate against the issue's acceptance criteria. Do not run it here.
+        If prior-experiment.sh or prior-experiment.log is present in that directory,
+        review the available evidence and prefer updating the prior script when available.
+      model: ${begin.output.impl_model}
+      thinking: medium
+      append_system_prompt: ${params.SESSIONS}/experiment_author/role.md
+      session_dir: ${params.SESSIONS}/experiment_author
       no_session: false
+    stdout: {artifact: experiment-author.log}
 
   - id: sandbox_experiment
     continue_on: {skipped: true}
@@ -313,60 +264,83 @@ steps:
       - condition: ${gate.output.passed}
         expected: "true"
     env:
-      - EXPERIMENT_IDLE_SECONDS: ${params.EXPERIMENT_IDLE_SECONDS}
-    run: bash "$DAGU_DIR/attempt.sh" experiment
+      - AUTHOR: ${gate.output.author_experiment}
+      - AUTHOR_STDOUT: ${context.paths.artifacts_dir}/experiment-author.log
+    run: |
+      args=()
+      if [[ $AUTHOR == true ]]; then args=(--artifact "$AUTHOR_STDOUT"); fi
+      exec bash "$DAGU_DIR/attempt-step.sh" experiment "${args[@]}"
     output:
-      status: {from: stdout, decode: json, select: .status}
+      passed: {from: stdout, decode: json, select: .passed}
+      repair: {from: stdout, decode: json, select: .repair}
 
-  - id: experiment_triage
+  - id: experiment_repair
     continue_on: {skipped: true}
     depends: [sandbox_experiment]
     preconditions:
-      - condition: ${sandbox_experiment.output.status}
-        expected: 're:^(preflight_failed|failed)$'
+      - condition: ${sandbox_experiment.output.passed}
+        expected: "false"
+      - condition: ${sandbox_experiment.output.repair}
+        expected: "true"
     action: harness.run
-    env: *experiment_author_env
+    env:
+      - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
+      - A4S_PI_PROFILE: agent-ro
     with:
       prompt: |
-        In ${params.SESSIONS}/experiment, read role.md, experiment.sh (if present),
-        and experiment.log from the current candidate (status: ${sandbox_experiment.output.status}).
-        Follow the triage protocol in role.md. Fix the harness in place or confirm a
-        candidate failure, and write experiment-verdict.txt. There is one repair pass.
-      model: ${params.QA_MODEL}
-      tools: read,grep,find,ls,write,bash
-      append_system_prompt: ${params.SESSIONS}/experiment/role.md
-      session_dir: ${params.SESSIONS}/experiment
+        Read ${params.SESSIONS}/experiment_author/experiment.log and inspect
+        ${params.SESSIONS}/experiment_author/experiment.sh. Fix script errors
+        in place for one retry within this implementation attempt. Check for
+        syntax errors, hardcoded #!/bin/bash, broken mocks or fixtures, and
+        incorrect CLI argument assumptions. If the failure confirms
+        a candidate defect, leave experiment.sh unchanged and write
+        a brief explanation to ${params.SESSIONS}/experiment_author/rejection.txt.
+        Do not run the script here or edit the candidate.
+      model: ${begin.output.impl_model}
+      thinking: medium
+      append_system_prompt: ${params.SESSIONS}/experiment_author/role.md
+      session_dir: ${params.SESSIONS}/experiment_author
       no_session: false
+    stdout: {artifact: experiment-repair.log}
 
-  - id: resolve_experiment
+  - id: sandbox_experiment_retry
     continue_on: {skipped: true}
-    depends: [experiment_triage]
+    depends: [experiment_repair]
     preconditions:
       - condition: ${gate.output.passed}
         expected: "true"
     env:
-      - EXPERIMENT_STATUS: ${sandbox_experiment.output.status}
-      - EXPERIMENT_IDLE_SECONDS: ${params.EXPERIMENT_IDLE_SECONDS}
-    run: bash "$DAGU_DIR/attempt.sh" resolve_experiment
+      - REPAIR: ${sandbox_experiment.output.repair}
+      - PASSED: ${sandbox_experiment.output.passed}
+      - REPAIR_STDOUT: ${context.paths.artifacts_dir}/experiment-repair.log
+    run: |
+      if [[ $REPAIR == true ]]; then
+        exec bash "$DAGU_DIR/attempt-step.sh" experiment-retry --artifact "$REPAIR_STDOUT"
+      fi
+      printf '{"passed":%s}\n' "$PASSED"
     output:
       passed: {from: stdout, decode: json, select: .passed}
 
   - id: qa
     continue_on: {skipped: true}
-    depends: [resolve_experiment]
-    preconditions: &experiment_passed
-      - condition: ${resolve_experiment.output.passed}
+    depends: [sandbox_experiment_retry]
+    preconditions:
+      - condition: ${sandbox_experiment_retry.output.passed}
         expected: "true"
     action: harness.run
     env:
-      - PATH: ${params.DAGU_DIR}/bin:${params.PATH}
-      - BACKSCROLL_PI_PROFILE: agent-ro
+      - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
+      - A4S_PI_PROFILE: agent-ro
     with:
       prompt: |
-        Review issue.txt, diff.md, gate.log, experiment.sh, and experiment.log in
-        ${params.SESSIONS}/qa. Audit the experiment's assertions and results against
-        the issue's acceptance criteria. Follow role.md for evidence and additional checks.
-      model: ${params.QA_MODEL}
+        Review the issue, gate results, and diff in ${params.SESSIONS}/qa/issue.json,
+        ${params.SESSIONS}/qa/gate.log, and ${params.SESSIONS}/qa/diff.md.
+        If staged, audit the exact ${params.SESSIONS}/qa/experiment.sh and
+        ${params.SESSIONS}/qa/experiment.log.
+        Run the staged ${params.SESSIONS}/qa/backscroll with isolated synthetic fixtures.
+        Report BINARY EVIDENCE and independently review the candidate against origin/main.
+      model: ${begin.output.qa_model}
+      thinking: high
       tools: read,grep,find,ls,bash
       append_system_prompt: ${params.SESSIONS}/qa/role.md
       session_dir: ${params.SESSIONS}/qa
@@ -376,10 +350,12 @@ steps:
   - id: verify_qa
     continue_on: {skipped: true}
     depends: [qa]
-    preconditions: *experiment_passed
+    preconditions:
+      - condition: ${sandbox_experiment_retry.output.passed}
+        expected: "true"
     env:
       - QA_STDOUT: ${context.paths.artifacts_dir}/qa.log
-    run: bash "$DAGU_DIR/attempt.sh" verify
+    run: bash "$DAGU_DIR/attempt-step.sh" verify-qa --artifact "$QA_STDOUT"
     output:
       passed: {from: stdout, decode: json, select: .passed}
 
@@ -389,13 +365,15 @@ steps:
     preconditions:
       - condition: ${verify_qa.output.passed}
         expected: "true"
-    retry_policy: {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [75]}
-    run: bash "$DAGU_DIR/attempt.sh" deliver
+    # Retry service errors, not an expired CI wait.
+    retry_policy: *attempt_network_retry
+    run: bash "$DAGU_DIR/attempt-step.sh" deliver
 
   - id: finish
     depends: [deliver]
-    run: bash "$DAGU_DIR/attempt.sh" finish
+    run: bash "$DAGU_DIR/attempt-step.sh" finish
     stdout:
       outputs:
         fields:
           outcome: {decode: json, select: .outcome}
+          commit: {decode: json, select: .commit}

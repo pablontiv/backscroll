@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# This adapter is first on PATH only while calling the kit. The managed
+# agent-exp Dagu shim looks under HOME, which dagu-gate replaces with scratch.
+# Resolve the already-granted binary before entering the sandbox.
+runtime="${BASH_SOURCE[0]%/*}"
+export PATH="${PATH#"$runtime:"}"
+dagu_dir="$HOME/.local/opt/dagu"
+if [[ ${1:-} == agent-exp && ${2:-} == -- && ${3:-} == node &&
+      ${4:-} == --input-type=module && -x $dagu_dir/dagu ]]; then
+  profile="$1"
+  shift 2
+  exec sbx "$profile" -- bash -eu -c '
+    export PATH="$1:$PATH"
+    shift
+    exec "$@"
+  ' bash "$dagu_dir" "$@"
+fi
+exec sbx "$@"

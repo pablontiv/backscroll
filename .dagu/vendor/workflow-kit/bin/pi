@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${A4S_PI_PROFILE:-}" in
+  agent-dev|agent-ro) profile=$A4S_PI_PROFILE ;;
+  *) echo 'pi shim: A4S_PI_PROFILE must be agent-dev or agent-ro' >&2; exit 64 ;;
+esac
+
+# Remove every reference to this shim, including aliases through symlinks.
+remaining_path="$PATH:"
+pi_path=()
+while [[ -n "$remaining_path" ]]; do
+  entry=${remaining_path%%:*}
+  remaining_path=${remaining_path#*:}
+  [[ "${entry:-.}/pi" -ef "$0" ]] || pi_path+=("$entry")
+done
+PATH=$(IFS=:; printf '%s' "${pi_path[*]}")
+export PATH
+
+command -v sbx >/dev/null || { echo 'pi shim: sbx is required' >&2; exit 69; }
+unset A4S_PI_PROFILE
+for name in "${!DAGU_@}" "${!DAG_RUN_@}"; do unset "$name"; done
+# Literal pi selects the managed launcher. Never fall back to host Pi.
+exec sbx "$profile" -- pi "$@"
