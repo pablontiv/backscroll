@@ -57,12 +57,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
       - name: Verify queue policy offline
-        run: |
-          set -euo pipefail
-          env -u GH_TOKEN -u GITHUB_TOKEN node .dagu/vendor/a4s/packages/factory/src/queue-conformance.mjs --lane pablontiv/backscroll "$PWD" .dagu/delivery.sh
-          env -i PATH=/nonexistent "$(command -v bash)" .dagu/next-issue.sh --policy-version |
-            diff -u <(printf '1\n') -
+        run: bash .dagu/tests/queue-policy.test.sh
 
   durability:
     name: Native durability (${{ matrix.os }})
