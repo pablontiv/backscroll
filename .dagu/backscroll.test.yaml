@@ -72,6 +72,12 @@ cases:
     mocks: *retry_then_pass
     expect: *passes_after_retry
 
+  # Spec 101 mocks the child DAG's outcome at the parent boundary.
+  # attempt.test.sh verifies how the experiment produces that outcome.
+  - name: sandbox experiment rejection consumes one attempt and a corrected candidate merges
+    mocks: *retry_then_pass
+    expect: *passes_after_retry
+
   - name: terminal CI rejection consumes one attempt and a corrected candidate merges
     mocks: *retry_then_pass
     expect: *passes_after_retry

@@ -7,6 +7,7 @@ trap 'rm -rf "$scratch"' EXIT
 
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 XDG_CONFIG_HOME="$scratch"
 export REPO_ROOT="$scratch/source" BASE=main WORKTREE_BRANCH=backscroll/test
+export SESSIONS="$scratch/sessions"
 export PI_TRACE="$scratch/pi-trace"
 git init --quiet --template= --initial-branch="$BASE" "$REPO_ROOT"
 git -C "$REPO_ROOT" config user.name 'Preflight Test'
@@ -49,6 +50,7 @@ for profile in none agent-dev agent-ro; do
   [[ $(<"$PI_TRACE") == "$expected" ]]
   if [[ "$profile" == none ]]; then
     [[ "$rc" == 0 ]]
+    [[ -d "$SESSIONS/implement" && -d "$SESSIONS/experiment" && -d "$SESSIONS/qa" ]]
     [[ $(git -C "$WORKTREE" rev-parse HEAD) == "$BASE_COMMIT" ]]
   else
     [[ "$rc" == 69 ]]

@@ -1,4 +1,4 @@
-description: Deliver eligible backscroll issues through a standalone checkout, QA, and protected PR landing
+description: Deliver eligible backscroll issues through a standalone checkout, sandbox experiment, QA, and protected PR landing
 type: graph
 labels: [backscroll]
 hist_retention_runs: 50
@@ -282,7 +282,7 @@ steps:
     output:
       passed: {from: stdout, decode: json, select: .passed}
 
-  - id: qa
+  - id: experiment_author
     continue_on: {skipped: true}
     depends: [gate]
     preconditions:
@@ -294,10 +294,40 @@ steps:
       - BACKSCROLL_PI_PROFILE: agent-ro
     with:
       prompt: |
-        Review the issue, gate results, and diff in ${params.SESSIONS}/qa/issue.txt,
-        ${params.SESSIONS}/qa/gate.log, and ${params.SESSIONS}/qa/diff.md.
-        Run the staged binary at ${params.SESSIONS}/qa/backscroll against the acceptance criteria.
-        Follow role.md for isolated test setup and evidence.
+        Read ${params.SESSIONS}/experiment/issue.txt, diff.md, and gate.log in
+        that directory. Follow role.md and write ${params.SESSIONS}/experiment/experiment.sh
+        to test the compiled candidate against the issue's acceptance criteria.
+      model: ${params.QA_MODEL}
+      tools: read,grep,find,ls,write,bash
+      append_system_prompt: ${params.SESSIONS}/experiment/role.md
+      session_dir: ${params.SESSIONS}/experiment
+      no_session: false
+
+  - id: sandbox_experiment
+    continue_on: {skipped: true}
+    depends: [experiment_author]
+    preconditions:
+      - condition: ${gate.output.passed}
+        expected: "true"
+    run: bash "$DAGU_DIR/attempt.sh" experiment
+    output:
+      passed: {from: stdout, decode: json, select: .passed}
+
+  - id: qa
+    continue_on: {skipped: true}
+    depends: [sandbox_experiment]
+    preconditions:
+      - condition: ${sandbox_experiment.output.passed}
+        expected: "true"
+    action: harness.run
+    env:
+      - PATH: ${params.DAGU_DIR}/bin:${params.PATH}
+      - BACKSCROLL_PI_PROFILE: agent-ro
+    with:
+      prompt: |
+        Review issue.txt, diff.md, gate.log, experiment.sh, and experiment.log in
+        ${params.SESSIONS}/qa. Audit the experiment's assertions and results against
+        the issue's acceptance criteria. Follow role.md for evidence and additional checks.
       model: ${params.QA_MODEL}
       tools: read,grep,find,ls,bash
       append_system_prompt: ${params.SESSIONS}/qa/role.md

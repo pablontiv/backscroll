@@ -150,4 +150,122 @@ bash "$script" verify | jq -e '.passed == false'
 [[ $(cat "$ATTEMPT_DIR/stage") == verify_qa ]]
 bash "$script" finish | jq -e '.outcome == "retry"'
 
-printf 'Attempt gate, QA and landing checks passed\n'
+cat > "$tmp/bin/sbx" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+[[ "$1 $2" == 'agent-exp --' ]]
+[[ "$PWD" == "$RUN_STATE"/experiment-launch.* ]]
+[[ -z "$(ls -A)" ]]
+if [[ "$EXPERIMENT_CASE" == infrastructure ]]; then
+  cat >/dev/null
+  echo 'sandbox startup failed' >&2
+  exit 125
+fi
+shift 2
+export TMPDIR="$SANDBOX_TMPDIR"
+exec "$@"
+MOCK
+chmod +x "$tmp/bin/sbx"
+export SANDBOX_TMPDIR="$tmp/sandbox"
+export BACKSCROLL_SESSION_DIRS="$tmp/host-sessions" BACKSCROLL_INPUTS_SOURCE_DIR="$tmp/host-inputs"
+mkdir -p "$SANDBOX_TMPDIR" "$RUN_STATE/bin" "$SESSIONS/experiment" "$SESSIONS/qa"
+mkdir -p "$DAGU_DIR/roles"
+touch "$ARTIFACTS/issue.txt" "$DAGU_DIR/roles/impl.md"
+cat > "$RUN_STATE/bin/backscroll" <<'BINARY'
+#!/usr/bin/env bash
+[[ "$1" == status ]] || exit 2
+echo 'candidate binary executed'
+BINARY
+chmod +x "$RUN_STATE/bin/backscroll"
+cat > "$tmp/experiment.sh" <<'EXPERIMENT'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$PWD" == "$EXPERIMENT_DIR" && "$PWD" == "$TMPDIR"/backscroll-exp.* ]]
+[[ "$HOME" == "$PWD/home" && "$XDG_CONFIG_HOME" == "$PWD/xdg" ]]
+[[ "$BACKSCROLL_CONFIG_DIR" == "$PWD/config" && "$BACKSCROLL_DATABASE_PATH" == "$PWD/index.db" ]]
+[[ ! -v BACKSCROLL_SESSION_DIRS && ! -v BACKSCROLL_INPUTS_SOURCE_DIR ]]
+[[ "$BACKSCROLL_BIN" == "$PWD/backscroll" ]]
+./backscroll status
+echo 'experiment stderr' >&2
+EXPERIMENT
+
+for scenario in pass fail missing empty infrastructure; do
+  export EXPERIMENT_CASE="$scenario" ATTEMPT_DIR="$tmp/experiment-$scenario"
+  printf '0\n' >"$RUN_STATE/count"
+  bash "$script" begin | jq -e '.implement == true'
+  [[ ! -e "$SESSIONS/experiment/experiment.sh" ]]
+  case "$scenario" in
+    missing) ;;
+    empty) touch "$SESSIONS/experiment/experiment.sh" ;;
+    *)
+      cp "$tmp/experiment.sh" "$SESSIONS/experiment/experiment.sh"
+      if [[ "$scenario" == fail ]]; then
+        printf 'echo fixture-assertion-failed >&2\nexit 3\n' >>"$SESSIONS/experiment/experiment.sh"
+      fi
+      ;;
+  esac
+  if [[ "$scenario" == infrastructure ]]; then
+    rc=0
+    bash "$script" experiment >"$tmp/experiment-output" 2>"$tmp/experiment-error" || rc=$?
+    [[ "$rc" == 125 && ! -s "$tmp/experiment-output" && ! -e "$ATTEMPT_DIR/stage" ]]
+    grep -Fq 'sandbox startup failed' "$tmp/experiment-error"
+    continue
+  fi
+  if [[ "$scenario" == pass ]]; then
+    bash "$script" experiment | jq -e '.passed == true'
+    [[ ! -e "$ATTEMPT_DIR/stage" ]]
+    cmp "$SESSIONS/experiment/experiment.sh" "$ARTIFACTS/experiment.sh"
+    cmp "$ARTIFACTS/experiment.sh" "$SESSIONS/qa/experiment.sh"
+    cmp "$ARTIFACTS/experiment.log" "$SESSIONS/qa/experiment.log"
+    grep -Fxq 'candidate binary executed' "$ARTIFACTS/experiment.log"
+    grep -Fxq 'experiment stderr' "$ARTIFACTS/experiment.log"
+  else
+    bash "$script" experiment | jq -e '.passed == false'
+    [[ $(cat "$ATTEMPT_DIR/stage") == experiment ]]
+    bash "$script" finish | jq -e '.outcome == "retry"'
+    [[ $(cat "$RUN_STATE/stage") == experiment && $(cat "$RUN_STATE/count") == 1 ]]
+    if [[ "$scenario" == fail ]]; then
+      grep -Fxq 'fixture-assertion-failed' "$ATTEMPT_DIR/experiment.log"
+      grep -Fxq 'exit 3' "$RUN_STATE/diagnostics"
+      grep -Fxq 'fixture-assertion-failed' "$RUN_STATE/diagnostics"
+      cmp "$ATTEMPT_DIR/experiment.sh" "$SESSIONS/experiment/experiment.sh"
+    else
+      grep -Fq 'experiment.sh is missing or empty' "$RUN_STATE/diagnostics"
+      [[ ! -e "$ATTEMPT_DIR/experiment.sh" && ! -e "$SESSIONS/qa/experiment.log" ]]
+    fi
+  fi
+  [[ -z "$(git status --porcelain)" ]]
+done
+
+export ATTEMPT_DIR="$tmp/workflow-only" TOUCHES_CODE=false TOUCHES_DAGU=true
+mkdir "$ATTEMPT_DIR"
+printf '%s\n' "$HEAD_SHA" >"$ATTEMPT_DIR/candidate"
+printf '%s\n' "$base" >"$ATTEMPT_DIR/base"
+printf 'experiment role\n' >"$DAGU_DIR/roles/experiment.md"
+printf 'QA role\n' >"$DAGU_DIR/roles/qa.md"
+printf 'candidate diff\n' >"$ARTIFACTS/diff.md"
+printf 'issue acceptance criteria\n' >"$ARTIFACTS/issue.txt"
+cat > "$DAGU_DIR/gate.sh" <<'GATE'
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+  dagu) echo 'Dagu checks passed' ;;
+  build)
+    mkdir -p "$RUN_DIR/bin"
+    printf '#!/usr/bin/env bash\necho workflow-only-build\n' >"$RUN_DIR/bin/backscroll"
+    chmod +x "$RUN_DIR/bin/backscroll"
+    ;;
+  *) exit 64 ;;
+esac
+GATE
+bash "$script" gate | jq -e '.passed == true'
+[[ $("$RUN_STATE/bin/backscroll") == workflow-only-build ]]
+cmp "$RUN_STATE/bin/backscroll" "$SESSIONS/qa/backscroll"
+for role in experiment qa; do
+  cmp "$DAGU_DIR/roles/$role.md" "$SESSIONS/$role/role.md"
+  for file in issue.txt diff.md gate.log; do
+    cmp "$ARTIFACTS/$file" "$SESSIONS/$role/$file"
+  done
+done
+
+printf 'Attempt gate, sandbox experiment, QA and landing checks passed\n'

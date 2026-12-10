@@ -84,6 +84,7 @@ case "${1:?expected delivery operation}" in
     printf 'base_commit=%s\n' "$commit" >>"$DAGU_OUTPUT_FILE"
     ;;
   prepare)
+    mkdir -p "$SESSIONS"/{implement,experiment,qa}
     # The fetch step populated this standalone repository with the pinned base.
     origin="$(git -C "$REPO_ROOT" config --get remote.origin.url)"
     author_name="$(git -C "$REPO_ROOT" config --get user.name || printf %s backscroll-delivery)"

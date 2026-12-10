@@ -45,6 +45,69 @@ gate_command() {
   esac
 }
 
+run_experiment() {
+  local script="$SESSIONS/experiment/experiment.sh" passed=false launcher_dir
+  local -a status
+  if [[ ! -f "$script" || -L "$script" || ! -s "$script" ]]; then
+    printf 'experiment.sh is missing or empty (a non-empty regular file is required).\n' |
+      record_rejection experiment
+  else
+    command -v sbx >/dev/null || { echo 'ERROR: sbx is unavailable' >&2; exit 69; }
+    cp --remove-destination "$script" "$ARTIFACTS/experiment.sh"
+    # The launcher grants its working directory write access. Give it an
+    # empty directory instead of the checkout or delivery state.
+    launcher_dir="$(mktemp -d "$RUN_STATE/experiment-launch.XXXXXX")"
+    # Stream the candidate and a snapshot of the script from the worker. The
+    # sandbox has its own temporary filesystem and writes nothing to the checkout.
+    # shellcheck disable=SC2016
+    if tar -cf - -C "$RUN_STATE/bin" backscroll -C "$ARTIFACTS" experiment.sh |
+      (cd "$launcher_dir" && sbx agent-exp -- bash -Eeuo pipefail -c '
+        scratch="$(mktemp -d "${TMPDIR:?}/backscroll-exp.XXXXXX")"
+        trap '\''rm -rf -- "$scratch"'\'' EXIT
+        cd "$scratch"
+        tar -xf -
+        chmod +x ./backscroll
+        export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/xdg"
+        export BACKSCROLL_CONFIG_DIR="$scratch/config" BACKSCROLL_DATABASE_PATH="$scratch/index.db"
+        export EXPERIMENT_DIR="$scratch" BACKSCROLL_BIN="$scratch/backscroll"
+        unset BACKSCROLL_SESSION_DIRS BACKSCROLL_INPUTS_SOURCE_DIR
+        mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$BACKSCROLL_CONFIG_DIR"
+        rc=0
+        bash ./experiment.sh </dev/null >experiment.log 2>&1 || rc=$?
+        cat experiment.log
+        if (( rc != 0 )); then
+          printf "\nExperiment script exited %s.\n" "$rc"
+          exit 10
+        fi
+      ') >"$ARTIFACTS/experiment.log" 2>&1; then
+      status=(0 0)
+    else
+      status=("${PIPESTATUS[@]}")
+    fi
+    rm -rf -- "$launcher_dir"
+    if (( status[1] != 0 && status[1] != 10 )); then
+      cat "$ARTIFACTS/experiment.log" >&2
+      exit "${status[1]}"
+    fi
+    if (( status[0] != 0 )); then
+      echo 'Could not stream the candidate binary and experiment script.' >&2
+      exit "${status[0]}"
+    fi
+    cp --remove-destination "$ARTIFACTS"/{experiment.sh,experiment.log} "$SESSIONS/qa/"
+    if (( status[1] == 10 )); then
+      {
+        printf 'Sandbox experiment failed.\n\nexperiment.sh\n'
+        cat "$ARTIFACTS/experiment.sh"
+        printf '\nexperiment.log (last 60 lines)\n'
+        tail -n 60 "$ARTIFACTS/experiment.log"
+      } | record_rejection experiment
+    else
+      passed=true
+    fi
+  fi
+  jq -cn --argjson passed "$passed" '{$passed}'
+}
+
 assert_reviewed_head() {
   local head status branch
   head="$(git rev-parse HEAD)"
@@ -217,7 +280,9 @@ deliver() {
 
 case "${1:?expected attempt operation}" in
   begin)
-    mkdir -p "$ATTEMPT_DIR" "$SESSIONS/implement" "$SESSIONS/qa"
+    mkdir -p "$ATTEMPT_DIR" "$SESSIONS"/{implement,experiment,qa}
+    rm -f -- "$SESSIONS/experiment/experiment.sh" \
+      "$SESSIONS/qa"/{experiment.sh,experiment.log} "$ARTIFACTS"/{experiment.sh,experiment.log}
     : >"$ARTIFACTS/gate.log"
     : >"$ARTIFACTS/diff.md"
     : >"$ARTIFACTS/qa.log"
@@ -311,13 +376,19 @@ case "${1:?expected attempt operation}" in
     fi
     passed=false
     if [[ ! -e "$ATTEMPT_DIR/stage" ]]; then
+      mkdir -p "$RUN_STATE/bin"
+      cp --remove-destination "$ATTEMPT_DIR/bin/backscroll" "$RUN_STATE/bin/backscroll"
       cp --remove-destination "$ATTEMPT_DIR/bin/backscroll" "$SESSIONS/qa/backscroll"
-      # sbx grants the QA session directory, not the root artifact directory.
-      cp --remove-destination "$ARTIFACTS/issue.txt" "$ARTIFACTS/gate.log" "$ARTIFACTS/diff.md" "$SESSIONS/qa/"
-      cp --remove-destination "$DAGU_DIR/roles/qa.md" "$SESSIONS/qa/role.md"
+      for role in experiment qa; do
+        cp --remove-destination "$ARTIFACTS"/{issue.txt,gate.log,diff.md} "$SESSIONS/$role/"
+        cp --remove-destination "$DAGU_DIR/roles/$role.md" "$SESSIONS/$role/role.md"
+      done
       passed=true
     fi
     jq -cn --argjson passed "$passed" '{$passed}'
+    ;;
+  experiment)
+    run_experiment
     ;;
   verify)
     passed=false
@@ -355,6 +426,9 @@ case "${1:?expected attempt operation}" in
       rm -f "$RUN_STATE/stage" "$RUN_STATE/diagnostics"
     fi
     cp "$ARTIFACTS"/{gate.log,diff.md,qa.log,ci.log} "$ATTEMPT_DIR/"
+    if [[ -f "$ARTIFACTS/experiment.sh" ]]; then
+      cp "$ARTIFACTS"/{experiment.sh,experiment.log} "$ATTEMPT_DIR/"
+    fi
     jq -cn --arg outcome "$outcome" '{$outcome}'
     ;;
   *) exit 64 ;;
