@@ -1,9 +1,7 @@
 ---
 name: backscroll
-description: "Use proactively before feature, bug, test, refactor, or decision work that may have prior history, and whenever earlier sessions, conversations, commands, errors, or decisions from Claude Code, Pi, OMP, OpenCode, or Codex CLI may matter. Spanish triggers include 'sesiones anteriores', 'lo que hablamos', 'qué decidimos', 'ya lo hicimos', 'qué hicimos con', 'qué error dio', 'dónde corrí', 'historial de sesiones', and 'busca en sesiones'."
+description: "Use proactively before feature, bug, test, refactor, or decision work that may have prior history, and whenever earlier sessions, conversations, commands, errors, or decisions from Claude Code, Pi, OMP, OpenCode, Codex CLI, or Antigravity (agy) may matter. Spanish triggers include 'sesiones anteriores', 'lo que hablamos', 'qué decidimos', 'ya lo hicimos', 'qué hicimos con', 'qué error dio', 'dónde corrí', 'historial de sesiones', and 'busca en sesiones'."
 user-invocable: true
-allowed-tools:
-  - Bash
 ---
 
 # Backscroll Recipe — Recall-First for Agents
@@ -18,19 +16,25 @@ Session, plan, and Markdown files are ingestion inputs; SQLite is the perennial
 record used by search, context, list, patterns, status, and validate.
 Use `search` for discovery. Search publishes exact context identity with every result. For one selected result, use its opaque UUID when non-null; only when UUID is null, use its exact stored source path plus ordinal. Then use `context` for the immediate positional neighborhood. Both surfaces are database-backed.
 
-## 1) Preflight (required)
+## 1) Choose the available path
 
-```bash
-command -v backscroll >/dev/null 2>&1
-backscroll status
-```
+Prefer Backscroll MCP tools when they are present in your toolset. Use the names exposed by your host (it may prefix the names below) and pass structured arguments, not shell flags. No local binary or CLI preflight is needed for MCP. If MCP is unavailable or the needed tool is missing, use the equivalent CLI command with `--robot` or `--json` where supported. Check availability with `command -v backscroll`; if neither path is available, report the gap and ask before installing the CLI (see `README.md`). A query error, empty result, or busy snapshot is not by itself a reason to switch indexes. Before switching, confirm the fallback targets the intended database and inputs; MCP uses the **server's** configuration and filesystem.
 
-If the binary is missing:
+| MCP tool | CLI fallback | Purpose |
+| --- | --- | --- |
+| `backscroll_search` | `backscroll search "QUERY" --robot --fields minimal --max-tokens 2000` | Ranked discovery. |
+| `backscroll_context` | `backscroll context --uuid "$UUID" --json --max-tokens 2000` | Exact indexed neighbors; selectors below. |
+| `backscroll_list` | `backscroll list --json` | Session inventory. |
+| `backscroll_patterns` | `backscroll patterns --kind commands --json` | Pattern census, not ranked retrieval. |
+| `backscroll_status` | `backscroll status --json` | Index health and freshness. No MCP arguments. |
+| `backscroll_config` | `backscroll config --json` | Effective database and active input manifests. No MCP arguments. |
+| `backscroll_validate` | `backscroll validate --json` | Prepared-index integrity, not input inventory. No MCP arguments. |
+| `backscroll_sync` | Normal CLI command startup | Explicit refresh in MCP; there is no standalone CLI sync command. A valid CLI command such as `backscroll status --json` attempts incremental sync as startup owner. |
+| `backscroll_annotate` | `backscroll annotate --uuid "$UUID" --kind correction --label "$LABEL"` | Upsert a label by UUID or exact `path` + `ordinal`. |
+| `backscroll_rebuild` | `backscroll rebuild` | Repair FTS and refresh derived data. Not a missing-input discovery tool. |
+| `backscroll_recover` | `backscroll recover --from "$STRANDED_DB" --dry-run` | Operator-only remediation. Preview before applying; MCP `from` is server-local. |
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/pablontiv/backscroll/master/install.sh | bash
-# The bootstrap installs the embedded input presets without replacing existing manifests.
-```
+`backscroll presets install`, `backscroll skill` (including install/restore), and `backscroll serve` are host-local CLI commands, not MCP tools. For explicit sync or rebuild, pass `{}` by default. If the client negotiates Tasks, `backscroll_sync` and `backscroll_rebuild` can return a handle; poll `tasks/get` until terminal before claiming completion. Without Tasks they run bounded inline; request `async_only: true` only with Tasks support. Check `snapshot_read` and `sync_status` on MCP reads: `sync_in_progress` may mean results are from the last committed snapshot. If a previous MCP sync was cancelled, an explicit `backscroll_sync` can retry it. See `docs/mcp.md` for task and freshness details.
 
 ## 2) When to Invoke (automatic triggers)
 
@@ -41,8 +45,8 @@ Invoke `/skill:backscroll` automatically for:
 - Writing tests: query the test subject and related module.
 - Refactoring: query the module, interface, or previous pattern.
 - Decision questions: query the decision topic and alternatives.
-- Debugging execution: query command names, paths, flags, exit codes, and use the search command with `--content-type tool` and query text.
-- Questions about earlier sessions or conversations in any indexed agent (Claude Code, Pi, OMP, OpenCode, Codex CLI): query the topic, not the agent name.
+- Debugging execution: query command names, paths, flags, exit codes, and use search with `content_type: "tool"` (CLI `--content-type tool`).
+- Questions about earlier sessions or conversations in any indexed agent (Claude Code, Pi, OMP, OpenCode, Codex CLI, Antigravity (agy)): query the topic, not the agent name. For example, “what did we decide in the Antigravity (agy) session about FTS?” → query the FTS decision.
 
 Spanish trigger equivalents include "ya lo hicimos", "qué hicimos con", "qué error dio", "dónde corrí", "qué decidimos", "sesiones anteriores", "lo que hablamos", "historial de sesiones", and "busca en sesiones". Do not wait for explicit recall requests; missed lookup cost is rework and duplicate decisions.
 
@@ -59,22 +63,19 @@ on every OS (Windows: `<user-home>\.config`). `XDG_CONFIG_HOME`, macOS Applicati
 Support, and `%APPDATA%` do not select this directory. The app config file is for
 database settings, not ingestion sources.
 
-Inspect the effective database, legacy session directories, and active inputs:
-
-```bash
-backscroll config
-backscroll config --json
-```
-
-Config JSON exposes `database`, `session_dirs`, and `inputs`. `backscroll validate --json`
-checks prepared-index integrity, not the input inventory. Markdown manifests use
+Inspect the effective database, legacy session directories, and active inputs with
+`backscroll_config` or `backscroll config --json`. Both expose `database`,
+`session_dirs`, and `inputs`. Validation checks prepared-index integrity, not the
+input inventory. Markdown manifests use
 `decode.format = "markdown_document"` (whole file) or `"markdown_sections"`
 (`## ` sections with whole-document fallback); see the authoritative examples
 in `docs/input-contract.md#markdown-document-inputs`.
 
 ## 4) Agent output contract
 
-Use machine-readable, budgeted output:
+Use machine-readable, budgeted output. For MCP, read `structuredContent` when present and check `isError` before interpreting a result. Use `fields: "minimal"` for discovery and `max_tokens` to budget the search result array and context payload; the search budget does not cap the MCP envelope or text representation. `omitted` counts search results from the requested page that did not fit. Minimal MCP results have `source_path`, nullable `uuid`, `ordinal`, and `snippet`; full results use `FilePath`, nullable `UUID`, and `Ordinal`. MCP context returns the same `anchor` / `records` / `truncated` / `omitted` fields as CLI context JSON.
+
+For CLI:
 
 - Robot mode on search emits `result_N_field=value` lines; search string values escape backslash as `\\`, carriage return as `\r`, and newline as `\n`.
 - `--robot --fields minimal`: emits `result_N_filepath`, nullable `result_N_uuid`, `result_N_ordinal`, `result_N_content` (bounded snippet), `result_N_score`, `result_N_role`, and `result_N_timestamp`.
@@ -85,7 +86,21 @@ Use machine-readable, budgeted output:
 
 `backscroll list` without an explicit scope uses the project inferred from the current working directory. For global recovery or inventory, repeat with `backscroll list --all-projects`. An empty list does not prove indexed history is absent or lost.
 
-Canonical retrieval:
+For search, list, and patterns, MCP requires exactly one scope: pass the semantic project ID as `project` first (never a filesystem path). The server cannot infer your current project. If the project is unknown, establish it from workspace context where possible; otherwise use `all_projects: true` and note the wider scope. When escalating from a known project after an empty or irrelevant result, **replace** `project` with `all_projects: true`, keeping the rest of the query fixed. The CLI can infer scope from the current working directory or accept `--project` explicitly. In either path, start with ordinary search for prose (or select `content_type: "text"` / `--content-type text` for prose-only results) and choose the tool index for execution artifacts.
+
+Canonical MCP calls (each line is a tool name followed by its JSON arguments; substitute your project, query, and published identity):
+
+```text
+backscroll_search {"query":"split FTS index","project":"backscroll","fields":"minimal","max_tokens":2000}
+backscroll_search {"query":"split FTS index","all_projects":true,"fields":"minimal","max_tokens":2000}
+backscroll_search {"query":"SQLITE_BUSY","project":"backscroll","content_type":"tool","fields":"minimal","max_tokens":1500}
+backscroll_context {"uuid":"opaque-result-uuid","before":5,"after":5,"max_tokens":2000}
+backscroll_context {"source_path":"/exact/indexed/session.jsonl","ordinal":0,"before":5,"after":5,"max_tokens":2000}
+```
+
+Use only one context call per selected hit: UUID first; use the path and ordinal example only for a null UUID. The path is exact, not a glob or a client-local path.
+
+Equivalent CLI retrieval:
 
 ```bash
 # First query: cwd-inferred project scope.
@@ -95,7 +110,7 @@ backscroll search "QUERY" --robot --fields minimal --max-tokens 2000
 backscroll search "QUERY" --all-projects --robot --fields minimal --max-tokens 2000
 
 # Execution-shaped queries: commands, flags, errors, paths.
-backscroll search "command or error" --all-projects --content-type tool --robot --fields minimal --max-tokens 1500
+backscroll search "SQLITE_BUSY" --content-type tool --robot --fields minimal --max-tokens 1500
 
 # Preferred when the selected result's UUID is non-null.
 backscroll context --uuid "$UUID" --before 5 --after 5 --robot --max-tokens 2000
@@ -117,11 +132,11 @@ Token budget guidance:
 - Feature/bug/decision recall: 1500–2000 tokens.
 - Cross-project lookup: 2000–3000 tokens.
 - Tool/error investigation: 1000–1500 tokens; use literal strings of at least three characters.
-- Default ceiling: `--max-tokens 2000` unless a higher budget is justified.
+- Default ceiling: `max_tokens: 2000` / `--max-tokens 2000` unless a higher budget is justified.
 
-Search robot `result_N_truncated=true` / `result_N_omitted=M` means M results from the requested page did not fit the output budget (N is the number emitted). Refine the query, selected source, or budget. Separately, `candidate_limit=200` / `candidate_limit_reached=true` proves an eligible 201st unique non-echo match in at least one unfiltered FTS stream. Unfiltered offsets page only the merged pool of at most 400 candidates; even an empty page may carry that signal. Use narrower scope/query or typed `--content-type` SQL pagination for broader coverage; a larger output budget does not expand the candidate pool. Text/JSON report the cap on stderr, as does robot when cap metadata plus required omission markers cannot fit. Exactly 200 eligible matches is not marked capped.
+MCP `candidate_limit_reached: true` reports the same retrieval cap as the CLI. Search robot `result_N_truncated=true` / `result_N_omitted=M` means M results from the requested page did not fit the output budget (N is the number emitted). Refine the query, selected source, or budget. Separately, `candidate_limit=200` / `candidate_limit_reached=true` proves an eligible 201st unique non-echo match in at least one unfiltered FTS stream. Unfiltered offsets page only the merged pool of at most 400 candidates; even an empty page may carry that signal. Use narrower scope/query or typed `--content-type` SQL pagination for broader coverage; a larger output budget does not expand the candidate pool. Text/JSON report the cap on stderr, as does robot when cap metadata plus required omission markers cannot fit. Exactly 200 eligible matches is not marked capped.
 
-For explicit lexical term-overload recall, add `--relax` (for example `backscroll search --text '+violet handshake technique adaptation' --relax --robot --fields minimal --max-tokens 2000`); `+term`/quoted phrases stay protected, scope never widens, and relaxed results report `match_stage`/`dropped_terms`—this does not recover missing vocabulary.
+For explicit lexical term-overload recall, add `relax: true` in MCP or `--relax` in the CLI (for example `backscroll search --text '+violet handshake technique adaptation' --relax --robot --fields minimal --max-tokens 2000`); `+term`/quoted phrases stay protected, scope never widens, and relaxed results report `match_stage`/`dropped_terms`—this does not recover missing vocabulary.
 
 Search is always lexical: prose uses Porter-stemmed BM25, tool text uses trigram
 BM25, and unfiltered searches fuse those lexical rankings with RRF. `--relax`
@@ -130,25 +145,27 @@ semantic expansion.
 
 ## 5) Query patterns by use case
 
+The shell examples below are CLI equivalents. In MCP, pass the same literal text as `query`, use `content_type: "tool"` for execution artifacts, and broaden scope explicitly only as needed.
+
 ### Decision recovery
 
 ```bash
-backscroll search "should we use RRF or vector" --all-projects --robot --fields minimal --max-tokens 2000
-backscroll search "migration v7 reasoning index" --all-projects --robot --fields minimal --max-tokens 2000
+backscroll search "should we use RRF or vector" --robot --fields minimal --max-tokens 2000
+backscroll search "migration v7 reasoning index" --robot --fields minimal --max-tokens 2000
 ```
 
 ### Error investigation
 
 ```bash
-backscroll search "SQLITE_BUSY database is locked" --all-projects --content-type tool --robot --fields minimal --max-tokens 1500
-backscroll search "exit code 1" --all-projects --content-type tool --robot --fields minimal --max-tokens 1500
+backscroll search "SQLITE_BUSY database is locked" --content-type tool --robot --fields minimal --max-tokens 1500
+backscroll search "exit code 1" --content-type tool --robot --fields minimal --max-tokens 1500
 ```
 
 ### Feature work recovery
 
 ```bash
 backscroll search "split FTS index" --robot --fields minimal --max-tokens 2000
-backscroll search "backscroll search --robot" --all-projects --content-type tool --robot --fields minimal --max-tokens 1500
+backscroll search "backscroll search --robot" --content-type tool --robot --fields minimal --max-tokens 1500
 ```
 
 ### Code pattern lookup
@@ -177,9 +194,9 @@ backscroll context --source-path "$SOURCE_PATH" --ordinal "$ORDINAL" --before 5 
 
 If either selector returns `context_ambiguous`, do not guess or choose by role. Preserve the diagnostic, refine discovery, and prefer a non-null UUID from the intended search result when available. Context returns positional DB neighbors from the same stored source path, ordered by ordinal and then row ID; it does not select a conversational pair by user/assistant roles.
 
-1. **Use the artifact's vocabulary.** For transcripts, logs, reports, and pasted artifacts, query literal speaker names, boilerplate, IDs, exact errors, paths, and the artifact language. A translated or paraphrased query is secondary evidence only.
+2. **Use the artifact's vocabulary.** For transcripts, logs, reports, and pasted artifacts, query literal speaker names, boilerplate, IDs, exact errors, paths, and the artifact language. A translated or paraphrased query is secondary evidence only.
 
-2. **A failed invocation is a syntax problem first.** For unknown flags, missing arguments, warnings, or path/session resolution errors, check current help, correct the command, and retry once. Never cite one malformed call as tool failure.
+3. **A failed invocation is a syntax problem first.** For unknown flags, missing arguments, warnings, or path/session resolution errors, check the exposed MCP tool schema or current CLI help, correct the call, and retry once. Never cite one malformed call as tool failure.
 
 ```bash
 backscroll search --help
@@ -187,7 +204,7 @@ backscroll context --help
 backscroll list --help
 ```
 
-1. **Two empty searches prove nothing.** Before concluding content is absent from the index: retry with artifact-literal terms; broaden to `--all-projects`; if exact UUID or source-path-plus-ordinal identity is known, query it with `context`; rely on mandatory startup sync to refresh active manifests; then collect diagnostics and report the gap.
+4. **Two empty searches prove nothing.** Before concluding content is absent from the index: retry with artifact-literal terms; broaden with `all_projects: true` / `--all-projects`; if exact UUID or source-path-plus-ordinal identity is known, query it with context. Account for freshness: check MCP `sync_status` or CLI warnings about mandatory startup sync and retry when a busy owner finishes. Collect status diagnostics and report the gap. Use `source_path` / `--source-path` to constrain search, but never pass a glob as a context selector.
 
 ```bash
 backscroll search "literal speaker or error" --all-projects --robot --fields minimal --max-tokens 2000
@@ -200,15 +217,17 @@ backscroll status
 
 Report the source path or UUID, literal probes, scopes used, and full diagnostic output as an indexing gap when the probe remains absent.
 
-1. **Raw-file boundary.** `cat`, `jq`, Python, or filesystem session hunting is not a normal retrieval fallback. Do not use raw JSONL parsing, directory listings for session hunting, or direct file inspection unless the user explicitly authorizes indexing-bug diagnosis after you report the gap and the indexed commands attempted. Database-backed `context` is the exact drill-down path; it reads perennial and recovered SQLite rows without raw fallback.
+5. **Raw-file boundary.** `cat`, `jq`, Python, or filesystem session hunting is not a normal retrieval fallback. Do not use raw JSONL parsing, directory listings for session hunting, or direct file inspection unless the user explicitly authorizes indexing-bug diagnosis after you report the gap and the indexed commands attempted. Database-backed `context` is the exact drill-down path; it reads perennial and recovered SQLite rows without raw fallback.
 
 ## 6) Degradation and troubleshooting
 
 **Index stale, locked, or unhealthy:** start with status. If there is evidence of index corruption or wrong FTS routing, run the read-only index health check. It checks document membership without rebuilding the index; it is not a deep audit of every search term. Preserve full output, including warnings and suggestions.
 
+Use `backscroll_status` and, when warranted, `backscroll_validate`; CLI equivalents:
+
 ```bash
-backscroll status
-backscroll validate
+backscroll status --json
+backscroll validate --json
 ```
 
 If a search warns about scope, content type, or compatibility, follow the hint and rerun a corrected current command once.
@@ -225,16 +244,23 @@ If a search warns about scope, content type, or compatibility, follow the hint a
 backscroll status
 ```
 
-**Explicit index or FTS corruption:** reserve rebuild for corruption repair after diagnostics indicate an index problem; it is not missing-input discovery.
+**Explicit index or FTS corruption:** reserve `backscroll_rebuild` / CLI rebuild for corruption repair after diagnostics indicate an index problem; it is not missing-input discovery.
 
 ```bash
 backscroll rebuild
 ```
 
 **Stranded database recovery is operator remediation, not a recall fallback.**
-Only with explicit operator intent, inspect the plan with
-`backscroll recover --from "$STRANDED_DB" --dry-run`, then apply without
-`--dry-run`. The configured active database must already exist. Dry-run does
+Only with explicit operator intent, inspect the plan with `backscroll_recover`
+using a trusted **server-local** database path:
+
+```text
+backscroll_recover {"from":"/server/path/stranded.db","dry_run":true}
+```
+
+The CLI preview is `backscroll recover --from "$STRANDED_DB" --dry-run` on the
+CLI host. Apply only when intended: set `dry_run: false` or remove `--dry-run`
+respectively. The configured active database must already exist. Dry-run does
 not install files or synchronize inputs; apply preserves an active backup,
 installs the verified union, then syncs. A `post-recovery sync` error leaves
 the replacement installed, not automatically rolled back. Preserve the emitted
@@ -273,7 +299,9 @@ backscroll search "query" --all-projects --robot --fields minimal --max-tokens 2
 
 Search answers “find what I can already name.” For discovery — “what recurs that nobody named?” — use census commands. BM25 pattern queries usually yield anecdotes, not counts.
 
-| Question | Command |
+Use `backscroll_patterns` in MCP with `kind`, scope, and the corresponding snake_case arguments (for example, `min_support: 3` or `trend: true`), or the CLI equivalents below.
+
+| Question | CLI command |
 | --- | --- |
 | What errors recur? | `backscroll patterns --kind templates --min-support 3` |
 | What breaks, and is it growing? | `backscroll patterns --kind failures --trend` |
@@ -296,9 +324,8 @@ sequence support/share use only eligible sessions. Sequence date bounds select
 timestamped events before mining: `--after` is inclusive (`>=`), `--before`
 exclusive (`<`). The example uses `[2026-01-01, 2027-01-01)`; `YYYY-MM-DD`
 denotes the start of the UTC date, and unknown timestamps cannot satisfy a bound.
-Patterns advertises dates only for sequences; search accepts YYYY-MM-DD.
+Date bounds apply to every pattern kind on both paths; search accepts YYYY-MM-DD.
 Context before/after are neighbor counts, not dates.
-
 
 For corrections, `--origin human|assistant|system|automation|unknown` is opt-in,
 valid only with `--kind corrections`, and filters before pagination. Use
@@ -314,6 +341,14 @@ candidates add `"Origin":"<value>"`; without it, all three omit that field and
 retain their previous shape.
 
 ### Classification loop (resumable by construction)
+
+Fetch pending human corrections in MCP (replace `project` with `all_projects: true` only for a global census):
+
+```text
+backscroll_patterns {"kind":"corrections","origin":"human","pending":true,"batch":50,"project":"backscroll"}
+```
+
+Drill into one candidate with `backscroll_context`; then call `backscroll_annotate` with `kind: "correction"`, `label`, and either `uuid` or `path` plus `ordinal`. For the latter, copy the exact source path into annotation's `path` argument, not `source_path`. Re-fetch to see the remaining pending candidates. CLI equivalent:
 
 ```bash
 backscroll patterns --kind corrections --origin human --pending --batch 50 --robot

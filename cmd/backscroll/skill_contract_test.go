@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -326,6 +329,102 @@ func TestBackscrollSkillPayloadCommandsMatchCLI(t *testing.T) {
 	violations := validateSkillMarkdown(root, "cmd/backscroll/backscroll_skill.md", embeddedBackscrollSkill)
 	if len(violations) > 0 {
 		t.Fatalf("documented backscroll commands must match the Cobra CLI:\n%s", formatSkillContractViolations(violations))
+	}
+}
+
+func TestBackscrollSkillPayloadCoversMCPCatalog(t *testing.T) {
+	var out bytes.Buffer
+	root := buildRootCmd(&out, io.Discard)
+	root.SetIn(strings.NewReader(mcpFrame("tools/list", "", "") + "\n"))
+	if err := executeRoot(t.Context(), root, []string{"serve", "--stdio"}); err != nil {
+		t.Fatal(err)
+	}
+	tools := decodeMap(t, out.String())["result"].(map[string]any)["tools"].([]any)
+	documented := map[string]bool{}
+	for _, line := range strings.Split(embeddedBackscrollSkill, "\n") {
+		if rest, ok := strings.CutPrefix(line, "| `backscroll_"); ok {
+			name, _, _ := strings.Cut(rest, "`")
+			name = "backscroll_" + name
+			if documented[name] {
+				t.Errorf("duplicate MCP tool in skill mapping: %s", name)
+			}
+			documented[name] = true
+		}
+	}
+	for _, tool := range tools {
+		name := tool.(map[string]any)["name"].(string)
+		if !documented[name] {
+			t.Errorf("skill mapping missing MCP tool %s", name)
+		}
+		delete(documented, name)
+	}
+	for name := range documented {
+		t.Errorf("skill mapping documents unknown MCP tool %s", name)
+	}
+}
+
+func TestBackscrollSkillPayloadMCPExamplesPassArgumentValidation(t *testing.T) {
+	// Stop at startup so examples may use placeholder identities and paths
+	// without touching the real index or running any mutations.
+	validated := errors.New("arguments validated")
+	policy := func(context.Context, io.Writer, startupCommandClass) startupResult {
+		return startupResult{Failure: &startupFailure{Cause: validated}}
+	}
+	catalog := mcpCatalog(policy, io.Discard, nil)
+	seen := map[string]int{}
+	for _, line := range strings.Split(embeddedBackscrollSkill, "\n") {
+		name, args, _ := strings.Cut(line, " ")
+		if !strings.HasPrefix(name, "backscroll_") {
+			continue
+		}
+		seen[name]++
+		found := false
+		for _, tool := range catalog {
+			if tool.Name == name {
+				found = true
+				if _, err := tool.Call(t.Context(), []byte(args)); !errors.Is(err, validated) {
+					t.Errorf("%s: example rejected before startup: %v", line, err)
+				}
+				break
+			}
+		}
+		if !found {
+			t.Errorf("unknown MCP example: %s", line)
+		}
+	}
+	for name, minimum := range map[string]int{"backscroll_search": 3, "backscroll_context": 2} {
+		if seen[name] < minimum {
+			t.Errorf("%s: got %d examples, want at least %d", name, seen[name], minimum)
+		}
+	}
+}
+
+func TestBackscrollSkillAllowsHostToolSelectionAndPreservesRecallTriggers(t *testing.T) {
+	shimPath, shim := readTrackedSkillMarkdown(t, "internal/skillinstall/assets/SKILL.md")
+	for path, content := range map[string]string{shimPath: shim, "cmd/backscroll/backscroll_skill.md": embeddedBackscrollSkill} {
+		t.Run(path, func(t *testing.T) {
+			_, rest, _ := strings.Cut(content, "---\n")
+			frontmatter, _, ok := strings.Cut(rest, "\n---\n")
+			if !ok || strings.Contains(frontmatter, "allowed-tools") {
+				t.Fatal("skill frontmatter must not narrow the host's tool permissions")
+			}
+			for _, trigger := range []string{
+				"feature, bug, test, refactor, or decision", "sesiones anteriores", "ya lo hicimos", "qué decidimos",
+				"Claude Code", "Pi", "OMP", "OpenCode", "Codex CLI", "Antigravity (agy)",
+			} {
+				if !strings.Contains(frontmatter, trigger) {
+					t.Errorf("discovery description missing %q", trigger)
+				}
+			}
+			for _, rule := range []string{
+				"Prefer Backscroll MCP tools when", "MCP is unavailable", "all_projects: true", `content_type: "tool"`,
+				"`uuid`", "`source_path`", "`ordinal`",
+			} {
+				if !strings.Contains(content, rule) {
+					t.Errorf("missing dual-path retrieval guidance %q", rule)
+				}
+			}
+		})
 	}
 }
 

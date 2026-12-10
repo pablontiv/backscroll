@@ -20,13 +20,8 @@ func TestDiscoveryShimDelegatesToSkillCommand(t *testing.T) {
 			t.Errorf("discovery shim missing %q", want)
 		}
 	}
-	if len(shim) > 1000 {
-		t.Fatalf("discovery shim is %d bytes; want a minimal shim", len(shim))
-	}
-	for _, coupledProduct := range []string{"Claude", "Codex", "OpenCode"} {
-		if strings.Contains(content, coupledProduct) {
-			t.Errorf("discovery shim is coupled to external product %q", coupledProduct)
-		}
+	if len(shim) > 1500 {
+		t.Fatalf("discovery shim is %d bytes; want a compact shim", len(shim))
 	}
 }
 
