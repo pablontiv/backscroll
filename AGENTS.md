@@ -33,7 +33,7 @@ Run a single test: `go test -run TestName ./internal/...`
 
 **Pre-push gate**: the pre-push hook validates that Module Layout and Package Layout sections in AGENTS.md are up to date whenever a Go package is added or deleted. When deleting a package, remove its entries from the "Implemented:" list, the `internal/` tree in Module Layout, and the Package Layout table before committing, or the push will be rejected. The hook also runs `just ci` when any `*.go` file changes — push is blocked if tests fail, aggregate coverage falls below 85%, or the targeted race set fails. Test-only changes (`*_test.go`) are exempt from the docs-update requirement.
 
-**Coverage**: the merge-blocking gate is **aggregate** statement coverage ≥85%, checked by crossbeam `go-ci`'s light profile and the local pre-push hook via `just ci`. The race detector separately runs concurrency-focused command and storage tests plus the complete `internal/autoupdate` and `internal/startuplock` suites; the plain coverage job runs every package and behavior assertion. Per-package floors in `.coverage-floors.toml` remain advisory through `just coverage-check`; individual packages may dip below 85% as long as the aggregate passes. Backscroll conforms to [coverage-spec v1.0](https://github.com/pablontiv/picokit/blob/main/docs/coverage-spec.md).
+**Coverage**: the merge-blocking gate is **aggregate** statement coverage ≥85%, checked by crossbeam `go-ci`'s light profile and the local pre-push hook via `just ci`, which compares statement counts directly with `awk`. The race detector separately runs concurrency-focused command and storage tests plus the complete `internal/autoupdate` and `internal/startuplock` suites; the plain coverage job runs every package and behavior assertion. Per-package floors in `.coverage-floors.toml` remain advisory through `just coverage-check`; individual packages may dip below 85% as long as the aggregate passes. Backscroll conforms to [coverage-spec v1.0](https://github.com/pablontiv/picokit/blob/main/docs/coverage-spec.md).
 
 Tests use stdlib `testing` + subprocess or direct `run()` invocation. Unit tests are co-located in each package. Integration tests in `cmd/backscroll/main_test.go` invoke `run()` directly; native OMP startup and consumer coverage lives in `cmd/backscroll/omp_e2e_test.go` and `cmd/backscroll/omp_startup_failure_test.go`. Process-level command tests reuse one lazily built package binary and give every invocation isolated HOME/config/database paths. Tests that use `t.Setenv` or process-global state remain serial; tests with isolated fixtures call `t.Parallel()`.
 
@@ -222,7 +222,7 @@ Breaking changes use `!` suffix (e.g., `feat!:`) for major version bumps.
 
 Releases are fully automated via CI. On every push to `main`, CI analyzes conventional commits since the last tag, calculates the next semver version, claims it via atomic `git push origin <tag>`, injects the version into binaries at build time via `-ldflags "-X main.version={{.Version}}"`, builds multi-platform binaries via goreleaser, and creates a GitHub Release.
 
-No manual release steps are needed — just push to `main` with conventional commit messages. Tags follow `v{VERSION}` format.
+Squash-merge pull requests into `main` using conventional commit messages. CI handles the release and tags it as `v{VERSION}`.
 
 ## CI/CD
 
@@ -234,6 +234,12 @@ Reusable jobs stay on [pablontiv/crossbeam](https://github.com/pablontiv/crossbe
 |---|---|
 | `ci.yml` | `go-ci.yml`, `gitleaks.yml`, `go-release.yml` |
 | `codeql.yml` | `codeql.yml` |
+
+## Dagu Delivery
+
+The repository-owned delivery workflow is [`.dagu/backscroll.yaml`](.dagu/backscroll.yaml). It selects eligible GitHub Planning issues, pins the base in a disposable standalone checkout, and runs implementation and independent QA with separate Pi sessions. State and sessions live under `/home/shared/harness/.backscroll-delivery`.
+
+Run `.dagu/gate.sh` from the repository root for local validation, or select `code` or `dagu` to run one portion. The code gate requires a C compiler on PATH (or configured through `CC`) for the race detector. It runs `just check`, `just ci`, and an isolated smoke test of the compiled PR binary in `sbx agent-exp`. QA exercises the staged binary against the issue's acceptance criteria in `sbx agent-ro`, using a temporary home, config, and database. The delivery workflow validates all visible GitHub checks for the reviewed SHA and explicitly squash-merges a passing PR against `main`.
 
 ## Config Resolution Order
 

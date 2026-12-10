@@ -6,7 +6,7 @@ default: check test
 
 # Run fmt + vet + staticcheck
 check:
-    gofmt -l . | grep -q . && { echo "gofmt: unformatted files"; exit 1; } || true
+    unformatted="$(gofmt -l .)" && if [[ -n "$unformatted" ]]; then printf "gofmt: unformatted files\n%s\n" "$unformatted"; exit 1; fi
     go vet ./...
 
 # Format code
@@ -74,6 +74,6 @@ ci:
     test_root="$(mktemp -d)" && trap 'rm -rf "$test_root"' EXIT && \
     module_cache="$(go env GOMODCACHE)" && build_cache="$(go env GOCACHE)" && \
     mkdir -p "$test_root/home" "$test_root/config" && \
-    HOME="$test_root/home" BACKSCROLL_CONFIG_DIR="$test_root/config" GOMODCACHE="$module_cache" GOCACHE="$build_cache" go test -count=1 ./... -coverprofile=coverage.out && \
-    go tool cover -func=coverage.out | grep total | awk '{print substr($3, 1, length($3)-1)}' | { read cov; echo "Coverage: ${cov}%"; if (( $(echo "$cov < 85" | bc -l) )); then echo "Coverage ${cov}% below 85%"; exit 1; fi; } && \
-    HOME="$test_root/home" BACKSCROLL_CONFIG_DIR="$test_root/config" GOMODCACHE="$module_cache" GOCACHE="$build_cache" just race
+    HOME="$test_root/home" BACKSCROLL_CONFIG_DIR="$test_root/config" BACKSCROLL_DATABASE_PATH="$test_root/backscroll.db" GOMODCACHE="$module_cache" GOCACHE="$build_cache" go test -count=1 ./... -coverprofile="$test_root/coverage.out" && \
+    awk 'NR > 1 { total += $2; if ($3 > 0) covered += $2 } END { if (!total) exit 1; printf "Coverage: %.1f%%\n", 100 * covered / total; if (100 * covered < 85 * total) { print "Coverage below 85%"; exit 1 } }' "$test_root/coverage.out" && \
+    HOME="$test_root/home" BACKSCROLL_CONFIG_DIR="$test_root/config" BACKSCROLL_DATABASE_PATH="$test_root/backscroll.db" GOMODCACHE="$module_cache" GOCACHE="$build_cache" just race

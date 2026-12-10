@@ -1,0 +1,332 @@
+description: Deliver eligible backscroll issues through a standalone checkout, QA, and protected PR landing
+type: graph
+labels: [backscroll]
+hist_retention_runs: 50
+shell: bash
+artifacts: {enabled: true}
+
+params:
+  - ISSUE: ""
+  - MAX_ATTEMPTS: "3"
+
+env:
+  - REPO_ROOT: /home/shared/harness/backscroll
+  - GH_REPO: pablontiv/backscroll
+  - BASE: main
+  - STATE_DIR: /home/shared/harness/.backscroll-delivery
+  - RUN_STATE: ${env.STATE_DIR}/runs/${context.run.id}
+  - SESSIONS: ${env.STATE_DIR}/pi/${context.run.id}
+  - ARTIFACTS: ${context.paths.artifacts_dir}
+  - IMPL_MODEL: openai-codex/gpt-6.2-sol
+  - QA_MODEL: anthropic/claude-opus-5-5
+  - PATH: /home/pones/bin:/home/pones/.local/bin:/run/current-system/sw/bin:/home/pones/.local/opt/dagu:/nix/store/ifybrwbk9v444cbc1nw2w40l7dfkxpjd-gcc-wrapper-16.2.0/bin:/usr/local/bin:/usr/bin:/bin
+
+steps:
+  - id: prune_state
+    env:
+      - DAG_NAME: ${context.dag.name}
+      - RUN_ID: ${context.run.id}
+    run: |
+      if ! bash "$REPO_ROOT/.dagu/prune-state.sh" "$STATE_DIR" "$DAG_NAME" "$RUN_ID"; then
+        echo 'WARNING: Delivery state retention could not finish; continuing delivery.' >&2
+      fi
+
+  - id: select_issue
+    depends: [prune_state]
+    retry_policy: &network_retry {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30}
+    env:
+      - REQUESTED_ISSUE: ${params.ISSUE}
+    run: bash "$REPO_ROOT/.dagu/delivery.sh" select
+    output:
+      number: {from: stdout, decode: json, select: .number}
+      title: {from: stdout, decode: json, select: .title}
+      body: {from: stdout, decode: json, select: .body}
+      url: {from: stdout, decode: json, select: .url}
+      comments: {from: stdout, decode: json, select: .comments}
+
+  - id: reserve
+    depends: [select_issue]
+    preconditions: &issue_selected
+      - condition: ${select_issue.output.number}
+        expected: 're:^[1-9][0-9]*$'
+    env:
+      - ISSUE_NUM: ${select_issue.output.number}
+      - RUN_ID: ${context.run.id}
+      - MAX_ATTEMPTS: ${params.MAX_ATTEMPTS}
+    outputs:
+      - name: path
+      - name: branch
+      - name: max_attempts
+    run: bash "$REPO_ROOT/.dagu/delivery.sh" reserve
+
+  - id: fetch_base
+    depends: [reserve]
+    preconditions: *issue_selected
+    retry_policy: *network_retry
+    env:
+      - WORKTREE: ${steps.reserve.outputs.path}
+      - WORKTREE_BRANCH: ${steps.reserve.outputs.branch}
+    outputs:
+      - name: base_commit
+    run: bash "$REPO_ROOT/.dagu/delivery.sh" fetch
+
+  - id: prepare_worktree
+    depends: [fetch_base]
+    preconditions: *issue_selected
+    env:
+      - WORKTREE: ${steps.reserve.outputs.path}
+      - WORKTREE_BRANCH: ${steps.reserve.outputs.branch}
+      - BASE_COMMIT: ${steps.fetch_base.outputs.base_commit}
+    run: bash "$REPO_ROOT/.dagu/delivery.sh" prepare
+
+  - id: freeze_dagu
+    depends: [prepare_worktree]
+    preconditions: *issue_selected
+    env:
+      - WORKTREE: ${steps.reserve.outputs.path}
+    run: |
+      set -euo pipefail
+      source_dir="$WORKTREE/.dagu"
+      mkdir -p "$RUN_STATE/dagu"
+      cp -r -- "$source_dir/bin" "$source_dir/roles" "$source_dir/"*.sh "$RUN_STATE/dagu/"
+
+  - id: render_issue
+    depends: [prepare_worktree]
+    preconditions: *issue_selected
+    action: template.render
+    with:
+      data:
+        number: ${select_issue.output.number}
+        title: ${select_issue.output.title}
+        body: ${select_issue.output.body}
+        comments: ${select_issue.output.comments}
+        url: ${select_issue.output.url}
+        repo: ${env.GH_REPO}
+        base: ${env.BASE}
+      template: |
+        GitHub issue #{{ .number }} for {{ .repo }} against origin/{{ .base }}.
+
+        {{ .title }}
+        {{ .url }}
+
+        {{ .body }}
+        {{- if .comments }}
+
+        Comments
+        {{ .comments }}
+        {{- end }}
+    stdout: {artifact: issue.txt}
+
+  - id: implement
+    depends: [render_issue, freeze_dagu]
+    preconditions: *issue_selected
+    output: IMPLEMENT_RUN
+    action: dag.run
+    working_dir: ${steps.reserve.outputs.path}
+    with:
+      dag: backscroll-attempt
+      params:
+        GH_REPO: ${env.GH_REPO}
+        ISSUE_NUM: ${select_issue.output.number}
+        ISSUE_TITLE: ${select_issue.output.title}
+        BASE: ${env.BASE}
+        WORKTREE: ${steps.reserve.outputs.path}
+        RUN_STATE: ${env.RUN_STATE}
+        DAGU_DIR: ${env.RUN_STATE}/dagu
+        SESSIONS: ${env.SESSIONS}
+        ARTIFACTS: ${env.ARTIFACTS}
+        MAX_ATTEMPTS: ${steps.reserve.outputs.max_attempts}
+        IMPL_MODEL: ${env.IMPL_MODEL}
+        QA_MODEL: ${env.QA_MODEL}
+        PATH: ${env.PATH}
+        WORKTREE_BRANCH: ${steps.reserve.outputs.branch}
+    repeat_policy:
+      repeat: while
+      limit: ${params.MAX_ATTEMPTS}
+      interval_sec: 1
+      condition: ${IMPLEMENT_RUN.outputValues.outcome}
+      expected: retry
+
+  - id: escalate
+    depends: [implement]
+    preconditions:
+      - condition: "${implement.outputs.outcome}"
+        expected: exhausted
+    retry_policy: *network_retry
+    env:
+      - ISSUE_NUM: ${select_issue.output.number}
+      - RUN_ID: ${context.run.id}
+    run: bash "$RUN_STATE/dagu/delivery.sh" escalate
+
+handler_on:
+  success:
+    action: dag.enqueue
+    with:
+      dag: dispatch
+      params:
+        TRIGGER_DAG: "${context.dag.name}"
+
+  failure:
+    id: report_failure
+    retry_policy: *network_retry
+    env:
+      - ISSUE_NUM: ${select_issue.output.number}
+      - REQUESTED_ISSUE: ${params.ISSUE}
+      - RUN_ID: ${context.run.id}
+      - FAILED_STEPS: |
+          select_issue:${select_issue.exit_code} reserve:${reserve.exit_code} fetch_base:${fetch_base.exit_code}
+          prepare_worktree:${prepare_worktree.exit_code} freeze_dagu:${freeze_dagu.exit_code} render_issue:${render_issue.exit_code}
+          implement:${implement.exit_code} escalate:${escalate.exit_code}
+    run: |
+      delivery="$RUN_STATE/dagu/delivery.sh"
+      if [[ ! -f "$delivery" ]]; then
+        delivery="$REPO_ROOT/.dagu/delivery.sh"
+      fi
+      bash "$delivery" infrastructure
+
+  exit:
+    id: remove_worktree
+    env:
+      - RUN_ID: ${context.run.id}
+    run: bash "$REPO_ROOT/.dagu/delivery.sh" cleanup
+---
+name: backscroll-attempt
+type: graph
+labels: [backscroll]
+hist_retention_runs: 50
+shell: bash
+working_dir: ${params.WORKTREE}
+harness:
+  provider: pi
+  # Keep tool calls directly auditable; dynamic codemode arguments are not.
+  exclude_tools: codemode
+artifacts: {enabled: true}
+
+params:
+  - GH_REPO: ""
+  - ISSUE_NUM: ""
+  - ISSUE_TITLE: ""
+  - BASE: main
+  - WORKTREE: ""
+  - RUN_STATE: ""
+  - DAGU_DIR: ""
+  - SESSIONS: ""
+  - ARTIFACTS: ""
+  - MAX_ATTEMPTS: "3"
+  - IMPL_MODEL: ""
+  - QA_MODEL: ""
+  - PATH: ""
+  - WORKTREE_BRANCH: ""
+
+env:
+  - ATTEMPT_DIR: ${params.RUN_STATE}/attempts/${context.run.id}
+
+steps:
+  - id: begin
+    run: bash "$DAGU_DIR/attempt.sh" begin
+    output:
+      implement: {from: stdout, decode: json, select: .implement}
+      validate: {from: stdout, decode: json, select: .validate}
+
+  - id: implement
+    continue_on: {skipped: true}
+    depends: [begin]
+    preconditions:
+      - condition: ${begin.output.implement}
+        expected: "true"
+    action: harness.run
+    env:
+      - PATH: ${params.DAGU_DIR}/bin:${params.PATH}
+      - BACKSCROLL_PI_PROFILE: agent-dev
+    with:
+      prompt: |
+        Read ${params.SESSIONS}/implement/implementation.md for the issue, attempt budget,
+        and any diagnostics from previous attempts. Implement the issue and
+        commit the candidate in the current worktree.
+      model: ${params.IMPL_MODEL}
+      append_system_prompt: ${params.SESSIONS}/implement/role.md
+      session_dir: ${params.SESSIONS}/implement
+      no_session: false
+
+  - id: fetch_integration
+    continue_on: {skipped: true}
+    depends: [implement]
+    preconditions:
+      - condition: ${begin.output.validate}
+        expected: "true"
+    retry_policy: {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30}
+    run: git fetch origin "refs/heads/$BASE:refs/remotes/origin/$BASE"
+
+  - id: inspect_diff
+    continue_on: {skipped: true}
+    depends: [fetch_integration]
+    preconditions:
+      - condition: ${begin.output.validate}
+        expected: "true"
+    run: bash "$DAGU_DIR/attempt.sh" inspect
+    output:
+      valid: {from: stdout, decode: json, select: .valid}
+      touches_dagu: {from: stdout, decode: json, select: .touches_dagu}
+      touches_code: {from: stdout, decode: json, select: .touches_code}
+
+  - id: gate
+    continue_on: {skipped: true}
+    depends: [inspect_diff]
+    preconditions:
+      - condition: ${inspect_diff.output.valid}
+        expected: "true"
+    env:
+      - TOUCHES_CODE: ${inspect_diff.output.touches_code}
+      - TOUCHES_DAGU: ${inspect_diff.output.touches_dagu}
+    run: bash "$DAGU_DIR/attempt.sh" gate
+    output:
+      passed: {from: stdout, decode: json, select: .passed}
+
+  - id: qa
+    continue_on: {skipped: true}
+    depends: [gate]
+    preconditions:
+      - condition: ${gate.output.passed}
+        expected: "true"
+    action: harness.run
+    env:
+      - PATH: ${params.DAGU_DIR}/bin:${params.PATH}
+      - BACKSCROLL_PI_PROFILE: agent-ro
+    with:
+      prompt: |
+        Review the issue, gate results, and diff in ${params.SESSIONS}/qa/issue.txt,
+        ${params.SESSIONS}/qa/gate.log, and ${params.SESSIONS}/qa/diff.md.
+        Run the staged binary at ${params.SESSIONS}/qa/backscroll against the acceptance criteria.
+        Follow role.md for isolated test setup and evidence.
+      model: ${params.QA_MODEL}
+      tools: read,grep,find,ls,bash
+      append_system_prompt: ${params.SESSIONS}/qa/role.md
+      session_dir: ${params.SESSIONS}/qa
+      no_session: false
+    stdout: {artifact: qa.log}
+
+  - id: verify_qa
+    continue_on: {skipped: true}
+    depends: [qa]
+    env:
+      - QA_STDOUT: ${context.paths.artifacts_dir}/qa.log
+    run: bash "$DAGU_DIR/attempt.sh" verify
+    output:
+      passed: {from: stdout, decode: json, select: .passed}
+
+  - id: deliver
+    continue_on: {skipped: true}
+    depends: [verify_qa]
+    preconditions:
+      - condition: ${verify_qa.output.passed}
+        expected: "true"
+    retry_policy: {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [75]}
+    run: bash "$DAGU_DIR/attempt.sh" deliver
+
+  - id: finish
+    depends: [deliver]
+    run: bash "$DAGU_DIR/attempt.sh" finish
+    stdout:
+      outputs:
+        fields:
+          outcome: {decode: json, select: .outcome}
