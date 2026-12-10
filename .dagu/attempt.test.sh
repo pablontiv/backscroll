@@ -3,7 +3,7 @@ set -euo pipefail
 
 script="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/attempt.sh"
 tmp="$(mktemp -d)"
-trap 'rm -rf -- "$tmp"' EXIT
+trap 'chmod -R u+rwX -- "$tmp" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 XDG_CONFIG_HOME="$tmp/xdg"
 export WORKTREE_BRANCH=backscroll/test BASE=main GH_REPO=pablontiv/backscroll ISSUE_NUM=16 ISSUE_TITLE=fixture
 export RUN_STATE="$tmp/state" ARTIFACTS="$tmp/artifacts" MAX_ATTEMPTS=3
@@ -213,7 +213,7 @@ echo 'experiment stderr' >&2
 EXPERIMENT
 
 export EXPERIMENT_IDLE_SECONDS=2
-for scenario in pass progress idle closed repair missing empty syntax shebang helper bad_verdict unresolved missing_verdict infrastructure; do
+for scenario in pass readonly_pass readonly_fail progress idle closed repair missing empty syntax shebang helper bad_verdict unresolved missing_verdict infrastructure; do
   export EXPERIMENT_CASE="$scenario" ATTEMPT_DIR="$tmp/experiment-$scenario" SESSIONS="$tmp/sessions-$scenario"
   printf '0\n' >"$RUN_STATE/count"
   bash "$script" begin | jq -e '.implement == true'
@@ -225,6 +225,17 @@ for scenario in pass progress idle closed repair missing empty syntax shebang he
     *)
       cp "$tmp/experiment.sh" "$SESSIONS/experiment/experiment.sh"
       case "$scenario" in
+        readonly_pass|readonly_fail)
+          cat >>"$harness" <<'EXPERIMENT'
+skill_dir="$EXPERIMENT_DIR/home/skill"
+mkdir "$skill_dir"
+printf 'installed skill\n' >"$skill_dir/SKILL.md"
+chmod 444 "$skill_dir/SKILL.md"
+chmod 555 "$skill_dir"
+if [[ "$EXPERIMENT_CASE" == readonly_fail ]]; then exit 3; fi
+exit 0
+EXPERIMENT
+          ;;
         progress)
           # No newlines during progress, and elapsed time exceeds the window.
           cat >>"$SESSIONS/experiment/experiment.sh" <<'EXPERIMENT'
@@ -301,10 +312,19 @@ EXPERIMENT
     grep -Fq 'sandbox startup failed' "$live_log"
     continue
   fi
-  [[ "$rc" == 0 ]]
+  if [[ "$rc" != 0 ]]; then
+    printf 'Scenario %s: expected exit 0, got %s\n' "$scenario" "$rc" >&2
+    cat "$live_log" >&2
+    exit 1
+  fi
+  if [[ "$scenario" == readonly_* && -n "$(ls -A -- "$SANDBOX_TMPDIR")" ]]; then
+    printf 'Scenario %s: sandbox scratch directory was not removed\n' "$scenario" >&2
+    cat "$live_log" >&2
+    exit 1
+  fi
   export EXPERIMENT_STATUS
   EXPERIMENT_STATUS="$(jq -er .status "$output")"
-  if [[ "$scenario" == pass || "$scenario" == progress ]]; then
+  if [[ "$scenario" == pass || "$scenario" == readonly_pass || "$scenario" == progress ]]; then
     [[ "$EXPERIMENT_STATUS" == passed ]]
     bash "$script" resolve_experiment | jq -e '.passed == true'
     cmp "$ARTIFACTS/experiment.log" "$live_log"
@@ -324,7 +344,7 @@ EXPERIMENT
     cmp "$initial/experiment.log" "$live_log"
     cmp "$initial/experiment.log" "$SESSIONS/experiment/experiment.log"
     case "$scenario" in
-      idle|closed|repair|unresolved|missing_verdict)
+      readonly_fail|idle|closed|repair|unresolved|missing_verdict)
         [[ "$EXPERIMENT_STATUS" == failed ]]
         cmp "$initial/experiment.sh" "$harness"
         grep -Fxq 'candidate binary executed' "$live_log"
@@ -341,6 +361,9 @@ EXPERIMENT
         ;;
     esac
     case "$scenario" in
+      readonly_fail)
+        grep -Fxq 'Experiment script exited 3.' "$live_log"
+        ;;
       idle|closed)
         printf 'CANDIDATE_FAILURE\nThe command stalled after printing its partial result.\n' >"$verdict"
         bash "$script" resolve_experiment | jq -e '.passed == false'
