@@ -1,4 +1,5 @@
 import { checked, EXIT, options, positive, repoSlug, requireThat, text } from './runtime.mjs';
+import { coolingDown } from './infra-cooldown.mjs';
 
 export const POLICY_VERSION = 1;
 const query = `query($owner: String!, $repo: String!, $endCursor: String) {
@@ -44,7 +45,7 @@ function complete(connection) {
   return nodes;
 }
 
-export function chooseIssue(pages, repo, mode, explicit) {
+export function chooseIssue(pages, repo, mode, explicit, cooldownState = undefined) {
   integrity(Array.isArray(pages) && pages.length > 0, 'missing pages');
   let total;
   const cursors = new Set();
@@ -85,7 +86,8 @@ export function chooseIssue(pages, repo, mode, explicit) {
   return validated.filter(({ labels, blockedBy, number, priority }) => blockedBy === 0 &&
     !labels.includes('blocked') && !labels.includes('deferred') && labels.includes('experiment') === experiment &&
     (!hold || priority === 'urgent') && (!explicit || String(number) === explicit))
-    .sort((a, b) => rank(a.priority) - rank(b.priority) || a.number - b.number)[0]?.number;
+    .sort((a, b) => rank(a.priority) - rank(b.priority) || a.number - b.number)
+    .find(({ number }) => experiment || !cooldownState || !coolingDown(cooldownState, number))?.number;
 }
 
 export function select(args) {
@@ -93,24 +95,25 @@ export function select(args) {
     process.stdout.write(`${POLICY_VERSION}\n`);
     return;
   }
-  const { values, positionals } = options(args, { mode: { type: 'string' }, repo: { type: 'string' } }, true);
+  const { values, positionals } = options(args, { mode: { type: 'string' }, repo: { type: 'string' },
+    'cooldown-state': { type: 'string' } }, true);
   const mode = values.mode ?? 'delivery';
   const repo = values.repo ?? process.env.GH_REPO;
   const [issue] = positionals;
   requireThat((mode === 'delivery' || mode === 'experiment') && typeof repo === 'string' && repoSlug.test(repo) &&
     positionals.length <= 1 && (!issue || positive.test(issue)),
   'select [--mode delivery|experiment] [--repo OWNER/REPO (or GH_REPO)] [ISSUE]');
-  const selected = findIssue(repo, mode, issue || undefined);
+  const selected = findIssue(repo, mode, issue || undefined, values['cooldown-state']);
   if (selected !== undefined) process.stdout.write(`${selected}\n`);
 }
 
-/** @param {string} repo @param {string} mode @param {string} [issue] */
-export function findIssue(repo, mode, issue) {
+/** @param {string} repo @param {string} mode @param {string} [issue] @param {string} [cooldownState] */
+export function findIssue(repo, mode, issue, cooldownState) {
   const [owner, name] = repo.split('/');
   const output = checked('gh', ['api', 'graphql', '--hostname', 'github.com', '--paginate', '--slurp',
     '-f', `owner=${owner}`, '-f', `repo=${name}`, '-f', `query=${query}`], EXIT.transient,
   { env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
   let pages;
   try { pages = JSON.parse(output); } catch { integrity(false, 'invalid JSON'); }
-  return chooseIssue(pages, repo, mode, issue);
+  return chooseIssue(pages, repo, mode, issue, cooldownState);
 }

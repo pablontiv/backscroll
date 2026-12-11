@@ -68,10 +68,13 @@ export function notify(args) {
         }
       }
     }
+    const provider = process.env.T3_NOTIFY_PROVIDER || 'claudeAgent';
+    const optionKey = provider === 'codex' ? 'reasoningEffort' : provider.startsWith('antigravity') ? 'thought_level' : 'effort';
+    const effort = process.env.T3_NOTIFY_EFFORT || process.env.T3_NOTIFY_THOUGHT_LEVEL || 'medium';
     const result = send(['thread', 'start', '--title', title,
-      '--provider', process.env.T3_NOTIFY_PROVIDER || 'antigravity-ops',
-      '--model', process.env.T3_NOTIFY_MODEL || 'gemini-4-neon',
-      '--option', `thought_level=${process.env.T3_NOTIFY_THOUGHT_LEVEL || 'medium'}`, project, '-'], message);
+      '--provider', provider,
+      '--model', process.env.T3_NOTIFY_MODEL || 'claude-opus-5-5',
+      '--option', process.env.T3_NOTIFY_OPTION || `${optionKey}=${effort}`, project, '-'], message);
     requireThat(result.status === 0, 'T3 thread start failed', EXIT.transient);
     if (state) {
       const id = finalLine(result.stdout.toString('utf8'));
