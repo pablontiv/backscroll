@@ -14,6 +14,7 @@ const branch = c => git(c.path, ['branch', '--show-current']).trim();
 const head = c => git(c.path, ['rev-parse', 'HEAD']).trim();
 const dirty = c => git(c.path, ['status', '--porcelain', '-z']).length > 0;
 const unchanged = (c, a) => !dirty(c) && head(c) === a.candidate && branch(c) === c.branch;
+const verdictCount = response => (response.match(/^[ \t]*VERDICT:/gim) ?? []).length;
 
 export function readBlock(c, step, artifact) {
   const status = recordHarnessBlock({ state: c.config.state, runState: c.runState, runId: c.runId,
@@ -51,9 +52,9 @@ function advance(c, id) {
   let a = readJson(path);
   const save = () => writeJson(path, a);
   const progress = (phase, output = {}) => { a.phase = phase; save(); emit(output); };
-  function reject(stage, detail, blocked = false) {
-    put('diagnostics', detail.slice(-45000));
-    a.rejection = { stage, blocked };
+  function reject(stage, summary, detail = '', blocked = false) {
+    put('diagnostics', (detail ? `${summary}\n${detail}` : summary).slice(-45000));
+    a.rejection = { stage, blocked, summary };
     progress('rejected', { passed: false, validate: false, valid: false, author_experiment: false, repair: false, stage });
     return EXIT.reject;
   }
@@ -101,8 +102,8 @@ function advance(c, id) {
     a = { phase: 'begun', begin };
     if (!begin.validate) {
       a.phase = 'rejected';
-      a.rejection = { stage: 'budget', blocked: false };
-      put('diagnostics', ledger.diagnostics ?? 'No implementation attempts remain.');
+      a.rejection = { stage: 'budget', blocked: false, summary: ledger.summary ?? 'No implementation attempts remain.' };
+      put('diagnostics', ledger.diagnostics ?? a.rejection.summary);
     }
     save();
     writeJson(ledgerFile, { ...ledger, active: id, result: undefined });
@@ -119,7 +120,8 @@ function advance(c, id) {
       rmSync(join(c.runState, 'reusable-experiment.sh'), { force: true });
       if (a.phase === 'landed') for (const file of ['prior-experiment.sh', 'prior-experiment.log']) rmSync(join(c.runState, file), { force: true });
     }
-    writeJson(ledgerFile, { active: id, count, result, revalidate: a.phase === 'base_moved', diagnostics: a.rejection ? read('diagnostics') : undefined });
+    writeJson(ledgerFile, { active: id, count, result, revalidate: a.phase === 'base_moved',
+      summary: a.rejection?.summary, diagnostics: a.rejection ? read('diagnostics') : undefined });
     return emit(result);
   }
   requireThat(!ledger.result, 'Attempt has already finished');
@@ -129,26 +131,26 @@ function advance(c, id) {
       if (a.begin.implement) {
         readArtifact();
         const block = readBlock(c, 'implement', artifact);
-        if (block) return reject('harness_blocked', block.summary, true);
+        if (block) return reject('harness_blocked', block.summary, '', true);
       }
       return progress('impl_verified', { validate: true });
     }
     case 'inspect': {
       requirePhase(a, 'impl_verified');
       requireThat(branch(c) === c.branch, 'Agent left the reserved branch', EXIT.unavailable);
-      if (dirty(c)) return reject('inspect', `Commit the intended changes.\n${git(c.path, ['status', '--porcelain'])}`);
+      if (dirty(c)) return reject('inspect', 'The candidate has uncommitted changes.', git(c.path, ['status', '--porcelain']));
       const ref = `refs/remotes/origin/${c.config.base}`;
       git(c.path, ['fetch', '--no-tags', 'origin', `+refs/heads/${c.config.base}:${ref}`], EXIT.transient);
       a.base = git(c.path, ['rev-parse', '--verify', `${ref}^{commit}`]).trim();
       const ancestor = gitRun(c.path, ['merge-base', '--is-ancestor', a.base, 'HEAD']).status;
       requireThat([0, 1].includes(ancestor), 'Could not check candidate ancestry', EXIT.unavailable);
       if (ancestor === 1) {
-        const rebase = gitRun(c.path, ['rebase', a.base], { stdio: ['ignore', 'pipe', 'pipe'] });
+        const rebase = gitRun(c.path, ['-c', 'rebase.updateRefs=false', 'rebase', a.base], { stdio: ['ignore', 'pipe', 'pipe'] });
         append('gate.log', Buffer.concat([rebase.stdout, rebase.stderr]));
         if (rebase.status !== 0) {
           requireThat(git(c.path, ['ls-files', '--unmerged', '-z']), 'git rebase failed without a candidate conflict', EXIT.unavailable);
           git(c.path, ['rebase', '--abort']);
-          return reject('rebase', `Rebase conflict. Rebase onto origin/${c.config.base}, resolve the conflicts and commit.\n${read('gate.log')}`);
+          return reject('rebase', `Rebase conflict. Rebase onto origin/${c.config.base}, resolve the conflicts and commit.`, read('gate.log'));
         }
       }
       a.candidate = head(c);
@@ -165,7 +167,8 @@ function advance(c, id) {
     case 'install': {
       requirePhase(a, 'inspected');
       const result = call('install', 'gate.log');
-      return result.status === EXIT.reject ? reject('install', read('gate.log')) : progress('installed', { passed: true });
+      return result.status === EXIT.reject ? reject('install', 'Dependency installation rejected the candidate.', read('gate.log')) :
+        progress('installed', { passed: true });
     }
     case 'gate': {
       requirePhase(a, 'installed');
@@ -173,12 +176,16 @@ function advance(c, id) {
       let daguFailed = false;
       if (a.diff.touches_code) codeFailed = call('gate-code', 'gate.log').status !== 0;
       if (a.diff.touches_dagu) {
-        const result = run(process.execPath, [cli, 'dagu-gate', '--repo', c.path, '--version', c.config.env.KIT_VERSION], { stdio: ['ignore', 'pipe', 'pipe'] });
+        const result = run(process.execPath, [cli, 'dagu-gate', '--repo', c.path], { stdio: ['ignore', 'pipe', 'pipe'] });
         append('gate.log', Buffer.concat([result.stdout, result.stderr]));
         requireThat(result.status === 0 || result.status === EXIT.reject, 'Dagu gate could not run', result.status);
         daguFailed = result.status !== 0;
       }
-      if (codeFailed || daguFailed || !unchanged(c, a)) return reject('gate', `Gate failed or changed the validated checkout.\n${read('gate.log')}`);
+      if (codeFailed || daguFailed) {
+        const gates = codeFailed && daguFailed ? 'Code and Dagu gates' : codeFailed ? 'Code gate' : 'Dagu gate';
+        return reject('gate', `${gates} rejected the candidate.`, read('gate.log'));
+      }
+      if (!unchanged(c, a)) return reject('gate', 'Gate changed the validated checkout.', read('gate.log'));
       const authorDir = c.config.inline ? stageHandoff(c, 'experiment_author', 'experiment',
         'Prepare the inline experiment evidence as instructed by the lane. Report unavailable prerequisites with a structured BLOCKED verdict.', {
           'issue.json': readFile(join(c.runState, 'issue.json')), 'gate.log': read('gate.log'), 'diff.md': read('diff.md'),
@@ -201,13 +208,13 @@ function advance(c, id) {
         if (artifact) {
           readArtifact();
           const block = readBlock(c, retry ? 'experiment_repair' : 'experiment_author', artifact);
-          if (block) return reject('harness_blocked', block.summary, true);
+          if (block) return reject('harness_blocked', block.summary, '', true);
         }
         const result = call('experiment', 'experiment.log', experimentEnv);
         if (!unchanged(c, a)) return reject('experiment', 'Experiment changed the validated checkout.');
         if (result.status === EXIT.reject) {
           if (c.config.repair && !retry) return progress('experiment_repair', { passed: false, repair: true });
-          return reject('experiment', read('experiment.log'));
+          return reject('experiment', 'The sandbox experiment rejected the candidate.', read('experiment.log'));
         }
       }
       return stageQa();
@@ -216,13 +223,17 @@ function advance(c, id) {
       requirePhase(a, 'experiment_checked');
       const response = readArtifact();
       put('qa.log', response);
+      const invalid = 'QA must return exactly one final verdict line (VERDICT: PASS or VERDICT: FAIL).';
       const block = readBlock(c, 'qa', artifact);
-      if (block) return reject('harness_blocked', block.summary, true);
+      if (block) return reject('harness_blocked', block.summary, '', true);
+      if (verdictCount(response) !== 1) return reject('verify-qa', invalid, response);
       const verdict = finalLine(response);
+      if (verdict !== 'VERDICT: PASS' && verdict !== 'VERDICT: FAIL') return reject('verify-qa', invalid, response);
       const result = call('qa-verify', 'qa.log', { QA_VERDICT: verdict });
-      if (result.status === EXIT.reject || !unchanged(c, a) || (verdict !== 'VERDICT: PASS' && finalLine(result.output) !== 'VERDICT: PASS')) {
-        return reject('verify-qa', `QA did not approve the unchanged candidate.\n${read('qa.log')}`);
-      }
+      if (!unchanged(c, a)) return reject('verify-qa', 'The candidate changed during QA verification.', read('qa.log'));
+      if (result.status === EXIT.reject) return reject('verify-qa', `QA verification hook vetoed the candidate (${verdict}).`, read('qa.log'));
+      const override = finalLine(result.output) === 'VERDICT: PASS' && verdictCount(result.output) === 1;
+      if (verdict === 'VERDICT: FAIL' && !override) return reject('verify-qa', 'QA rejected the candidate (VERDICT: FAIL).', read('qa.log'));
       return progress('qa_verified', { passed: true });
     }
     case 'deliver': {
@@ -244,7 +255,7 @@ function advance(c, id) {
       } catch (error) {
         append('ci.log', `\n${error.message}\n`);
         if (error instanceof KitError) {
-          if (error.status === EXIT.reject) return reject('deliver', read('ci.log'));
+          if (error.status === EXIT.reject) return reject('deliver', error.message, read('ci.log'));
           if (error.status === EXIT.baseMoved) { progress('base_moved', { base_moved: true }); return EXIT.baseMoved; }
           if (error.status === EXIT.deadline) ciDeadline(c);
         }

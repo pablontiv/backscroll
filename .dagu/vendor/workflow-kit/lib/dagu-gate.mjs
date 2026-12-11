@@ -3,13 +3,25 @@ import { directory, EXIT, options, pin, requireThat, run } from './runtime.mjs';
 
 // This function runs as an inline module so the trusted launcher need not be
 // mounted inside the candidate sandbox. Do not import code from the candidate.
-async function isolatedGate(expected) {
+async function isolatedGate(pinPattern) {
   const { spawnSync } = await import('node:child_process');
   const fs = await import('node:fs');
-  const { join } = await import('node:path');
+  const { delimiter, join, resolve } = await import('node:path');
+  const originalHome = process.env.HOME;
+  let path = process.env.PATH;
+  if (originalHome) {
+    const daguDir = resolve(originalHome, '.local/opt/dagu');
+    const dagu = join(daguDir, 'dagu');
+    try {
+      if (fs.statSync(dagu).isFile()) {
+        fs.accessSync(dagu, fs.constants.X_OK);
+        path = path === undefined ? daguDir : `${daguDir}${delimiter}${path}`;
+      }
+    } catch { /* Keep using the inherited PATH. */ }
+  }
   const home = fs.mkdtempSync('/tmp/workflow-kit-dagu-');
   // Do not inherit Dagu context, config, XDG paths or live service credentials.
-  const env = { PATH: process.env.PATH, HOME: home, TMPDIR: home, DAGU_HOME: join(home, 'dagu'), GIT_CONFIG_GLOBAL: '/dev/null' };
+  const env = { PATH: path, HOME: home, TMPDIR: home, DAGU_HOME: join(home, 'dagu'), GIT_CONFIG_GLOBAL: '/dev/null' };
   function fail(message, status = 10) {
     throw Object.assign(new Error(message), { status });
   }
@@ -39,7 +51,16 @@ async function isolatedGate(expected) {
     const files = walk(vendor);
     const version = `${vendor}/VERSION`;
     const manifest = `${vendor}/SHA256SUMS`;
-    if (!files.includes(version) || fs.readFileSync(version, 'utf8') !== `${expected}\n`) fail('Unexpected workflow-kit VERSION');
+    const lane = '.dagu/lane.env';
+    if (!fs.lstatSync(lane, { throwIfNoEntry: false })?.isFile()) fail('Missing or symlinked .dagu/lane.env');
+    // Read KIT_VERSION exactly as .dagu/gate.sh does: one raw, unquoted line.
+    const pins = fs.readFileSync(lane, 'utf8').split('\n').filter(line => line.startsWith('KIT_VERSION='));
+    if (pins.length !== 1) fail('.dagu/lane.env must set KIT_VERSION exactly once');
+    const KIT_VERSION = pins[0].slice('KIT_VERSION='.length);
+    if (!new RegExp(pinPattern).test(KIT_VERSION ?? '')) fail('Invalid KIT_VERSION in .dagu/lane.env');
+    if (!files.includes(version) || fs.readFileSync(version, 'utf8') !== `${KIT_VERSION}\n`) {
+      fail('workflow-kit VERSION does not match .dagu/lane.env KIT_VERSION');
+    }
     if (!files.includes(manifest)) fail('Missing workflow-kit SHA256SUMS');
     const entries = fs.readFileSync(manifest, 'utf8').trimEnd().split('\n').map(line => {
       const match = /^[a-f0-9]{64}  (\.dagu\/vendor\/workflow-kit\/[A-Za-z0-9_./-]+)$/.exec(line);
@@ -81,12 +102,12 @@ async function isolatedGate(expected) {
 export function daguGate(args) {
   const { values } = options(args, { repo: { type: 'string' }, version: { type: 'string' } });
   const root = resolve(values.repo ?? process.cwd());
-  const version = values.version ?? process.env.A4S_WORKFLOW_KIT_VERSION;
-  requireThat(typeof version === 'string' && pin.test(version),
-    'dagu-gate [--repo DIR] --version a4s@SHA (or A4S_WORKFLOW_KIT_VERSION)');
+  // Older lane wrappers still pass their frozen pin. The candidate owns the
+  // version being checked, including when the candidate updates the kit.
+  requireThat(values.version === undefined || pin.test(values.version), 'dagu-gate [--repo DIR] [--version a4s@SHA]');
   directory(root);
   const source = `await (${isolatedGate.toString()})(process.argv[1]);`;
-  const { status } = run('sbx', ['agent-exp', '--', 'node', '--input-type=module', '-e', source, version], {
+  const { status } = run('sbx', ['agent-exp', '--', 'node', '--input-type=module', '-e', source, pin.source], {
     cwd: root, stdio: ['ignore', 'inherit', 'inherit'], env: { PATH: process.env.PATH, HOME: process.env.HOME },
   });
   return status === EXIT.pass || status === EXIT.reject ? status : EXIT.unavailable;

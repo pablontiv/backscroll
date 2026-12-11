@@ -1,10 +1,43 @@
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { atomicWrite, directory, EXIT, finalLine, KitError, locked, lstat, options, requireThat, run, text } from './runtime.mjs';
 
 const counter = /^[1-9][0-9]{0,8}$/;
 // The ID becomes a positional CLI argument on reuse, not an option.
 const threadId = /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/;
+
+function executableStat(path) {
+  try {
+    const stat = statSync(path);
+    if (!stat.isFile()) return undefined;
+    accessSync(path, constants.X_OK);
+    return stat;
+  } catch { return undefined; }
+}
+
+function t3Binary({ T3_BIN, PATH, HOME } = process.env) {
+  if (T3_BIN) return T3_BIN;
+  for (const dir of PATH?.split(delimiter) ?? []) {
+    const candidate = resolve(dir, 't3');
+    if (executableStat(candidate)) return candidate;
+  }
+  if (!HOME) return 't3';
+
+  const cache = resolve(HOME, '.npm/_npx');
+  let entries;
+  try { entries = readdirSync(cache).sort(); } catch { return 't3'; }
+  let newest = 't3';
+  let newestMtime = -Infinity;
+  for (const entry of entries) {
+    const candidate = join(cache, entry, 'node_modules/.bin/t3');
+    const stat = executableStat(candidate);
+    if (stat && stat.mtimeMs > newestMtime) {
+      newest = candidate;
+      newestMtime = stat.mtimeMs;
+    }
+  }
+  return newest;
+}
 
 export function notify(args) {
   const { values } = options(args, { project: { type: 'string' }, title: { type: 'string' },
@@ -17,7 +50,7 @@ export function notify(args) {
   const state = stateArg === undefined ? undefined : resolve(stateArg);
   let message = readFileSync(0, 'utf8');
   requireThat(text(message), 'notify needs a nonempty message on stdin');
-  const t3 = process.env.T3_BIN || 't3';
+  const t3 = t3Binary();
   const send = (command, body) => run(t3, command, { input: body, stdio: ['pipe', 'pipe', 'inherit'] });
   function deliver() {
     if (state) {

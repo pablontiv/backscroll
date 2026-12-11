@@ -262,7 +262,7 @@ export function notifyRun(c, kind, message, rca = false) {
   const env = { ...process.env, T3_NOTIFY_MODEL: process.env.T3_NOTIFY_MODEL || (rca ? 'gemini-4-hydrogen' : 'gemini-4-neon') };
   const input = rca ? `[dag-rca]\ndag: ${c.dag}\nrepo: ${c.config.repo}\nrun_id: ${c.runId}\nissue: ${c.issue ?? 'unknown'}\n${message}\nApply dag-rca. Link any root-cause issue as a native Blocked by dependency.\n` : message;
   try {
-    const result = run('timeout', ['--signal=KILL', '10s', process.execPath, cli, ...args], { input, env, stdio: ['pipe', 'pipe', 'inherit'] });
+    const result = run(process.execPath, [cli, ...args], { input, env, stdio: ['pipe', 'pipe', 'inherit'] });
     return result.status === 0;
   } catch (error) {
     console.error(`workflow-kit notification (best effort): ${error.message}`);
@@ -306,7 +306,9 @@ export function infrastructure(c, stage = c.values.stage ?? 'unknown') {
   const remote = ci?.pr ? `PR: https://github.com/${c.config.repo}/pull/${ci.pr} (${ci.head})\nConfirm remote merge state before recovery.\n` : '';
   const detail = `Stage: ${stage}\n${remote}${block ? `${block.kind}: ${block.summary}\n` : ''}Run artifacts: ${c.runState}`;
   const affected = { ...c, issue };
-  return enqueueRca(affected, 'infrastructure', detail, stage) || notifyRun(affected, 'infrastructure failure', detail, true);
+  requireThat(enqueueRca(affected, 'infrastructure', detail, stage) || notifyRun(affected, 'infrastructure failure', detail, true),
+    `Could not send infrastructure notification for ${c.dag} run ${c.runId}`, EXIT.transient);
+  return true;
 }
 
 export function pruneRun(c) {
@@ -334,7 +336,9 @@ export function delivery(args) {
       const ledger = readJson(join(r.runState, 'attempt-ledger.json'));
       requireThat(['blocked', 'exhausted'].includes(ledger?.result?.outcome), 'No terminal rejection to escalate');
       const block = ledger.result.outcome === 'blocked' && readJson(join(r.runState, 'harness-block.json'));
-      const detail = block ? `${block.step}: ${block.summary}` : `Delivery exhausted ${ledger.count} implementation attempts at ${ledger.result.stage}. Full diagnostics are retained privately.`;
+      const detail = block ? `${block.step}: ${block.summary}\n\nDagu run ${r.runId}.` :
+        `Delivery exhausted ${ledger.count} implementation attempts at stage ${ledger.result.stage} (Dagu run ${r.runId}).\n\n` +
+        `${ledger.summary ?? 'The most recent rejection is recorded in the run artifacts.'}\n\nFull diagnostics are retained privately in the run artifacts.`;
       const ownership = join(r.runState, 'escalation-hold.json');
       // Persist before adding the label so a delivery retry cannot mistake its
       // own hold for a pre-existing operator hold. Never release task blocks.
@@ -344,7 +348,7 @@ export function delivery(args) {
         writeJson(ownership, ledger.result.outcome === 'exhausted' && !labels.some(label => label.name === 'blocked'));
       }
       blockIssue(r);
-      commentOnce(r, ledger.result.outcome, `${detail}\n\nDagu run ${r.runId}.`);
+      commentOnce(r, ledger.result.outcome, detail);
       notifyEscalation(r, 'delivery escalation', `${detail}\nRun artifacts: ${r.runState}`,
         block?.step ?? ledger.result.stage, readJson(ownership) === true);
     });

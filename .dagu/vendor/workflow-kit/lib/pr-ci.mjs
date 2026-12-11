@@ -178,7 +178,7 @@ export function land(c, candidate, base, log, io = realIO) {
   const rules = pages.flat();
   requireThat(!rules.some(rule => rule?.type === 'merge_queue'), 'Default delivery requires direct merge, not a merge queue', EXIT.unavailable);
   const policy = requiredChecks(noClassic ? null : json(classicResponse.stdout), rules, config.extra);
-  requireThat(policy.strict, 'Default PR delivery requires strict up-to-date branch protection', EXIT.unavailable);
+  requireThat(!config.requireStrict || policy.strict, 'Lane requires strict up-to-date branch protection', EXIT.unavailable);
   const workflows = new Set([...policy.workflows, ...config.workflows.map(name => `${endpoints}/actions/workflows/${encodeURIComponent(name)}`)]);
   function activeWorkflows() {
     for (const endpoint of workflows) {
