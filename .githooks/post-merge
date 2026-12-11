@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-# Post-merge: propagate documentation aggregates.
-
-REPO_ROOT="$(git rev-parse --show-toplevel)"
-
-# Propagate aggregate values after merge.
-rootline fix --all "$REPO_ROOT/docs/roadmap/" 2>/dev/null || true
