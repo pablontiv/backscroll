@@ -15,8 +15,10 @@ function verifyRecords(root, keep, current) {
         const id = recordName.exec(entry.name)?.[1];
         verify(entry.isDirectory() && id !== undefined && keep.has(id));
         if (id === current) foundCurrent = true;
-      } else if (entry.isDirectory() || entry.isSymbolicLink()) {
-        verify(entry.isDirectory() && depth < 3 && (depth === 0 ? /^\d{4}$/ : /^\d{2}$/).test(entry.name));
+      } else if (depth < 3 && (depth === 0 ? /^\d{4}$/ : /^\d{2}$/).test(entry.name) &&
+          (entry.isDirectory() || entry.isSymbolicLink())) {
+        // Descend only into date partitions. Dagu also keeps metadata directories in the store.
+        verify(entry.isDirectory());
         visit(child, depth + 1);
       }
     }

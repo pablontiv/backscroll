@@ -31,7 +31,8 @@ export const writeJson = (path, value) => atomicWrite(path, `${JSON.stringify(va
 
 const defaults = {
   BASE: 'main', MAX_ATTEMPTS: '3', SANDBOX_MODE: 'sbx', CI_REGISTRATION_TIMEOUT: '600', CI_WAIT_TIMEOUT: '1800',
-  EXTRA_REQUIRED_CHECKS: '', REQUIRED_STATUS_CONTEXTS: '', REQUIRED_WORKFLOWS: '', ACCEPT_SKIPPED_NON_REQUIRED: 'false', EXPERIMENT_INLINE: 'false',
+  EXTRA_REQUIRED_CHECKS: '', REQUIRED_STATUS_CONTEXTS: '', REQUIRED_WORKFLOWS: '', REQUIRE_STRICT_STATUS_CHECKS: 'false',
+  ACCEPT_SKIPPED_NON_REQUIRED: 'false', EXPERIMENT_INLINE: 'false',
   CHECKOUT_MODE: 'standalone', IMPL_MODEL: '', QA_MODEL: '', KIT_VERSION: '', EXPERIMENT_REPAIR: 'false',
 };
 export function loadLane(file, overrides = {}) {
@@ -70,7 +71,7 @@ export function loadLane(file, overrides = {}) {
   return { env, name: raw.LANE_NAME, repo: raw.GH_REPO, root, lanePath, state, experimentState, prefix,
     base: raw.BASE, sandbox: raw.SANDBOX_MODE, checkout: raw.CHECKOUT_MODE, max: integer('MAX_ATTEMPTS'),
     registrationMs, waitMs, extra: [...new Set([...list('EXTRA_REQUIRED_CHECKS'), ...list('REQUIRED_STATUS_CONTEXTS')])],
-    statusContexts: list('REQUIRED_STATUS_CONTEXTS'), workflows: list('REQUIRED_WORKFLOWS'),
+    statusContexts: list('REQUIRED_STATUS_CONTEXTS'), workflows: list('REQUIRED_WORKFLOWS'), requireStrict: bool('REQUIRE_STRICT_STATUS_CHECKS'),
     acceptSkipped: bool('ACCEPT_SKIPPED_NON_REQUIRED'), inline: bool('EXPERIMENT_INLINE'), repair: bool('EXPERIMENT_REPAIR'),
     reportLimit: reportLimit(raw.EXPERIMENT_REPORT_MAX_BYTES) };
 }
