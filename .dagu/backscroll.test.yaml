@@ -10,6 +10,7 @@ cases:
         freeze_dagu: skipped
         prepare_worktree: skipped
         implement: skipped
+        repeat_cap: skipped
         escalate: skipped
         land: skipped
         handler_on.exit: &cleanup
@@ -37,6 +38,7 @@ cases:
             with:
               dag: backscroll-attempt
               params: {WORKTREE: /tmp/backscroll-test, SESSIONS: /tmp/backscroll-sessions, MAX_ATTEMPTS: "3", EXPERIMENT_IDLE_SECONDS: "120"}
+        repeat_cap: skipped
         escalate: skipped
         land:
           status: succeeded
@@ -59,14 +61,34 @@ cases:
           - *retry
           - *retry
           - *retry
-          - stdout: '{"status":"succeeded","outputValues":{"outcome":"pass","commit":"landed-sha"}}'
+          - &pass
+            stdout: '{"status":"succeeded","outputValues":{"outcome":"pass","commit":"landed-sha"}}'
             outputs: {outcome: pass, commit: landed-sha}
     expect:
       status: succeeded
       steps:
         implement: {status: succeeded, attempts: 5}
+        repeat_cap: skipped
         land: succeeded
         escalate: skipped
+
+  - name: persistent revalidation reaches the repeat cap and reports failure
+    real: [repeat_cap]
+    mocks:
+      <<: *delivery
+      implement:
+        results: [*retry, *retry, *retry, *retry, *retry, *retry, *retry, *retry, *retry, *retry, *pass]
+    expect:
+      status: failed
+      steps:
+        implement: {status: succeeded, attempts: 10}
+        repeat_cap:
+          status: failed
+          stderr: {contains: 'Implementation repeat limit reached'}
+        land: skipped
+        escalate: skipped
+        handler_on.failure: succeeded
+        handler_on.exit: *cleanup
 
   - name: exhaustion escalates
     mocks:
@@ -75,6 +97,7 @@ cases:
     expect: &escalated
       status: succeeded
       steps:
+        repeat_cap: skipped
         escalate:
           status: succeeded
           called_with:
@@ -100,6 +123,7 @@ cases:
       status: failed
       steps:
         implement: {status: failed, attempts: 2}
+        repeat_cap: aborted
         escalate: aborted
         land: aborted
         handler_on.failure: &failure

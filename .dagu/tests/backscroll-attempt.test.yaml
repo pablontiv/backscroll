@@ -2,7 +2,7 @@ default_mock: {}
 cases:
   - name: initial experiment succeeds and QA approves the staged evidence
     mocks: &pass
-      begin: {outputs: {implement: "true", validate: "true", impl_model: fixture, qa_model: fixture}}
+      begin: {outputs: {implement: "true", validate: "true", impl_model: impl-fixture, qa_model: qa-fixture}}
       verify_implementation: {outputs: {validate: "true"}}
       inspect_diff: {outputs: {valid: "true"}}
       install: {outputs: {passed: "true"}}
@@ -18,10 +18,12 @@ cases:
           status: succeeded
           called_with:
             env: {A4S_PI_PROFILE: agent-dev}
+            with: {model: impl-fixture}
         experiment_author:
           status: succeeded
           called_with:
             env: {A4S_PI_PROFILE: agent-ro}
+            with: {model: qa-fixture}
         experiment_repair: skipped
         qa: succeeded
         deliver: succeeded
@@ -34,7 +36,11 @@ cases:
       status: succeeded
       steps:
         implement: {status: succeeded, attempts: 1}
-        experiment_repair: {status: succeeded, attempts: 1}
+        experiment_repair:
+          status: succeeded
+          attempts: 1
+          called_with:
+            with: {model: qa-fixture}
         sandbox_experiment_retry: {status: succeeded, attempts: 1}
         qa: succeeded
         deliver: succeeded

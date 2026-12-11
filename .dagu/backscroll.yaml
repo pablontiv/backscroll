@@ -85,10 +85,20 @@ steps:
         PATH: ${env.PATH}
     repeat_policy:
       repeat: while
-      # base_moved may repeat even when the implementation budget is spent.
+      # Bound base_moved retries separately from the MAX_ATTEMPTS implementation budget.
+      limit: 10
       interval_sec: 1
       condition: ${IMPLEMENT_RUN.outputValues.outcome}
       expected: retry
+
+  - id: repeat_cap
+    depends: [implement]
+    preconditions:
+      - condition: ${implement.outputs.outcome}
+        expected: retry
+    run: |
+      echo 'Implementation repeat limit reached while the attempt still requested a retry.' >&2
+      exit 69
 
   - id: escalate
     depends: [implement]
@@ -96,7 +106,14 @@ steps:
       - condition: ${implement.outputs.outcome}
         expected: 're:^(exhausted|blocked)$'
     retry_policy: *network_retry
-    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" delivery escalate --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
+    run: |
+      set -eu
+      if [[ -f $DAGU_DIR/t3-env.sh ]]; then
+        source "$DAGU_DIR/t3-env.sh"
+      elif [[ -f $BOOTSTRAP/t3-env.sh ]]; then
+        source "$BOOTSTRAP/t3-env.sh"
+      fi
+      exec node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" delivery escalate --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
 
   - id: land
     depends: [implement]
@@ -123,7 +140,7 @@ handler_on:
       - FAILED_STEPS: |
           prune_state:${prune_state.exit_code} select_issue:${select_issue.exit_code} reserve:${reserve.exit_code}
           freeze_dagu:${freeze_dagu.exit_code} prepare_worktree:${prepare_worktree.exit_code}
-          implement:${implement.exit_code} escalate:${escalate.exit_code} land:${land.exit_code}
+          implement:${implement.exit_code} repeat_cap:${repeat_cap.exit_code} escalate:${escalate.exit_code} land:${land.exit_code}
     run: bash "$BOOTSTRAP/root-handler.sh" infrastructure --stage "$FAILED_STEPS"
 
   exit:
@@ -250,7 +267,7 @@ steps:
         candidate against the issue's acceptance criteria. Do not run it here.
         If prior-experiment.sh or prior-experiment.log is present in that directory,
         review the available evidence and prefer updating the prior script when available.
-      model: ${begin.output.impl_model}
+      model: ${begin.output.qa_model}
       thinking: medium
       append_system_prompt: ${params.SESSIONS}/experiment_author/role.md
       session_dir: ${params.SESSIONS}/experiment_author
@@ -296,7 +313,7 @@ steps:
         a candidate defect, leave experiment.sh unchanged and write
         a brief explanation to ${params.SESSIONS}/experiment_author/rejection.txt.
         Do not run the script here or edit the candidate.
-      model: ${begin.output.impl_model}
+      model: ${begin.output.qa_model}
       thinking: medium
       append_system_prompt: ${params.SESSIONS}/experiment_author/role.md
       session_dir: ${params.SESSIONS}/experiment_author

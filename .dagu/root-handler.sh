@@ -12,4 +12,9 @@ unset ISSUE_NUM
 if [[ $1 == infrastructure && ${REQUESTED_ISSUE:-} =~ ^[1-9][0-9]*$ && ! -f ${DAGU_DIR%/*}/reservation.json ]]; then
   export ISSUE_NUM="$REQUESTED_ISSUE"
 fi
+if [[ -f $lane/t3-env.sh ]]; then
+  source "$lane/t3-env.sh"
+elif [[ -f $BOOTSTRAP/t3-env.sh ]]; then
+  source "$BOOTSTRAP/t3-env.sh"
+fi
 exec node "$lane/vendor/workflow-kit/cli.mjs" "$ENGINE" "$@" --lane "$lane/lane.env" --lane-path "$lane"

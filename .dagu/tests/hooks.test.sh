@@ -80,3 +80,17 @@ printf 'printf "candidate failure\\n"; exit 2\n' >"$author/experiment.sh"
 expect_status 10 experiment experiment
 printf 'Synthetic candidate violates the observed assertion.\n' >"$author/rejection.txt"
 expect_status 10 experiment experiment-retry
+
+[[ $(experiment plan) == author ]]
+printf 'printf "initial assertion failed\\n"; exit 2\n' >"$author/experiment.sh"
+expect_status 10 experiment experiment
+grep -Fq 'initial assertion failed' "$author/experiment.log"
+expect_status 69 experiment experiment-retry
+printf 'printf "repaired assertion still failed\\n"; exit 3\n' >"$author/experiment.sh"
+expect_status 10 experiment experiment-retry >"$scratch/output"
+grep -Fq 'repaired assertion still failed' "$scratch/output"
+grep -Fq 'repaired assertion still failed' "$author/experiment.log"
+
+printf '%s\n' 'if then' >"$author/experiment.sh"
+expect_status 10 experiment experiment-retry >"$scratch/output"
+grep -Fq 'failed bash -n syntax validation' "$scratch/output"
