@@ -156,5 +156,6 @@ elif [[ $1 == experiment ]]; then
   exit 10
 else
   echo 'Experiment still failed after the single repair.'
-  exit 69
+  cp --remove-destination -- "$raw_log" "$author/experiment.log"
+  exit 10
 fi
