@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, lstat, positive, requireThat, run, text } from './runtime.mjs';
 import { context, emit, json, oid, readFile, readJson, writeJson } from './lane.mjs';
 import { findIssue } from './select.mjs';
+import { coolingDown, recordInfrastructure } from './infra-cooldown.mjs';
 import { prune } from './prune.mjs';
 
 export function gh(c, args, overrides = {}) {
@@ -16,7 +17,8 @@ const issueUrl = c => `https://github.com/${c.config.repo}/issues/${c.issue}`;
 
 export function selectRun(c) {
   if (c.experiment && c.config.sandbox === 'none' && !c.issue) return emit({ number: 0 });
-  const number = findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue);
+  const number = findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue,
+    c.config.infraCooldown ? c.state : undefined);
   emit(number === undefined ? { number: 0 } : { number });
 }
 
@@ -37,6 +39,8 @@ export function reserve(c) {
     'Issue is no longer eligible', EXIT.transient);
   directory(c.state, { create: true });
   locked(c.state, () => {
+    requireThat(c.experiment || !c.config.infraCooldown || !coolingDown(c.state, r.issue),
+      'Issue is on infrastructure cooldown', EXIT.transient);
     directory(c.runState, { create: true });
     directory(c.sessions, { create: true });
     directory(dirname(r.path), { create: true });
@@ -259,15 +263,17 @@ export function notifyRun(c, kind, message, rca = false) {
   const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
   const args = ['notify', '--required', '--project', c.config.root, '--title', `${c.config.name} ${kind} (#${c.issue ?? 'unknown'})`];
   if (rca && c.issue) args.push('--state-file', join(c.state, `t3-thread-issue-${c.issue}`));
-  const env = { ...process.env, T3_NOTIFY_MODEL: process.env.T3_NOTIFY_MODEL || (rca ? 'gemini-4-hydrogen' : 'gemini-4-neon') };
+  const env = { ...process.env, T3_NOTIFY_MODEL: process.env.T3_NOTIFY_MODEL || (rca ? 'claude-haiku-5-5' : 'claude-opus-5-5') };
   const input = rca ? `[dag-rca]\ndag: ${c.dag}\nrepo: ${c.config.repo}\nrun_id: ${c.runId}\nissue: ${c.issue ?? 'unknown'}\n${message}\nApply dag-rca. Link any root-cause issue as a native Blocked by dependency.\n` : message;
+  const failed = reason => console.error(`workflow-kit: notification FAILED (${kind}, ${c.dag} run ${c.runId}, #${c.issue ?? 'unknown'}): ${reason}`);
   try {
     const result = run(process.execPath, [cli, ...args], { input, env, stdio: ['pipe', 'pipe', 'inherit'] });
-    return result.status === 0;
+    if (result.status === 0) return true;
+    failed(`notify exited ${result.status}`);
   } catch (error) {
-    console.error(`workflow-kit notification (best effort): ${error.message}`);
-    return false;
+    failed(error.message);
   }
+  return false;
 }
 
 export function enqueueRca(c, kind, detail, stage, releasable = false) {
@@ -297,15 +303,23 @@ export function notifyEscalation(c, kind, detail, stage = undefined, releasable 
       notifyRun(c, kind, detail, true)) writeJson(marker, true);
 }
 
+function updateCooldown(c, unavailable) {
+  try { return recordInfrastructure(c, unavailable); }
+  catch (error) { console.error(`workflow-kit: could not update infrastructure cooldown: ${error.message}`); }
+}
+
 export function infrastructure(c, stage = c.values.stage ?? 'unknown') {
   const r = reservation(c, true);
   const block = r && readJson(join(c.runState, 'harness-block.json'));
   const issue = c.issue ?? r?.issue;
+  const affected = { ...c, issue };
+  const streak = updateCooldown(affected, /(?:^|\s)[\w-]+:69(?=\s|$)/.test(stage));
   if (r && readJson(join(c.runState, 'ci-deadline-alert.json'))) return true;
   const ci = r && stage === 'CI deadline (124)' && readJson(join(c.runState, 'pr-ci.json'));
   const remote = ci?.pr ? `PR: https://github.com/${c.config.repo}/pull/${ci.pr} (${ci.head})\nConfirm remote merge state before recovery.\n` : '';
-  const detail = `Stage: ${stage}\n${remote}${block ? `${block.kind}: ${block.summary}\n` : ''}Run artifacts: ${c.runState}`;
-  const affected = { ...c, issue };
+  const cooldown = streak?.until ? `Consecutive exit-69 failures: ${streak.count} (capped at 5); automatic selection paused until ${new Date(streak.until).toISOString()}.\n` : '';
+  if (cooldown) process.stderr.write(`workflow-kit: #${issue}: ${cooldown}`);
+  const detail = `Stage: ${stage}\n${remote}${block ? `${block.kind}: ${block.summary}\n` : ''}${cooldown}Run artifacts: ${c.runState}`;
   requireThat(enqueueRca(affected, 'infrastructure', detail, stage) || notifyRun(affected, 'infrastructure failure', detail, true),
     `Could not send infrastructure notification for ${c.dag} run ${c.runId}`, EXIT.transient);
   return true;
@@ -314,6 +328,11 @@ export function infrastructure(c, stage = c.values.stage ?? 'unknown') {
 export function pruneRun(c) {
   try { prune([c.state, c.dag, c.runId]); }
   catch (error) { console.error(`workflow-kit prune (best effort): ${error.message}`); }
+}
+
+function completeDelivery(c, action) {
+  const issue = withRun(c, r => { action(r); return r.issue; });
+  updateCooldown({ ...c, issue }, false);
 }
 
 export function delivery(args) {
@@ -325,14 +344,14 @@ export function delivery(args) {
     case 'prepare': return withRun(c, prepareRun);
     case 'cleanup': return cleanup(c);
     case 'infrastructure': infrastructure(c); return;
-    case 'close': return withRun(c, r => {
+    case 'close': return completeDelivery(c, r => {
       const ledger = readJson(join(r.runState, 'attempt-ledger.json'));
       const commit = ledger?.result?.commit;
       requireThat(ledger?.result?.outcome === 'pass' && oid.test(commit) && (!r.values.commit || r.values.commit === commit), 'No confirmed delivery to close');
       commentOnce(r, 'delivered', `Delivered to ${r.config.base} at ${commit} via Dagu run ${r.runId}.`);
       issueClose(r);
     });
-    case 'escalate': return withRun(c, r => {
+    case 'escalate': return completeDelivery(c, r => {
       const ledger = readJson(join(r.runState, 'attempt-ledger.json'));
       requireThat(['blocked', 'exhausted'].includes(ledger?.result?.outcome), 'No terminal rejection to escalate');
       const block = ledger.result.outcome === 'blocked' && readJson(join(r.runState, 'harness-block.json'));

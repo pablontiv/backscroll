@@ -3,7 +3,7 @@ import { directory, EXIT, options, pin, requireThat, run } from './runtime.mjs';
 
 // This function runs as an inline module so the trusted launcher need not be
 // mounted inside the candidate sandbox. Do not import code from the candidate.
-async function isolatedGate(pinPattern) {
+async function isolatedGate(pinPattern, expected, verifyPackage) {
   const { spawnSync } = await import('node:child_process');
   const fs = await import('node:fs');
   const { delimiter, join, resolve } = await import('node:path');
@@ -57,7 +57,8 @@ async function isolatedGate(pinPattern) {
     const pins = fs.readFileSync(lane, 'utf8').split('\n').filter(line => line.startsWith('KIT_VERSION='));
     if (pins.length !== 1) fail('.dagu/lane.env must set KIT_VERSION exactly once');
     const KIT_VERSION = pins[0].slice('KIT_VERSION='.length);
-    if (!new RegExp(pinPattern).test(KIT_VERSION ?? '')) fail('Invalid KIT_VERSION in .dagu/lane.env');
+    if (!new RegExp(pinPattern).test(KIT_VERSION)) fail('Invalid KIT_VERSION in .dagu/lane.env');
+    if (expected && KIT_VERSION !== expected) fail('Candidate KIT_VERSION does not match the trusted pin');
     if (!files.includes(version) || fs.readFileSync(version, 'utf8') !== `${KIT_VERSION}\n`) {
       fail('workflow-kit VERSION does not match .dagu/lane.env KIT_VERSION');
     }
@@ -76,6 +77,26 @@ async function isolatedGate(pinPattern) {
     check('sha256sum', ['-c', manifest]);
     // A byte manifest cannot catch a lost executable bit on the Pi shim.
     if (!(fs.lstatSync(`${vendor}/bin/pi`).mode & 0o111)) fail('Vendored bin/pi is not executable');
+
+    if (verifyPackage) {
+      // Match the distribution installed by sync.mjs, not package metadata or tests.
+      const source = 'packages/workflow-kit';
+      for (const dir of ['packages', source, `${source}/bin`, `${source}/lib`]) {
+        if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) fail(`Missing or symlinked directory: ${dir}`);
+      }
+      const cli = `${source}/cli.mjs`;
+      if (!fs.lstatSync(cli, { throwIfNoEntry: false })?.isFile()) fail(`Missing or symlinked file: ${cli}`);
+      const distribution = [cli, ...walk(`${source}/bin`), ...walk(`${source}/lib`)];
+      if (distribution.length !== files.length - 2) fail('workflow-kit package and vendor file sets differ');
+      for (const path of distribution) {
+        const relative = path.slice(source.length + 1);
+        const copy = `${vendor}/${relative}`;
+        if (!listed.has(copy) || !fs.readFileSync(path).equals(fs.readFileSync(copy)) ||
+            Boolean(fs.statSync(path).mode & 0o111) !== Boolean(fs.statSync(copy).mode & 0o111)) {
+          fail(`workflow-kit package and vendor differ: ${relative}`);
+        }
+      }
+    }
 
     const scripts = walk('.dagu', new Set(['state', 'worktrees']));
     for (const path of scripts) {
@@ -100,14 +121,16 @@ async function isolatedGate(pinPattern) {
 }
 
 export function daguGate(args) {
-  const { values } = options(args, { repo: { type: 'string' }, version: { type: 'string' } });
+  const { values } = options(args, { repo: { type: 'string' }, version: { type: 'string' },
+    'verify-package': { type: 'boolean' }, 'allow-kit-upgrade': { type: 'boolean' } });
   const root = resolve(values.repo ?? process.cwd());
-  // Older lane wrappers still pass their frozen pin. The candidate owns the
-  // version being checked, including when the candidate updates the kit.
-  requireThat(values.version === undefined || pin.test(values.version), 'dagu-gate [--repo DIR] [--version a4s@SHA]');
+  const version = values.version ?? process.env.A4S_WORKFLOW_KIT_VERSION;
+  requireThat(typeof version === 'string' && pin.test(version), 'dagu-gate [--repo DIR] --version a4s@SHA (or A4S_WORKFLOW_KIT_VERSION)');
+  requireThat(!values['allow-kit-upgrade'] || values['verify-package'], '--allow-kit-upgrade requires --verify-package');
   directory(root);
-  const source = `await (${isolatedGate.toString()})(process.argv[1]);`;
-  const { status } = run('sbx', ['agent-exp', '--', 'node', '--input-type=module', '-e', source, pin.source], {
+  const source = `await (${isolatedGate.toString()})(process.argv[1], process.argv[2], process.argv[3] === 'true');`;
+  const { status } = run('sbx', ['agent-exp', '--', 'node', '--input-type=module', '-e', source,
+    pin.source, values['allow-kit-upgrade'] ? '' : version, String(Boolean(values['verify-package']))], {
     cwd: root, stdio: ['ignore', 'inherit', 'inherit'], env: { PATH: process.env.PATH, HOME: process.env.HOME },
   });
   return status === EXIT.pass || status === EXIT.reject ? status : EXIT.unavailable;

@@ -32,7 +32,7 @@ export const writeJson = (path, value) => atomicWrite(path, `${JSON.stringify(va
 const defaults = {
   BASE: 'main', MAX_ATTEMPTS: '3', SANDBOX_MODE: 'sbx', CI_REGISTRATION_TIMEOUT: '600', CI_WAIT_TIMEOUT: '1800',
   EXTRA_REQUIRED_CHECKS: '', REQUIRED_STATUS_CONTEXTS: '', REQUIRED_WORKFLOWS: '', REQUIRE_STRICT_STATUS_CHECKS: 'false',
-  ACCEPT_SKIPPED_NON_REQUIRED: 'false', EXPERIMENT_INLINE: 'false',
+  ACCEPT_SKIPPED_NON_REQUIRED: 'false', EXPERIMENT_INLINE: 'false', INFRA_COOLDOWN: 'false',
   CHECKOUT_MODE: 'standalone', IMPL_MODEL: '', QA_MODEL: '', KIT_VERSION: '', EXPERIMENT_REPAIR: 'false',
 };
 export function loadLane(file, overrides = {}) {
@@ -73,7 +73,7 @@ export function loadLane(file, overrides = {}) {
     registrationMs, waitMs, extra: [...new Set([...list('EXTRA_REQUIRED_CHECKS'), ...list('REQUIRED_STATUS_CONTEXTS')])],
     statusContexts: list('REQUIRED_STATUS_CONTEXTS'), workflows: list('REQUIRED_WORKFLOWS'), requireStrict: bool('REQUIRE_STRICT_STATUS_CHECKS'),
     acceptSkipped: bool('ACCEPT_SKIPPED_NON_REQUIRED'), inline: bool('EXPERIMENT_INLINE'), repair: bool('EXPERIMENT_REPAIR'),
-    reportLimit: reportLimit(raw.EXPERIMENT_REPORT_MAX_BYTES) };
+    infraCooldown: bool('INFRA_COOLDOWN'), reportLimit: reportLimit(raw.EXPERIMENT_REPORT_MAX_BYTES) };
 }
 
 export function context(args, mode) {
@@ -111,5 +111,7 @@ export function roleBrief(c, role, purpose) {
   const isolation = mode === 'sbx'
     ? `You are running in sbx ${profile}. Do not start a nested sandbox; review offline gate evidence instead.`
     : 'You are running without sbx in this lane. Use only the workspace and permissions authorized by the lane.';
+  // The implementer gets the lane role file alone: the prefix made it end with a BLOCKED verdict instead of attempting.
+  if (role === 'impl') return brief.replaceAll('{{ISOLATION}}', isolation);
   return `${isolation}\n\n${purpose}\n\n${brief.replaceAll('{{ISOLATION}}', isolation)}\n`;
 }

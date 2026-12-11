@@ -162,6 +162,11 @@ function advance(c, id) {
       const patch = git(c.path, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--binary', `${a.base}...HEAD`]);
       put('diff.md', `# Candidate ${a.candidate}\n\nBase ${a.base} (${c.config.base})\n\n\`\`\`\`diff\n${patch}\`\`\`\`\n`);
       a.diff = { valid: true, touches_dagu: names.some(name => name.startsWith('.dagu/')), touches_code: names.some(name => !name.startsWith('.dagu/')) };
+      if (c.config.repo === 'pablontiv/a4s') {
+        const source = names.some(name => /^packages\/workflow-kit\/(?:cli\.mjs$|(?:bin|lib)\/)/.test(name));
+        const vendor = names.some(name => name.startsWith('.dagu/vendor/workflow-kit/'));
+        a.kit = { source, vendor };
+      }
       return progress('inspected', a.diff);
     }
     case 'install': {
@@ -175,8 +180,13 @@ function advance(c, id) {
       let codeFailed = false;
       let daguFailed = false;
       if (a.diff.touches_code) codeFailed = call('gate-code', 'gate.log').status !== 0;
-      if (a.diff.touches_dagu) {
-        const result = run(process.execPath, [cli, 'dagu-gate', '--repo', c.path], { stdio: ['ignore', 'pipe', 'pipe'] });
+      if (a.diff.touches_dagu || a.kit?.source) {
+        const args = [cli, 'dagu-gate', '--repo', c.path, '--version', c.config.env.KIT_VERSION];
+        // Only the frozen A4S lane can authorize a pin change, based on the
+        // committed diff after rebase, not on candidate lane configuration.
+        if (a.kit) args.push('--verify-package');
+        if (a.kit?.source && a.kit.vendor) args.push('--allow-kit-upgrade');
+        const result = run(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
         append('gate.log', Buffer.concat([result.stdout, result.stderr]));
         requireThat(result.status === 0 || result.status === EXIT.reject, 'Dagu gate could not run', result.status);
         daguFailed = result.status !== 0;
