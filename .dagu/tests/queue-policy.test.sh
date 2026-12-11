@@ -2,7 +2,7 @@
 set -euo pipefail
 cd -- "${BASH_SOURCE[0]%/*}/../.."
 env -u GH_TOKEN -u GITHUB_TOKEN node .dagu/vendor/a4s/packages/factory/src/queue-conformance.mjs \
-  --lane pablontiv/backscroll "$PWD" .dagu/fixtures/queue-lifecycle.sh
+  --lane pablontiv/backscroll "$PWD" .dagu/queue-conformance-lifecycle.sh
 
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
