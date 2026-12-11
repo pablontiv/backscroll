@@ -2,6 +2,7 @@
 
 # Temporary CLI discovery until the workflow-kit resync (issue #272).
 backscroll_resolve_t3() {
+  [[ -n ${HOME:-} ]] || return 0
   local candidate newest='' desktop="$HOME/.t3/bin/t3"
   for candidate in "$HOME"/.npm/_npx/*/node_modules/.bin/t3; do
     [[ -f $candidate && -x $candidate && ! $candidate -ef $desktop ]] || continue
