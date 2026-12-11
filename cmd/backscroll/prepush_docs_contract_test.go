@@ -87,7 +87,7 @@ func TestPrePushDocumentationGateUsesSubstantiveAGENTS(t *testing.T) {
 
 func TestGitHooksDoNotInstallBinarySkillsOrPresets(t *testing.T) {
 	repoRoot := prePushRepositoryRoot(t)
-	for _, name := range []string{"pre-push", "post-merge"} {
+	for _, name := range []string{"pre-push"} {
 		hook, err := os.ReadFile(filepath.Join(repoRoot, ".githooks", name))
 		if err != nil {
 			t.Fatal(err)

@@ -343,7 +343,7 @@ Without this, git uses `.git/hooks/` and every push skips:
 - the `just ci` aggregate-coverage gate when Go files change, and
 - the AGENTS.md and documentation update validation.
 
-Once activated, `pre-push` runs those gates. `post-merge` updates documentation aggregates after a merge. Hooks do not install the executable, skills, or presets. Install a release with `install.sh`. Use the native commands for skill and preset installation.
+Once activated, `pre-push` runs those gates. Hooks do not install the executable, skills, or presets. Install a release with `install.sh`. Use the native commands for skill and preset installation.
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org/) (`type(scope): description`).
 
