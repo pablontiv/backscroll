@@ -162,11 +162,12 @@ function advance(c, id) {
       const patch = git(c.path, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--binary', `${a.base}...HEAD`]);
       put('diff.md', `# Candidate ${a.candidate}\n\nBase ${a.base} (${c.config.base})\n\n\`\`\`\`diff\n${patch}\`\`\`\`\n`);
       a.diff = { valid: true, touches_dagu: names.some(name => name.startsWith('.dagu/')), touches_code: names.some(name => !name.startsWith('.dagu/')) };
-      if (c.config.repo === 'pablontiv/a4s') {
-        const source = names.some(name => /^packages\/workflow-kit\/(?:cli\.mjs$|(?:bin|lib)\/)/.test(name));
-        const vendor = names.some(name => name.startsWith('.dagu/vendor/workflow-kit/'));
-        a.kit = { source, vendor };
-      }
+      // Every lane runs its pinned copy. A package source change keeps that copy;
+      // only a re-vendor is compared with the package at its pinned commit.
+      a.kit = {
+        source: names.some(name => /^packages\/workflow-kit\/(?:cli\.mjs$|(?:bin|lib)\/)/.test(name)),
+        vendor: names.some(name => name.startsWith('.dagu/vendor/workflow-kit/')),
+      };
       return progress('inspected', a.diff);
     }
     case 'install': {
@@ -182,10 +183,10 @@ function advance(c, id) {
       if (a.diff.touches_code) codeFailed = call('gate-code', 'gate.log').status !== 0;
       if (a.diff.touches_dagu || a.kit?.source) {
         const args = [cli, 'dagu-gate', '--repo', c.path, '--version', c.config.env.KIT_VERSION];
-        // Only the frozen A4S lane can authorize a pin change, based on the
-        // committed diff after rebase, not on candidate lane configuration.
-        if (a.kit) args.push('--verify-package');
-        if (a.kit?.source && a.kit.vendor) args.push('--allow-kit-upgrade');
+        // The lane consumes the kit by version. Package source changes keep the
+        // pinned copy; a re-vendor (authorized by the committed diff after rebase)
+        // may change the pin and must match the package at that pin on the base.
+        if (a.kit?.vendor) args.push('--verify-package', '--allow-kit-upgrade', '--base', a.base);
         const result = run(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
         append('gate.log', Buffer.concat([result.stdout, result.stderr]));
         requireThat(result.status === 0 || result.status === EXIT.reject, 'Dagu gate could not run', result.status);

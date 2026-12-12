@@ -34,13 +34,6 @@ if [[ "$1 $2" == "env CC" ]]; then echo true; exit 0; fi
 printf '#!/usr/bin/env bash\nprintf "fixture candidate\\n"\n' >"$3"
 chmod +x "$3"
 MOCK
-cat >"$scratch/bin/sbx" <<'MOCK'
-#!/usr/bin/env bash
-set -eu
-[[ "$1 $2" == "agent-exp --" && -z $(ls -A) ]]
-shift 2
-exec "$@"
-MOCK
 chmod +x "$scratch/bin/"*
 bash "$lane/hooks/install.sh" install
 cmp "$RUN_STATE/bin/backscroll" "$SESSIONS/qa/backscroll"
@@ -58,6 +51,7 @@ grep -Fq 'hardcoded /bin/bash' "$author/experiment.log"
 cat >"$author/experiment.sh" <<'SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
+[[ $PWD == "$EXPERIMENT_DIR" ]]
 [[ $HOME == "$EXPERIMENT_DIR/home" && $XDG_CONFIG_HOME == "$EXPERIMENT_DIR/xdg" ]]
 [[ $BACKSCROLL_CONFIG_DIR == "$EXPERIMENT_DIR/config" && $BACKSCROLL_DATABASE_PATH == "$EXPERIMENT_DIR/index.db" ]]
 [[ $BACKSCROLL_BIN == "$EXPERIMENT_DIR/backscroll" && $EXPERIMENT_IDLE_SECONDS == 120 ]]

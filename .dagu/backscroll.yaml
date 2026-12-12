@@ -1,4 +1,4 @@
-description: Deliver eligible Backscroll issues through a standalone checkout, sandbox experiment, QA, and protected PR landing
+description: Deliver eligible Backscroll issues through a standalone checkout, inline experiment, QA, and protected PR landing
 type: graph
 labels: [backscroll]
 hist_retention_runs: 50
@@ -57,7 +57,7 @@ steps:
     depends: [freeze_dagu]
     preconditions: *selected
     retry_policy: *network_retry
-    # Fetch, sandbox preflight, pinned-base install, and issue snapshot.
+    # Fetch, pinned-base install, and issue snapshot.
     env:
       - ROOT_ARTIFACTS: ${context.paths.artifacts_dir}
     run: |
@@ -190,7 +190,7 @@ steps:
     action: harness.run
     env:
       - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
-      - A4S_PI_PROFILE: agent-dev
+      - SANDBOX_MODE: none
     with:
       prompt: |
         Read ${params.SESSIONS}/implement/implementation.md for the issue, attempt budget,
@@ -259,7 +259,7 @@ steps:
     action: harness.run
     env:
       - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
-      - A4S_PI_PROFILE: agent-ro
+      - SANDBOX_MODE: none
     with:
       prompt: |
         Read issue.json, diff.md, and gate.log in ${params.SESSIONS}/experiment_author/.
@@ -274,7 +274,7 @@ steps:
       no_session: false
     stdout: {artifact: experiment-author.log}
 
-  - id: sandbox_experiment
+  - id: run_experiment
     continue_on: {skipped: true}
     depends: [experiment_author]
     preconditions:
@@ -293,16 +293,16 @@ steps:
 
   - id: experiment_repair
     continue_on: {skipped: true}
-    depends: [sandbox_experiment]
+    depends: [run_experiment]
     preconditions:
-      - condition: ${sandbox_experiment.output.passed}
+      - condition: ${run_experiment.output.passed}
         expected: "false"
-      - condition: ${sandbox_experiment.output.repair}
+      - condition: ${run_experiment.output.repair}
         expected: "true"
     action: harness.run
     env:
       - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
-      - A4S_PI_PROFILE: agent-ro
+      - SANDBOX_MODE: none
     with:
       prompt: |
         Read ${params.SESSIONS}/experiment_author/experiment.log and inspect
@@ -320,15 +320,15 @@ steps:
       no_session: false
     stdout: {artifact: experiment-repair.log}
 
-  - id: sandbox_experiment_retry
+  - id: run_experiment_retry
     continue_on: {skipped: true}
     depends: [experiment_repair]
     preconditions:
       - condition: ${gate.output.passed}
         expected: "true"
     env:
-      - REPAIR: ${sandbox_experiment.output.repair}
-      - PASSED: ${sandbox_experiment.output.passed}
+      - REPAIR: ${run_experiment.output.repair}
+      - PASSED: ${run_experiment.output.passed}
       - REPAIR_STDOUT: ${context.paths.artifacts_dir}/experiment-repair.log
     run: |
       if [[ $REPAIR == true ]]; then
@@ -340,14 +340,14 @@ steps:
 
   - id: qa
     continue_on: {skipped: true}
-    depends: [sandbox_experiment_retry]
+    depends: [run_experiment_retry]
     preconditions:
-      - condition: ${sandbox_experiment_retry.output.passed}
+      - condition: ${run_experiment_retry.output.passed}
         expected: "true"
     action: harness.run
     env:
       - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
-      - A4S_PI_PROFILE: agent-ro
+      - SANDBOX_MODE: none
     with:
       prompt: |
         Review the issue, gate results, and diff in ${params.SESSIONS}/qa/issue.json,
@@ -368,7 +368,7 @@ steps:
     continue_on: {skipped: true}
     depends: [qa]
     preconditions:
-      - condition: ${sandbox_experiment_retry.output.passed}
+      - condition: ${run_experiment_retry.output.passed}
         expected: "true"
     env:
       - QA_STDOUT: ${context.paths.artifacts_dir}/qa.log
