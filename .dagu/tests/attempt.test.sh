@@ -4,8 +4,7 @@ source_lane="$(cd -- "${BASH_SOURCE[0]%/*}/.." && pwd)"
 cli="$source_lane/vendor/workflow-kit/cli.mjs"
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
-export HOME="$scratch/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 TMPDIR="$scratch/tmp"
-export FIXTURE_TRACE="$scratch/sbx.log"
+export HOME="$scratch/home" TMPDIR="$scratch/tmp"
 repo="$scratch/repo"
 state="$scratch/state"
 lane="$scratch/lane"
@@ -17,7 +16,8 @@ GH_REPO=pablontiv/backscroll
 REPO_ROOT=$repo
 STATE_DIR=$state
 LANE_PATH=$lane
-SANDBOX_MODE=sbx
+SANDBOX_MODE=none
+EXPERIMENT_LIVE_HOST=false
 CHECKOUT_MODE=standalone
 MAX_ATTEMPTS=1
 EXPERIMENT_INLINE=true
@@ -25,7 +25,13 @@ EXPERIMENT_REPAIR=true
 KIT_VERSION=$(<"$source_lane/vendor/workflow-kit/VERSION")
 LANE
 git init -q --initial-branch=main "$repo"
-git -C "$repo" -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m base
+git -C "$repo" config user.name Test
+git -C "$repo" config user.email test@example.invalid
+mkdir -p "$repo/.dagu/vendor"
+cp -a -- "$source_lane/vendor/workflow-kit" "$repo/.dagu/vendor/"
+cp -- "$lane/lane.env" "$repo/.dagu/lane.env"
+git -C "$repo" add .dagu
+git -C "$repo" commit -qm base
 git -C "$repo" remote add origin "$repo"
 base="$(git -C "$repo" rev-parse HEAD)"
 cat >"$scratch/bin/gh" <<'GH'
@@ -41,17 +47,14 @@ case "$1 $2" in
   *) exit 99 ;;
 esac
 GH
-cat >"$scratch/bin/sbx" <<'SBX'
+cat >"$lane/hooks/preflight.sh" <<'PREFLIGHT'
 #!/usr/bin/env bash
 set -eu
-echo "$1 $3 $4" >>"${FIXTURE_TRACE:-$HOME/../sbx.log}"
-case "$1/$3" in
-  agent-ro/pi) [[ ${FAIL_PREFLIGHT:-false} == false ]] ;;
-  agent-dev/pi|agent-exp/node) exit 0 ;;
-  agent-dev/env|agent-ro/env|agent-exp/bash) shift 2; exec "$@" ;;
-  *) exit 99 ;;
-esac
-SBX
+[[ $1 == prepare && $SANDBOX_MODE == none && $PWD == "$WORKTREE" ]]
+[[ $(git rev-parse HEAD) == "$BASE_COMMIT" ]]
+[[ $(git config --local user.email) == test@example.invalid ]]
+if [[ ${FAIL_PREFLIGHT:-false} == true ]]; then exit 69; fi
+PREFLIGHT
 cat >"$scratch/bin/go" <<'GO'
 #!/usr/bin/env bash
 set -eu
@@ -83,10 +86,8 @@ run=ready
 delivery reserve --issue 16 >/dev/null
 candidate="$(delivery prepare --base-commit "$base" | jq -er .path)"
 [[ $(git -C "$candidate" rev-parse HEAD) == "$base" ]]
-grep -Fq 'agent-dev env GIT_CONFIG_GLOBAL=/dev/null' "$FIXTURE_TRACE"
-grep -Fq 'agent-ro env GIT_CONFIG_GLOBAL=/dev/null' "$FIXTURE_TRACE"
+[[ -z $(git -C "$candidate" status --porcelain) ]]
 sessions="$state/pi/$run"
-mkdir -p "$candidate/.dagu"
 printf 'candidate workflow\n' >"$candidate/.dagu/fixture"
 git -C "$candidate" add .dagu/fixture
 git -C "$candidate" commit -qm candidate

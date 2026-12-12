@@ -2,7 +2,7 @@
 
 Read AGENTS.md and the staged `issue.json`, `diff.md`, `gate.log`, `experiment.sh`, and `experiment.log`. Review how the change satisfies each acceptance criterion.
 
-This role runs in `sbx agent-ro`. Export `GIT_CONFIG_GLOBAL=/dev/null` for Git reads. Keep the checkout, commits, refs, and GitHub state intact. The gate has already run any applicable Dagu checks inside its own sandbox.
+Keep the checkout, commits, refs, and GitHub state intact. Review the recorded gate results, including any applicable Dagu checks.
 
 Audit the script and log together. Verify that the script uses the compiled candidate, checks meaningful outputs and exit statuses for each applicable criterion, and fails when an assertion fails. Reject trivial scripts or checks that can pass without the requested behavior. For workflow-only changes, verify the delivery evidence and the end-to-end binary checks on an isolated synthetic fixture.
 

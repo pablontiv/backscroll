@@ -7,7 +7,8 @@ const reject = rule => { throw new KitError(EXIT.reject, `Report rejected: ${rul
 const controls = /[\p{Cc}\p{Cf}]/u;
 // A conservative backstop; the exact bytes still require independent review.
 const credential = /-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[a-z0-9]+|github_pat_[a-z0-9_]+|(?:sk-|xox[baprs]-)[a-z0-9_-]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|\bBearer\s+\S+|(?:password|secret|token|api[_ -]?key)\s*[:=]\s*\S+|https?:\/\/[^\s/]+@/i;
-const privatePath = /(?:^|[\s"'`(=:])(?:~[\\/]|\/(?!\/)[\w.-]+(?:\/|\b)|[a-z]:[\\/]|\\\\)/im;
+// Exempt only complete, case-sensitive system device tokens.
+const privatePath = /(?:^|[\s"'`(=:])(?:~[\\/]|\/(?!\/|dev\/(?:null|stdin|stdout|stderr)(?:$|[\s"'`)]))[\w.-]+(?:\/|\b)|[a-zA-Z]:[\\/]|\\\\)/m;
 const privateHost = /\b(?:localhost|\d{1,3}(?:\.\d{1,3}){3})\b|\.(?:local|lan)(?![a-z0-9-])/i;
 const pii = /[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b\d{3}-\d{2}-\d{4}\b|(?:\+\d{1,3}[ .-]?)?(?:\(\d{3}\)|\b\d{3})[ .-]\d{3}[ .-]\d{4}\b/i;
 
@@ -30,7 +31,7 @@ export function reportLimit(value) {
   return Number(value);
 }
 
-export function validateReport(path, limit = REPORT_LIMIT) {
+export function readReport(path, limit = REPORT_LIMIT) {
   // The host owns the staging parent; do not follow or block on runner files.
   let report;
   try {
@@ -58,9 +59,14 @@ export function validateReport(path, limit = REPORT_LIMIT) {
   if (!/^VERDICT: (PASS|FAIL|INCONCLUSIVE)\nSummary: \S[^\n]{0,239}\n\n\S/u.test(report)) {
     reject('expected a verdict, one-line summary, blank line, and evidence');
   }
+  return report.replace(/\n*$/, '\n');
+}
+
+export function validateReport(path, limit = REPORT_LIMIT) {
+  const report = readReport(path, limit);
   const unsafe = unsafeText(report);
   if (unsafe) reject(unsafe);
-  return report.replace(/\n*$/, '\n');
+  return report;
 }
 
 export function experimentReport(args) {

@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { constants, closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -89,6 +90,15 @@ export function atomicWrite(path, data) {
     writeFileSync(temp, data, { mode: 0o600 });
     renameSync(temp, path);
   } finally { rmSync(staging, { recursive: true, force: true }); }
+}
+
+export function withTemporaryDaguHome(action, env = process.env) {
+  const home = mkdtempSync(join(tmpdir(), 'workflow-kit-dagu-'));
+  try {
+    // Inherited Dagu path settings can override DAGU_HOME.
+    const checkEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/^(DAGU_|DAG_RUN_)/.test(key)));
+    return action({ ...checkEnv, DAGU_HOME: home });
+  } finally { rmSync(home, { recursive: true, force: true }); }
 }
 
 export const positive = /^[1-9][0-9]*$/;

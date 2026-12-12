@@ -27,7 +27,7 @@ experiment_preflight() {
 }
 
 run_experiment() {
-  local script="$author/experiment.sh" launcher_dir rc=0
+  local script="$author/experiment.sh" rc=0
   local idle_seconds="${EXPERIMENT_IDLE_SECONDS:-120}"
   local -a status
   rm -f -- "$ATTEMPT_DIR/experiment.sh" || return 69
@@ -40,58 +40,45 @@ run_experiment() {
     cat "$raw_log" >&2
     if (( rc != 10 )); then return "$rc"; fi
   else
-    command -v sbx >/dev/null || { echo 'ERROR: sbx is unavailable'; return 69; }
+    command -v python3 >/dev/null || { echo 'ERROR: python3 is unavailable'; return 69; }
     if [[ ! "$idle_seconds" =~ ^[1-9][0-9]{0,4}$ ]] || (( idle_seconds > 86400 )); then
       echo 'ERROR: EXPERIMENT_IDLE_SECONDS must be an integer between 1 and 86400.'
       return 69
     fi
-    # The launcher grants its working directory write access. Give it an
-    # empty directory instead of the checkout or delivery state.
-    launcher_dir="$(mktemp -d "$RUN_STATE/experiment-launch.XXXXXX")" || return 69
-    # The sandbox receives the candidate and script snapshot over stdin and
-    # streams log bytes back. Tee to worker stderr to keep stdout JSON-only.
-    # shellcheck disable=SC2016
-    if tar -cf - -C "$RUN_STATE/bin" backscroll -C "$ATTEMPT_DIR" experiment.sh \
-      -C "$LANE_PATH/hooks" experiment-watchdog.py |
-      (cd "$launcher_dir" && sbx agent-exp -- bash -Eeuo pipefail -c '
-        scratch="$(mktemp -d "${TMPDIR:?}/backscroll-exp.XXXXXX")"
-        cleanup() {
-          local rc=$?
-          chmod -R u+rwX -- "$scratch" 2>/dev/null || true
-          if ! rm -rf -- "$scratch" && (( rc == 0 )); then
-            rc=1
-          fi
-          exit "$rc"
-        }
-        trap cleanup EXIT
-        cd "$scratch"
-        tar -xf -
-        chmod +x ./backscroll
-        export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/xdg"
-        export BACKSCROLL_CONFIG_DIR="$scratch/config" BACKSCROLL_DATABASE_PATH="$scratch/index.db"
-        export EXPERIMENT_DIR="$scratch" BACKSCROLL_BIN="$scratch/backscroll" EXPERIMENT_IDLE_SECONDS="$1"
-        unset BACKSCROLL_SESSION_DIRS BACKSCROLL_INPUTS_SOURCE_DIR
-        mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$BACKSCROLL_CONFIG_DIR"
-        python3 -I ./experiment-watchdog.py "$1"
-      ' bash "$idle_seconds") 2>&1 | tee "$raw_log" >&2; then
-      status=(0 0 0)
+    # Tee to worker stderr to keep stdout JSON-only.
+    if (
+      scratch="$(mktemp -d "${TMPDIR:-/tmp}/backscroll-exp.XXXXXX")" || exit 69
+      cleanup() {
+        local rc=$?
+        chmod -R u+rwX -- "$scratch" 2>/dev/null || true
+        if ! rm -rf -- "$scratch" && (( rc == 0 )); then
+          rc=69
+        fi
+        exit "$rc"
+      }
+      trap cleanup EXIT
+      cp -- "$RUN_STATE/bin/backscroll" "$ATTEMPT_DIR/experiment.sh" "$scratch/" || exit 69
+      cd -- "$scratch" || exit 69
+      export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/xdg"
+      export BACKSCROLL_CONFIG_DIR="$scratch/config" BACKSCROLL_DATABASE_PATH="$scratch/index.db"
+      export EXPERIMENT_DIR="$scratch" BACKSCROLL_BIN="$scratch/backscroll" EXPERIMENT_IDLE_SECONDS="$idle_seconds"
+      unset BACKSCROLL_SESSION_DIRS BACKSCROLL_INPUTS_SOURCE_DIR
+      mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$BACKSCROLL_CONFIG_DIR" || exit 69
+      python3 -I "$LANE_PATH/hooks/experiment-watchdog.py" "$idle_seconds"
+    ) 2>&1 | tee "$raw_log" >&2; then
+      status=(0 0)
     else
       status=("${PIPESTATUS[@]}")
     fi
-    rm -rf -- "$launcher_dir" || return 69
-    if (( status[2] != 0 )); then
-      echo 'Could not capture the sandbox experiment log.' >&2
-      return "${status[2]}"
-    fi
-    if (( status[1] != 0 && status[1] != 10 )); then
+    if (( status[1] != 0 )); then
+      echo 'Could not capture the experiment log.' >&2
       return "${status[1]}"
     fi
-    if (( status[0] != 0 )); then
-      echo 'Could not stream the candidate binary and experiment script.' >&2
+    if (( status[0] != 0 && status[0] != 10 )); then
       return "${status[0]}"
     fi
     experiment_status=failed
-    if (( status[1] == 0 )); then
+    if (( status[0] == 0 )); then
       experiment_status=passed
     fi
   fi

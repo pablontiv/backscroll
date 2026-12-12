@@ -1,7 +1,7 @@
 import { mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, lstat, positive, requireThat, run, text } from './runtime.mjs';
+import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, lstat, positive, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
 import { context, emit, json, oid, readFile, readJson, writeJson } from './lane.mjs';
 import { findIssue } from './select.mjs';
 import { coolingDown, recordInfrastructure } from './infra-cooldown.mjs';
@@ -16,7 +16,7 @@ export function issueView(c, fields = 'number,title,body,labels,state,url,commen
 const issueUrl = c => `https://github.com/${c.config.repo}/issues/${c.issue}`;
 
 export function selectRun(c) {
-  if (c.experiment && c.config.sandbox === 'none' && !c.issue) return emit({ number: 0 });
+  if (c.experiment && c.config.experimentLiveHost && !c.issue) return emit({ number: 0 });
   const number = findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue,
     c.config.infraCooldown ? c.state : undefined);
   emit(number === undefined ? { number: 0 } : { number });
@@ -131,7 +131,7 @@ export function withRun(c, action) {
   });
 }
 
-export function hook(c, name, { required = false, phase = c.step, env = {}, sandbox = false, liveStderr = false } = {}) {
+export function hook(c, name, { required = false, phase = c.step, env = {}, sandbox = false, temporaryDaguHome = false, liveStderr = false } = {}) {
   const root = join(c.config.lanePath, 'hooks');
   const file = join(root, `${name}.sh`);
   if (!lstat(file)) {
@@ -143,12 +143,14 @@ export function hook(c, name, { required = false, phase = c.step, env = {}, sand
   const laneEnv = { ...c.config.env, STATE_DIR: c.state, RUN_ID: c.runId, ISSUE_NUM: c.issue,
     RUN_STATE: c.runState, SESSIONS: c.sessions, WORKTREE: c.path, WORKTREE_BRANCH: c.branch,
     DRAFT_DIR: c.experiment ? join(c.runState, 'review') : '', HOOK_PHASE: phase, ...env };
-  const result = run(sandbox ? 'sbx' : 'bash', sandbox
-    ? ['agent-exp', '--', 'bash', '-eu', '-c', 'export DAGU_HOME="$(mktemp -d)/dagu"; exec bash -s -- "$1"', 'bash', phase]
+  const launch = hookEnv => run(sandbox ? 'sbx' : 'bash', sandbox
+    ? ['agent-exp', '--', 'bash', '-eu', '-c', 'DAGU_HOME=$(mktemp -d); export DAGU_HOME; trap \'rm -rf -- "$DAGU_HOME"\' EXIT; bash -s -- "$1"', 'bash', phase]
     : ['--noprofile', '--norc', file, phase], {
-    cwd: c.path, env: sandbox ? { PATH: process.env.PATH, HOME: process.env.HOME, WORKFLOW_PHASE: phase } : { ...gitEnv(), ...laneEnv },
+    cwd: c.path, env: hookEnv,
     input: sandbox ? script : undefined, stdio: [sandbox ? 'pipe' : 'ignore', 'pipe', liveStderr ? 'inherit' : 'pipe'],
   });
+  const hookEnv = sandbox ? { PATH: process.env.PATH, HOME: process.env.HOME, WORKFLOW_PHASE: phase } : { ...gitEnv(), ...laneEnv };
+  const result = temporaryDaguHome && !sandbox ? withTemporaryDaguHome(launch, hookEnv) : launch(hookEnv);
   const output = result.stdout.toString('utf8');
   const log = `${output}${result.stderr?.toString('utf8') ?? ''}`;
   const status = [0, 10, 11, 69, 75, 124].includes(result.status) ? result.status : EXIT.unavailable;
@@ -263,7 +265,7 @@ export function notifyRun(c, kind, message, rca = false) {
   const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
   const args = ['notify', '--required', '--project', c.config.root, '--title', `${c.config.name} ${kind} (#${c.issue ?? 'unknown'})`];
   if (rca && c.issue) args.push('--state-file', join(c.state, `t3-thread-issue-${c.issue}`));
-  const env = { ...process.env, T3_NOTIFY_MODEL: process.env.T3_NOTIFY_MODEL || (rca ? 'claude-haiku-5-5' : 'claude-opus-5-5') };
+  const env = { ...process.env, T3_NOTIFY_MODEL: process.env.T3_NOTIFY_MODEL || 'claude-opus-5-5' };
   const input = rca ? `[dag-rca]\ndag: ${c.dag}\nrepo: ${c.config.repo}\nrun_id: ${c.runId}\nissue: ${c.issue ?? 'unknown'}\n${message}\nApply dag-rca. Link any root-cause issue as a native Blocked by dependency.\n` : message;
   const failed = reason => console.error(`workflow-kit: notification FAILED (${kind}, ${c.dag} run ${c.runId}, #${c.issue ?? 'unknown'}): ${reason}`);
   try {

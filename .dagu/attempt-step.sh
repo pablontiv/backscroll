@@ -3,7 +3,7 @@
 # failures fail the step; base_moved and rejection are finalized by attempt finish.
 set -euo pipefail
 rc=0
-PATH="$DAGU_DIR/runtime:$PATH" node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" attempt "$@" \
+node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" attempt "$@" \
   --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR" --run-id "$RUN_ID" \
   --attempt-id "$ATTEMPT_ID" --max-attempts "$MAX_ATTEMPTS" || rc=$?
 

@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
-import { rmSync } from 'node:fs';
+import { readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { atomicWrite, directory, EXIT, finalLine, KitError, lstat, requireThat, run } from './runtime.mjs';
+import { atomicWrite, directory, EXIT, finalLine, KitError, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
 import { context, emit, readFile, readJson, roleBrief, writeJson } from './lane.mjs';
 import { blockIssue, cleanup, commentOnce, hook, infrastructure, issueClose, notifyEscalation, notifyRun, prepareRun, pruneRun, reserve, selectRun, withRun } from './delivery.mjs';
 import { readBlock, stageHandoff } from './attempt.mjs';
-import { validateReport } from './experiment-report.mjs';
+import { readReport, unsafeText } from './experiment-report.mjs';
 
 const hash = report => createHash('sha256').update(report).digest('hex');
 const reasons = new Map([
@@ -64,8 +64,8 @@ function advance(c) {
       }
       const snapshot = readFile(join(c.runState, 'issue.json'));
       stageHandoff(c, 'runner', 'experiment-runner', 'Run the requested experiment only within lane authorization. Write report.md in the runner session, not the checkout. Start with VERDICT: PASS, FAIL, or INCONCLUSIVE; then Summary:, a blank line, and evidence. Include BINARY EVIDENCE: where the lane requests it.', { 'issue.json': snapshot });
-      const seal = c.config.sandbox === 'none' ? ' Include REPORT SHA256: <hex> before your final verdict.' : '';
-      atomicWrite(join(review, 'role.md'), roleBrief(c, 'experiment-reviewer', `Independently review the staged report and offline check status. Never run candidate files on the host. Give VERDICT: PASS, VERDICT: FAIL [evidence|verdict|privacy], or a structured BLOCKED verdict.${seal}`));
+      const seal = c.config.experimentLiveHost ? ' Include REPORT SHA256: <hex> before your final verdict.' : '';
+      atomicWrite(join(review, 'role.md'), roleBrief(c, 'experiment-reviewer', `Independently review the staged report and offline check status. Use flags.txt as a hint, not a verdict; check the whole report for unsafe public disclosure. Never run candidate files on the host. Give VERDICT: PASS, VERDICT: FAIL [evidence|verdict|privacy], or a structured BLOCKED verdict.${seal}`));
       atomicWrite(join(review, 'issue.json'), snapshot);
       return transition('rendered', {}, { runner_dir: runner, review_dir: review, reviewer_session: join(c.sessions, 'reviewer'),
         runner_model: c.config.env.IMPL_MODEL, reviewer_model: c.config.env.QA_MODEL });
@@ -76,13 +76,14 @@ function advance(c) {
       const block = readBlock(c, 'run_experiment', artifact);
       if (block) return reject(block.summary, block.step);
       let report;
-      try { report = validateReport(join(runner, 'report.md'), c.config.reportLimit); }
+      try { report = readReport(join(runner, 'report.md'), c.config.reportLimit); }
       catch (error) {
         if (error instanceof KitError && error.status === EXIT.reject) return reject(error.message, 'report schema');
         throw error;
       }
       atomicWrite(reportFile, report);
       atomicWrite(join(review, 'report.md'), report);
+      atomicWrite(join(review, 'flags.txt'), `${unsafeText(report) ?? 'none'}\n`);
       return transition('staged', { digest: hash(report), verdict: report.split('\n')[0].slice('VERDICT: '.length) }, { status: 'ready' });
     }
     case 'offline': {
@@ -91,27 +92,22 @@ function advance(c) {
       let status = 'skipped';
       let log = '';
       if (lstat(join(c.config.lanePath, 'hooks', 'experiment.sh'))) {
-        const result = hook(c, 'experiment', { sandbox: c.config.sandbox === 'sbx' });
+        const result = hook(c, 'experiment', { sandbox: c.config.sandbox === 'sbx', temporaryDaguHome: !c.config.experimentLiveHost });
         requireThat([0, EXIT.reject].includes(result.status), 'Experiment offline hook failed to run', result.status);
         status = result.status === 0 ? 'passed' : 'failed';
         log = result.log;
-      } else if (c.config.sandbox === 'sbx') {
-        // The launcher is trusted, the candidate files are not. Never source
-        // or run candidate code on the host or pass host Dagu credentials.
-        const program = `export DAGU_HOME="$(mktemp -d)/dagu" GIT_CONFIG_GLOBAL=/dev/null
-command -v dagu >/dev/null || exit 69
-shopt -s nullglob
-status=0
-for dag in .dagu/*.yaml .dagu/*.yml; do
-  [[ "$dag" == *.test.yaml || "$dag" == *.test.yml ]] && continue
-  dagu validate "$dag" || status=10
-done
-exit "$status"`;
-        const result = run('sbx', ['agent-exp', '--', 'bash', '-eu', '-c', program], { cwd: c.path,
-          env: { PATH: process.env.PATH, HOME: process.env.HOME }, stdio: ['ignore', 'pipe', 'pipe'] });
-        requireThat([0, EXIT.reject].includes(result.status), 'Could not run isolated experiment checks', EXIT.unavailable);
-        status = result.status === 0 ? 'passed' : 'failed';
-        log = `${result.stdout}${result.stderr}`;
+      } else if (!c.config.experimentLiveHost) {
+        const dir = join(c.path, '.dagu');
+        const dags = lstat(dir) ? readdirSync(dir).sort().filter(file => /^[^.].*\.ya?ml$/.test(file) && !/\.test\.ya?ml$/.test(file)) : [];
+        status = 'passed';
+        withTemporaryDaguHome(env => {
+          for (const dag of dags) {
+            const result = run('dagu', ['validate', `.dagu/${dag}`], { cwd: c.path, env, stdio: ['ignore', 'pipe', 'pipe'] });
+            requireThat(![126, 127].includes(result.status), 'Could not run experiment Dagu validation', EXIT.unavailable);
+            if (result.status !== 0) status = 'failed';
+            log += `${result.stdout}${result.stderr}`;
+          }
+        });
       }
       atomicWrite(join(c.runState, 'offline.log'), log);
       atomicWrite(join(review, 'offline.txt'), `${status}\n`);
@@ -125,21 +121,25 @@ exit "$status"`;
       const block = readBlock(c, 'review_report', artifact);
       if (block) return reject(block.summary, block.step);
       const verdict = finalLine(output);
-      if (verdict !== 'VERDICT: PASS' || (c.config.sandbox === 'sbx' && !/^VERDICT: PASS\n?$/.test(output))) {
+      if (verdict !== 'VERDICT: PASS' || (!c.config.experimentLiveHost && !/^VERDICT: PASS\n?$/.test(output))) {
         return reject(verdict === 'VERDICT: PASS' ? 'Reviewer did not return a single approval line.' :
           reasons.get(verdict) ?? 'Reviewer did not return an accepted verdict line.', 'independent review');
       }
       requireThat(hash(readFile(join(review, 'report.md'))) === state.digest, 'Staged report changed during review', EXIT.unavailable);
       approved();
-      if (c.config.sandbox === 'none' && !output.split(/\r?\n/).includes(`REPORT SHA256: ${state.digest}`)) {
-        return reject('Unsandboxed review did not seal the exact staged report bytes.', 'independent review');
+      if (c.config.experimentLiveHost && !output.split(/\r?\n/).includes(`REPORT SHA256: ${state.digest}`)) {
+        return reject('Manual live-host review did not seal the exact staged report bytes.', 'independent review');
       }
       return transition('approved', {}, { verdict: state.verdict });
     }
     case 'publish': {
       phase('approved', 'published');
       const report = approved();
-      commentOnce(c, 'experiment', `Experiment verdict: **${state.verdict}**\n\n\`\`\`\`text\n${report}\`\`\`\``);
+      // An approved report may contain fences; keep all report bytes literal.
+      let fenceLength = 4;
+      for (const [backticks] of report.matchAll(/`+/g)) fenceLength = Math.max(fenceLength, backticks.length + 1);
+      const fence = '`'.repeat(fenceLength);
+      commentOnce(c, 'experiment', `Experiment verdict: **${state.verdict}**\n\n${fence}text\n${report}${fence}`);
       issueClose(c);
       return transition('published', {}, { verdict: state.verdict });
     }

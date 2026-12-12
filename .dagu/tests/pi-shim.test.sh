@@ -6,33 +6,27 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 ln -s "$bin" "$scratch/shim-alias"
 
-# Stand in for sbx without attempting to nest a sandbox or invoke real Pi.
-cat >"$scratch/sbx" <<'MOCK'
+cat >"$scratch/pi" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
 [[ ! -v DAGU_OUTPUT_FILE && ! -v DAG_RUN_LOG_FILE && ! -v DAG_RUN_STEP_NAME ]]
-[[ ! -v A4S_PI_PROFILE ]]
-[[ -z $(command -v pi) || ! $(command -v pi) -ef "$SHIM" ]]
-[[ "$#" == 7 && "$2" == -- && "$3" == pi && "$4" == -p ]]
-[[ "$5" == $'prompt with spaces\nand a newline' ]]
-[[ "$6" == --session-dir && "$7" == "$SESSION_DIR" ]]
-printf '%s\n' "$1"
+[[ "$(command -v pi)" == "$0" ]]
+[[ "$#" == 4 && "$1" == -p && "$3" == --session-dir ]]
+[[ "$2" == $'prompt with spaces\nand a newline' && "$4" == "$SESSION_DIR" ]]
+printf '%s\n' 'host Pi invoked'
+exit "${PI_FIXTURE_STATUS:-0}"
 MOCK
-chmod +x "$scratch/sbx"
-export SHIM="$bin/pi" SESSION_DIR="$scratch/session with spaces"
+chmod +x "$scratch/pi"
+export SESSION_DIR="$scratch/session with spaces"
 export PATH="$bin:$scratch/shim-alias:$scratch:$PATH"
 export DAGU_OUTPUT_FILE=output DAG_RUN_LOG_FILE=log DAG_RUN_STEP_NAME=step
+args=(-p $'prompt with spaces\nand a newline' --session-dir "$SESSION_DIR")
 
-for profile in agent-dev agent-ro; do
-  actual=$(A4S_PI_PROFILE="$profile" pi -p $'prompt with spaces\nand a newline' --session-dir "$SESSION_DIR")
-  [[ "$actual" == "$profile" ]]
-done
+[[ $(SANDBOX_MODE=none pi "${args[@]}") == 'host Pi invoked' ]]
+[[ $(env -u SANDBOX_MODE pi "${args[@]}") == 'host Pi invoked' ]]
 
-for profile in '' agent-exp; do
-  rc=0
-  A4S_PI_PROFILE="$profile" pi --version 2>"$scratch/error" || rc=$?
-  [[ "$rc" == 64 ]]
-  grep -q 'A4S_PI_PROFILE must be agent-dev or agent-ro' "$scratch/error"
-done
+rc=0
+SANDBOX_MODE=none PI_FIXTURE_STATUS=42 pi "${args[@]}" >/dev/null || rc=$?
+[[ "$rc" == 42 ]]
 
 printf 'Pi shim checks passed\n'

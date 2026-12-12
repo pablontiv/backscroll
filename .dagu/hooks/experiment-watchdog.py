@@ -1,4 +1,4 @@
-"""Run inside agent-exp; stdout is the live combined experiment log."""
+"""Run the experiment script and stream its combined log to stdout."""
 
 import os
 import select
@@ -40,8 +40,7 @@ def run(idle_seconds):
             return 10
         finally:
             if child.returncode is None:
-                # Kill the script and its background jobs, not the sandbox
-                # wrapper (which still has to clean up and report the result).
+                # Kill the script and its background jobs before the hook cleans up.
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
                 except ProcessLookupError:

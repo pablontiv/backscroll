@@ -13,8 +13,7 @@ fi
 RUN_DIR="$(realpath -m -- "$RUN_DIR")"
 OUT_BIN="$RUN_DIR/bin/backscroll"
 
-# Exit 10 is a correctable gate rejection. A missing tool or broken sandbox
-# remains an infrastructure failure.
+# Exit 10 is a correctable gate rejection. Missing tools remain infrastructure failures.
 check() {
   printf '==>'
   printf ' %q' "$@"
@@ -50,36 +49,31 @@ docs_parity() {
   fi
 }
 
-smoke() {
-  command -v sbx >/dev/null || exit 69
-  # stdin makes the exact staged binary available across the sandbox boundary.
-  # Paths and fixture configuration are created after entering the sandbox.
-  # shellcheck disable=SC2016
-  sbx agent-exp -- bash -Eeuo pipefail -c '
-    trap "exit 10" ERR
-    scratch="$(mktemp -d "${TMPDIR:?}/backscroll-smoke.XXXXXX")"
-    cleanup() {
-      local rc=$?
-      trap - ERR
-      chmod -R u+rwX -- "$scratch" 2>/dev/null || true
-      if ! rm -rf -- "$scratch" && (( rc == 0 )); then
-        rc=1
-      fi
-      exit "$rc"
-    }
-    trap cleanup EXIT
-    cd "$scratch"
-    export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/xdg"
-    export BACKSCROLL_CONFIG_DIR="$scratch/config" BACKSCROLL_DATABASE_PATH="$scratch/index.db"
-    unset BACKSCROLL_SESSION_DIRS BACKSCROLL_INPUTS_SOURCE_DIR
-    mkdir -p "$HOME" "$BACKSCROLL_CONFIG_DIR" fixtures
-    cat > ./backscroll
-    chmod +x ./backscroll
-    ./backscroll --version | grep dev
-    ./backscroll presets install --config-home "$BACKSCROLL_CONFIG_DIR"
-    inputs="$BACKSCROLL_CONFIG_DIR/backscroll/inputs"
-    test -s "$inputs/pi.inputs.toml"
-    cat > "$inputs/smoke.inputs.toml" <<MANIFEST
+smoke() (
+  command -v jq >/dev/null || exit 69
+  set -E
+  trap "exit 10" ERR
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/backscroll-smoke.XXXXXX")"
+  cleanup() {
+    local rc=$?
+    trap - ERR
+    chmod -R u+rwX -- "$scratch" 2>/dev/null || true
+    if ! rm -rf -- "$scratch" && (( rc == 0 )); then
+      rc=1
+    fi
+    exit "$rc"
+  }
+  trap cleanup EXIT
+  cd "$scratch"
+  export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/xdg"
+  export BACKSCROLL_CONFIG_DIR="$scratch/config" BACKSCROLL_DATABASE_PATH="$scratch/index.db"
+  unset BACKSCROLL_SESSION_DIRS BACKSCROLL_INPUTS_SOURCE_DIR
+  mkdir -p "$HOME" "$BACKSCROLL_CONFIG_DIR" fixtures
+  "$OUT_BIN" --version | grep dev
+  "$OUT_BIN" presets install --config-home "$BACKSCROLL_CONFIG_DIR"
+  inputs="$BACKSCROLL_CONFIG_DIR/backscroll/inputs"
+  test -s "$inputs/pi.inputs.toml"
+  cat > "$inputs/smoke.inputs.toml" <<MANIFEST
 version = 1
 [[inputs]]
 id = "smoke"
@@ -91,14 +85,13 @@ include = ["*.md"]
 [inputs.decode]
 format = "markdown_document"
 MANIFEST
-    printf "%s\n" "# Delivery smoke" "" "backscrollsmokecertainty" > fixtures/smoke.md
-    ./backscroll config --json | jq -e --arg db "$BACKSCROLL_DATABASE_PATH" '\''.database.path == $db'\''
-    ./backscroll status --json | jq -e --arg db "$BACKSCROLL_DATABASE_PATH" '\''.database.path == $db'\''
-    ./backscroll validate --json | jq -e '\''.valid and .database_exists'\''
-    ./backscroll search --text backscrollsmokecertainty --all-projects --source ke --json |
-      jq -e --arg fixture "$scratch/fixtures/smoke.md" '\''length == 1 and .[0].source_path == $fixture'\''
-  ' <"$OUT_BIN"
-}
+  printf "%s\n" "# Delivery smoke" "" "backscrollsmokecertainty" > fixtures/smoke.md
+  "$OUT_BIN" config --json | jq -e --arg db "$BACKSCROLL_DATABASE_PATH" '.database.path == $db'
+  "$OUT_BIN" status --json | jq -e --arg db "$BACKSCROLL_DATABASE_PATH" '.database.path == $db'
+  "$OUT_BIN" validate --json | jq -e '.valid and .database_exists'
+  "$OUT_BIN" search --text backscrollsmokecertainty --all-projects --source ke --json |
+    jq -e --arg fixture "$scratch/fixtures/smoke.md" 'length == 1 and .[0].source_path == $fixture'
+)
 
 configure_compiler() {
   command -v go >/dev/null || exit 69

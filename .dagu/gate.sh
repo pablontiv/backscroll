@@ -16,7 +16,7 @@ verify() (
 dagu_checks() {
   local version
   version="$(verify)"
-  PATH="$DIR/runtime:$PATH" node "$vendor/cli.mjs" dagu-gate --repo "$PWD" --version "$version"
+  node "$vendor/cli.mjs" dagu-gate --repo "$PWD" --version "$version"
 }
 
 case "${1:-all}" in
