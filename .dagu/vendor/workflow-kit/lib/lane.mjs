@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import { reportLimit } from './experiment-report.mjs';
 import { atomicWrite, directory, EXIT, identifier, lstat, options, positive, repoSlug, requireThat, run, text } from './runtime.mjs';
@@ -101,7 +102,13 @@ export function context(args, mode) {
     sessions: join(state, 'pi', runId ?? '_'), reservation: join(runState, 'reservation.json') };
 }
 
-export function roleBrief(c, role, purpose) {
+export function rolePrompt(c, role, purpose, baseAgents) {
+  const invariants = readFile(fileURLToPath(new URL('./invariants.md', import.meta.url)));
+  return [invariants, baseAgents, roleBrief(c, role, purpose)]
+    .filter(section => section?.trim()).join('\n\n');
+}
+
+function roleBrief(c, role, purpose) {
   const mode = c.config.sandbox;
   const roles = join(c.config.lanePath, 'roles');
   const hasRoles = directory(roles, { missing: true });
@@ -112,7 +119,7 @@ export function roleBrief(c, role, purpose) {
   const isolation = mode === 'sbx'
     ? `You are running in sbx ${profile}. Do not start a nested sandbox; review offline gate evidence instead.`
     : 'Use the checkout and session paths assigned to your role.';
-  // The implementer gets the lane role file alone: the prefix made it end with a BLOCKED verdict instead of attempting.
+  // Keep the implementer's role brief free of the generated verdict guidance.
   if (role === 'impl') return brief.replaceAll('{{ISOLATION}}', isolation);
   return `${isolation}\n\n${purpose}\n\n${brief.replaceAll('{{ISOLATION}}', isolation)}\n`;
 }

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import { commentOnce, gh, issueView, notifyRun } from './delivery.mjs';
 import { unsafeText } from './experiment-report.mjs';
+import { issueShapeErrors } from './issue-shape.mjs';
 import { emit, json, readFile, readJson, writeJson } from './lane.mjs';
 import { checked, directory, EXIT, identifier, locked, lstat, options, positive, repoSlug, requireThat, text } from './runtime.mjs';
 
@@ -13,6 +14,8 @@ const verdictKeys = ['classification', 'summary', 'root_cause', 'recurrence', 'o
 const issuePattern = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/([1-9][0-9]*)$/i;
 const kitBin = fileURLToPath(new URL('../bin', import.meta.url));
 const issueCreate = fileURLToPath(new URL('../../factory/src/issue-create.mjs', import.meta.url));
+// Leave room for the run prefix and dependency marker. Validate the full body before filing.
+const ticketBodyLimit = 2000;
 const id = value => text(value) && identifier.test(value);
 const maybe = (action, fallback = undefined) => { try { return action(); } catch { return fallback; } };
 const safe = (value, limit) => typeof value === 'string' && value.length <= limit && !unsafeText(value);
@@ -28,7 +31,7 @@ export function parseVerdict(source) {
     classes.includes(v.classification) && text(v.summary) && safe(v.summary, 400) &&
     text(v.root_cause) && safe(v.root_cause, 1200) && typeof v.recurrence === 'boolean' &&
     (v.owner_repo === null || (typeof v.owner_repo === 'string' && repoSlug.test(v.owner_repo))) &&
-    safe(v.ticket_title, 120) && !v.ticket_title.includes('\n') && safe(v.ticket_body, 6000) &&
+    safe(v.ticket_title, 120) && !v.ticket_title.includes('\n') && safe(v.ticket_body, ticketBodyLimit) &&
     Number.isFinite(v.confidence) && v.confidence >= 0 && v.confidence <= 1 &&
     (v.classification !== 'systemic-pipeline' || !v.owner_repo || (text(v.ticket_title) && text(v.ticket_body))),
   'Invalid RCA verdict contract', EXIT.malformed);
@@ -317,12 +320,19 @@ function apply(c, action, e, v) {
     const fresh = guards(c, e, v);
     const planned = routeVerdict(fresh, v);
     if (planned.route !== action) return direct(c, packet(c, fresh, v, planned.reason));
+    const prefix = `Automated RCA for Dagu run ${c.runId}, stage ${e.stage}.`;
+    let ticketBody;
+    if (action === 'file_issue' && !fresh.existing) {
+      ticketBody = `${prefix}\n\n${v.ticket_body}\n\n${fresh.marker}`;
+      if (issueShapeErrors(ticketBody).length) {
+        return direct(c, packet(c, fresh, v, 'The generated ticket does not meet the issue shape or length limit'));
+      }
+    }
     // Claim before remote writes: a crash or lost response must not bypass the
     // cap or cause a blind retry of a partially completed Planning mutation.
     record.attempts++;
     record.events[key] = { action, done: false };
     writeJson(c.counter, record);
-    const prefix = `Automated RCA for Dagu run ${c.runId}, stage ${e.stage}.`;
     if (action === 'requeue') {
       commentOnce(c, 'rca-requeue', `${prefix} Isolated transient failure; returning the issue to normal selection. RCA attempt ${record.attempts}/${c.max}.`);
       if (fresh.issue.labels.includes('blocked')) gh(c, ['issue', 'edit', c.issue, '--repo', c.config.repo, '--remove-label', 'blocked']);
@@ -332,7 +342,7 @@ function apply(c, action, e, v) {
         // Using stdin avoids argument interpretation and leaves no draft in a
         // lane worktree. The existing helper handles Planning verification.
         url = checked(process.execPath, [issueCreate, '--repo', fresh.owner, `--title=${v.ticket_title}`, '--body-file', '-',
-          '--priority', 'Urgent', '--blocking', c.url], EXIT.transient, { input: `${v.ticket_body}\n\n${prefix}\n\n${fresh.marker}`, stdio: ['pipe', 'pipe', 'inherit'] }).trim();
+          '--priority', 'Urgent', '--blocking', c.url], EXIT.transient, { input: ticketBody, stdio: ['pipe', 'pipe', 'inherit'] }).trim();
         requireThat(issuePattern.exec(url)?.[1].toLowerCase() === fresh.owner.toLowerCase(), 'RCA helper returned an unexpected issue URL');
       }
       commentOnce(c, 'rca-file-issue', `${prefix} Urgent root-cause issue: ${url}. The existing hold is unchanged. RCA attempt ${record.attempts}/${c.max}.`);
