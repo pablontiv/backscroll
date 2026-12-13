@@ -11,7 +11,13 @@ cat >"$scratch/pi" <<'MOCK'
 set -eu
 [[ ! -v DAGU_OUTPUT_FILE && ! -v DAG_RUN_LOG_FILE && ! -v DAG_RUN_STEP_NAME ]]
 [[ "$(command -v pi)" == "$0" ]]
-[[ "$#" == 4 && "$1" == -p && "$3" == --session-dir ]]
+if [[ "${PI_FIXTURE_CONTEXT:-}" == explicit ]]; then
+  [[ "$#" == 5 && "$1" == -nc ]]
+else
+  [[ "$#" == 5 && "$1" == --no-context-files ]]
+fi
+shift
+[[ "$1" == -p && "$3" == --session-dir ]]
 [[ "$2" == $'prompt with spaces\nand a newline' && "$4" == "$SESSION_DIR" ]]
 printf '%s\n' 'host Pi invoked'
 exit "${PI_FIXTURE_STATUS:-0}"
@@ -24,6 +30,9 @@ args=(-p $'prompt with spaces\nand a newline' --session-dir "$SESSION_DIR")
 
 [[ $(SANDBOX_MODE=none pi "${args[@]}") == 'host Pi invoked' ]]
 [[ $(env -u SANDBOX_MODE pi "${args[@]}") == 'host Pi invoked' ]]
+
+# The shim isolates Pi from context files unless the caller already opted out.
+[[ $(SANDBOX_MODE=none PI_FIXTURE_CONTEXT=explicit pi -nc "${args[@]}") == 'host Pi invoked' ]]
 
 rc=0
 SANDBOX_MODE=none PI_FIXTURE_STATUS=42 pi "${args[@]}" >/dev/null || rc=$?

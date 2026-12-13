@@ -1,7 +1,20 @@
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { gitRun } from './delivery.mjs';
 import { directory, EXIT, KitError, lstat, options, pin, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
+
+const vendor = '.dagu/vendor/workflow-kit';
+const a4sRepo = 'pablontiv/a4s';
+const a4sMain = 'refs/remotes/origin/main';
+
+function packageGit(root) {
+  return (args, input = undefined) => run('git', ['-c', 'core.fsmonitor=false', '-C', root, ...args], {
+    input, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' },
+  });
+}
 
 function checkCandidate(root, expected, env) {
   const fail = message => { throw new KitError(EXIT.reject, message); };
@@ -23,7 +36,6 @@ function checkCandidate(root, expected, env) {
     }
     return files;
   }
-  const vendor = '.dagu/vendor/workflow-kit';
   for (const dir of ['.dagu', '.dagu/vendor', vendor]) {
     if (!lstat(file(dir))?.isDirectory()) fail(`Missing or symlinked directory: ${dir}`);
   }
@@ -75,16 +87,39 @@ function checkCandidate(root, expected, env) {
   }
 }
 
-// A4S consumes the kit by version, like any lane: a re-vendor must match the
-// package at the pinned commit on the base, never the candidate's own source.
-function pinnedPackageMismatch(root, base) {
+// The delivery engine supplies the lane identity from its frozen config. For
+// direct invocations, recognize the canonical A4S origin (HTTPS or SSH).
+function isA4sLane(root, laneRepo) {
+  if (laneRepo !== undefined) return laneRepo.toLowerCase() === a4sRepo;
+  const origin = packageGit(root)(['config', '--local', '--get', 'remote.origin.url']);
+  return origin.status === 0 && /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)pablontiv\/a4s(?:\.git)?\/?$/i.test(origin.stdout.toString('utf8').trim());
+}
+
+function pinnedPackageMismatch(root, base, laneRepo) {
   const pins = readFileSync(join(root, '.dagu/lane.env'), 'utf8').split('\n').filter(line => line.startsWith('KIT_VERSION='));
   const candidate = pins.length === 1 ? pins[0].slice('KIT_VERSION='.length) : '';
   if (!pin.test(candidate)) return 'Invalid KIT_VERSION in .dagu/lane.env';
   const sha = candidate.slice('a4s@'.length);
-  const git = gitArgs => run('git', ['-c', 'core.fsmonitor=false', '-C', root, ...gitArgs], { env: { PATH: process.env.PATH, HOME: process.env.HOME, GIT_CONFIG_GLOBAL: '/dev/null' } });
-  if (git(['cat-file', '-e', `${sha}^{commit}`]).status !== 0) return `Pinned commit ${sha} is not in the repository`;
-  if (git(['merge-base', '--is-ancestor', sha, base]).status !== 0) return `Pinned commit ${sha} is not on the base ${base}`;
+  if (isA4sLane(root, laneRepo)) {
+    return comparePackage(root, packageGit(root), sha, base, `the base ${base}`, false);
+  }
+  const scratch = mkdtempSync(join(tmpdir(), 'workflow-kit-package-'));
+  try {
+    const git = packageGit(scratch);
+    requireThat(git(['init', '--bare', '--object-format=sha1']).status === 0, 'Could not initialize temporary A4S repository', EXIT.unavailable);
+    // Fetch only the canonical main ref, not the candidate's pin or lane origin.
+    // Use the worker's Git credentials for the private upstream repository.
+    const fetch = gitRun(scratch, ['fetch', '--no-tags', `https://github.com/${a4sRepo}.git`, `refs/heads/main:${a4sMain}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+    requireThat(fetch.status === 0, `Could not fetch A4S main: ${fetch.stderr.toString('utf8').trim()}`, EXIT.unavailable);
+    return comparePackage(root, git, sha, a4sMain, 'A4S main', true);
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+}
+
+function comparePackage(root, git, sha, ref, refLabel, applyLanePatches) {
+  if (git(['cat-file', '-t', sha]).stdout.toString('utf8').trim() !== 'commit' ||
+      git(['merge-base', '--is-ancestor', sha, ref]).status !== 0) {
+    return `Pinned commit ${sha} is not reachable from ${refLabel}`;
+  }
   const source = 'packages/workflow-kit';
   const tree = git(['ls-tree', '-r', '-z', '--full-tree', sha, '--', `${source}/cli.mjs`, `${source}/bin`, `${source}/lib`]);
   if (tree.status !== 0) return `Could not read ${source} at ${sha}`;
@@ -94,17 +129,22 @@ function pinnedPackageMismatch(root, base) {
     if (!match) return `Unsupported entry in ${source} at ${sha}: ${entry}`;
     expected.set(match[3].slice(source.length + 1), { mode: match[1], blob: match[2] });
   }
-  const vendor = join(root, '.dagu/vendor/workflow-kit');
+  if (!expected.has('cli.mjs') || !expected.has('bin/pi')) return `No workflow-kit distribution in ${source} at ${sha}`;
+  if (applyLanePatches) {
+    const mismatch = patchExpectedPackage(root, git, expected);
+    if (mismatch) return mismatch;
+  }
+  const vendorRoot = join(root, vendor);
   const walk = (dir, prefix = '') => readdirSync(dir).sort().flatMap(name => {
     const stat = lstat(join(dir, name));
     return stat?.isDirectory() ? walk(join(dir, name), `${prefix}${name}/`) : [`${prefix}${name}`];
   });
-  const copies = walk(vendor).filter(path => path !== 'VERSION' && path !== 'SHA256SUMS');
+  const copies = walk(vendorRoot).filter(path => path !== 'VERSION' && path !== 'SHA256SUMS');
   if (copies.length !== expected.size || copies.some(path => !expected.has(path))) return `Vendored kit and ${source} at ${sha} have different file sets`;
   for (const path of copies) {
-    const stat = lstat(join(vendor, path));
+    const stat = lstat(join(vendorRoot, path));
     if (!stat?.isFile()) return `Not a regular file: .dagu/vendor/workflow-kit/${path}`;
-    const bytes = readFileSync(join(vendor, path));
+    const bytes = readFileSync(join(vendorRoot, path));
     const blob = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
     const { mode, blob: want } = /** @type {{mode: string, blob: string}} */ (expected.get(path));
     if (blob !== want || (mode === '100755') !== Boolean(stat.mode & 0o111)) return `Vendored kit differs from ${source} at ${sha}: ${path}`;
@@ -112,28 +152,49 @@ function pinnedPackageMismatch(root, base) {
   return '';
 }
 
+function patchExpectedPackage(root, git, expected) {
+  const dir = join(root, '.dagu/vendor');
+  const patches = readdirSync(dir).filter(name => /^workflow-kit-.*\.patch$/.test(name)).sort();
+  if (!patches.length) return '';
+  // Apply in the scratch index, not in either checkout. The gate verifies
+  // the generated VERSION and SHA256SUMS separately from the runtime files.
+  const index = [...expected].map(([path, { mode, blob }]) => `${mode} ${blob}\t${vendor}/${path}\0`).join('');
+  requireThat(git(['update-index', '-z', '--index-info'], index).status === 0, 'Could not stage pinned workflow-kit files', EXIT.unavailable);
+  for (const name of patches) {
+    const path = join(dir, name);
+    const patch = git(['apply', '--cached', '--whitespace=nowarn', `--exclude=${vendor}/VERSION`,
+      `--exclude=${vendor}/SHA256SUMS`, `--include=${vendor}/**`, '--', path]);
+    if (patch.status !== 0) return `Could not apply workflow-kit patch ${name}: ${patch.stderr.toString('utf8').trim()}`;
+  }
+  const staged = git(['ls-files', '--stage', '-z']);
+  requireThat(staged.status === 0, 'Could not read patched workflow-kit files', EXIT.unavailable);
+  expected.clear();
+  for (const entry of staged.stdout.toString('utf8').split('\0').filter(Boolean)) {
+    const match = /^(100644|100755) ([0-9a-f]{40}) 0\t(.+)$/.exec(entry);
+    if (!match || !match[3].startsWith(`${vendor}/`)) return `Unsupported entry in patched workflow-kit: ${entry}`;
+    expected.set(match[3].slice(vendor.length + 1), { mode: match[1], blob: match[2] });
+  }
+  return '';
+}
+
 export function daguGate(args) {
-  const { values } = options(args, { repo: { type: 'string' }, version: { type: 'string' }, base: { type: 'string' },
+  const { values } = options(args, { repo: { type: 'string' }, version: { type: 'string' }, base: { type: 'string' }, 'lane-repo': { type: 'string' },
     'verify-package': { type: 'boolean' }, 'allow-kit-upgrade': { type: 'boolean' } });
   const root = resolve(values.repo ?? process.cwd());
   const version = values.version ?? process.env.A4S_WORKFLOW_KIT_VERSION;
-  requireThat(typeof version === 'string' && pin.test(version), 'dagu-gate [--repo DIR] --version a4s@SHA (or A4S_WORKFLOW_KIT_VERSION) [--verify-package --base REF]');
+  requireThat(typeof version === 'string' && pin.test(version), 'dagu-gate [--repo DIR] --version a4s@SHA (or A4S_WORKFLOW_KIT_VERSION) [--verify-package --base REF [--lane-repo OWNER/REPO]]');
   requireThat(!values['allow-kit-upgrade'] || values['verify-package'], '--allow-kit-upgrade requires --verify-package');
   requireThat(!values['verify-package'] || text(values.base), '--verify-package requires --base');
   directory(root);
   try {
     withTemporaryDaguHome(env => checkCandidate(root, values['allow-kit-upgrade'] ? '' : version, env));
+    if (values['verify-package']) {
+      const mismatch = pinnedPackageMismatch(root, /** @type {string} */ (values.base), values['lane-repo']);
+      if (mismatch) throw new KitError(EXIT.reject, mismatch);
+    }
   } catch (error) {
     console.error(`workflow-kit dagu-gate: ${error.message}`);
     return error.status === EXIT.reject ? EXIT.reject : EXIT.unavailable;
-  }
-  if (values['verify-package']) {
-    // Compare against the pinned package after verifying the vendor manifest.
-    const mismatch = pinnedPackageMismatch(root, /** @type {string} */ (values.base));
-    if (mismatch) {
-      console.error(`workflow-kit dagu-gate: ${mismatch}`);
-      return EXIT.reject;
-    }
   }
   return EXIT.pass;
 }

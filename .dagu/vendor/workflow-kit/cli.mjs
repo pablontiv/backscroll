@@ -13,8 +13,10 @@ import { attempt } from './lib/attempt.mjs';
 import { prCi } from './lib/pr-ci.mjs';
 import { experiment } from './lib/experiment.mjs';
 import { rca } from './lib/rca.mjs';
+import { issueHygiene } from './lib/issue-hygiene.mjs';
 
-const commands = new Map(Object.entries({ select, notify, prune, freeze, delivery, attempt, experiment, rca, 'pr-ci': prCi,
+const commands = new Map(Object.entries({ select, notify, prune, freeze, delivery, attempt, experiment, rca,
+  'issue-hygiene': issueHygiene, 'pr-ci': prCi,
   'harness-report': harnessReport, 'experiment-report': experimentReport, 'dagu-gate': daguGate }));
 main(() => {
   const [command, ...args] = process.argv.slice(2);

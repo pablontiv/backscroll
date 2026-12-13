@@ -2,7 +2,7 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWrite, directory, EXIT, finalLine, identifier, KitError, lstat, requireThat, run } from './runtime.mjs';
-import { context, emit, oid, readFile, readJson, roleBrief, writeJson } from './lane.mjs';
+import { context, emit, oid, readFile, readJson, rolePrompt, writeJson } from './lane.mjs';
 import { git, gitRun, hook, withRun } from './delivery.mjs';
 import { recordHarnessBlock } from './harness-report.mjs';
 import { ciDeadline, land } from './pr-ci.mjs';
@@ -24,10 +24,14 @@ export function readBlock(c, step, artifact) {
   return block?.step === step && block.kind === 'task' ? block : undefined;
 }
 
-export function stageHandoff(c, role, roleFile, purpose, files) {
-  const dir = join(c.sessions, role);
+export function stageHandoff(c, base, dir, role, purpose, files) {
   directory(dir);
-  atomicWrite(join(dir, 'role.md'), roleBrief(c, roleFile, purpose));
+  requireThat(oid.test(base), 'Missing or invalid base for Pi handoff', EXIT.unavailable);
+  const atBase = args => git(c.path, ['--no-replace-objects', ...args]);
+  // Check presence separately so an absent file is optional, but a Git failure is not.
+  const mode = atBase(['ls-tree', '--format=%(objectmode)', base, '--', 'AGENTS.md']).trim();
+  const baseAgents = mode.startsWith('100') ? atBase(['show', `${base}:AGENTS.md`]) : undefined;
+  atomicWrite(join(dir, 'role.md'), rolePrompt(c, role, purpose, baseAgents));
   for (const [name, data] of Object.entries(files)) atomicWrite(join(dir, name), data);
   return dir;
 }
@@ -40,7 +44,8 @@ export function attempt(args) {
 }
 
 function advance(c, id) {
-  requireThat(readJson(join(c.runState, 'prepared.json')) && directory(c.path), 'Run has not been prepared');
+  const prepared = readJson(join(c.runState, 'prepared.json'));
+  requireThat(prepared && directory(c.path), 'Run has not been prepared');
   const ledgerFile = join(c.runState, 'attempt-ledger.json');
   const ledger = readJson(ledgerFile) ?? { count: 0, revalidate: false };
   const dir = join(c.runState, 'attempts', id);
@@ -79,7 +84,7 @@ function advance(c, id) {
     const files = { 'issue.json': readFile(join(c.runState, 'issue.json')), 'gate.log': read('gate.log'),
       'diff.md': read('diff.md'), 'experiment.log': read('experiment.log') };
     if (c.config.repair && a.experimentPlan !== 'skip' && lstat(join(dir, 'experiment.sh'))) files['experiment.sh'] = read('experiment.sh');
-    const qaDir = stageHandoff(c, 'qa', 'qa', 'Review the unchanged candidate and private evidence. Finish with VERDICT: PASS, VERDICT: FAIL, or a structured BLOCKED verdict.', files);
+    const qaDir = stageHandoff(c, a.base, qa, 'qa', 'Review the unchanged candidate and private evidence. Finish with VERDICT: PASS, VERDICT: FAIL, or a structured BLOCKED verdict.', files);
     return progress('experiment_checked', { passed: true, repair: false, qa_dir: qaDir });
   }
   if (c.step === 'begin') {
@@ -97,7 +102,7 @@ function advance(c, id) {
       const issue = readFile(join(c.runState, 'issue.json'));
       const prior = ledger.diagnostics ? `\nPrevious rejection\n${ledger.diagnostics}\n` : '';
       const brief = `${c.config.repo}#${c.issue} against origin/${c.config.base}.\n\n${issue}\nImplementation attempt ${ledger.count + 1} of ${c.config.max}. Commit the candidate in this checkout.\n${prior}`;
-      begin.implementation_dir = stageHandoff(c, 'implement', 'impl', 'Read implementation.md and commit your candidate. Report unavailable prerequisites with a structured BLOCKED verdict.', { 'implementation.md': brief });
+      begin.implementation_dir = stageHandoff(c, prepared.base_commit, join(c.sessions, 'implement'), 'impl', 'Read implementation.md and commit your candidate. Report unavailable prerequisites with a structured BLOCKED verdict.', { 'implementation.md': brief });
     }
     a = { phase: 'begun', begin };
     if (!begin.validate) {
@@ -185,8 +190,8 @@ function advance(c, id) {
         const args = [cli, 'dagu-gate', '--repo', c.path, '--version', c.config.env.KIT_VERSION];
         // The lane consumes the kit by version. Package source changes keep the
         // pinned copy; a re-vendor (authorized by the committed diff after rebase)
-        // may change the pin and must match the package at that pin on the base.
-        if (a.kit?.vendor) args.push('--verify-package', '--allow-kit-upgrade', '--base', a.base);
+        // may change the pin and must match the package at that pin in A4S.
+        if (a.kit?.vendor) args.push('--verify-package', '--allow-kit-upgrade', '--base', a.base, '--lane-repo', c.config.repo);
         const result = run(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
         append('gate.log', Buffer.concat([result.stdout, result.stderr]));
         requireThat(result.status === 0 || result.status === EXIT.reject, 'Dagu gate could not run', result.status);
@@ -197,7 +202,7 @@ function advance(c, id) {
         return reject('gate', `${gates} rejected the candidate.`, read('gate.log'));
       }
       if (!unchanged(c, a)) return reject('gate', 'Gate changed the validated checkout.', read('gate.log'));
-      const authorDir = c.config.inline ? stageHandoff(c, 'experiment_author', 'experiment',
+      const authorDir = c.config.inline ? stageHandoff(c, a.base, join(c.sessions, 'experiment_author'), 'experiment',
         'Prepare the inline experiment evidence as instructed by the lane. Report unavailable prerequisites with a structured BLOCKED verdict.', {
           'issue.json': readFile(join(c.runState, 'issue.json')), 'gate.log': read('gate.log'), 'diff.md': read('diff.md'),
         }) : undefined;

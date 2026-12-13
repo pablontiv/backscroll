@@ -5,6 +5,8 @@ import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, ls
 import { context, emit, json, oid, readFile, readJson, writeJson } from './lane.mjs';
 import { findIssue } from './select.mjs';
 import { coolingDown, recordInfrastructure } from './infra-cooldown.mjs';
+import { requestIssueHygiene } from './issue-hygiene.mjs';
+import { postLandHostSetup, postLandHostSetupHeading } from './issue-shape.mjs';
 import { prune } from './prune.mjs';
 
 export function gh(c, args, overrides = {}) {
@@ -18,7 +20,7 @@ const issueUrl = c => `https://github.com/${c.config.repo}/issues/${c.issue}`;
 export function selectRun(c) {
   if (c.experiment && c.config.experimentLiveHost && !c.issue) return emit({ number: 0 });
   const number = findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue,
-    c.config.infraCooldown ? c.state : undefined);
+    c.config.infraCooldown ? c.state : undefined, c.experiment ? undefined : () => requestIssueHygiene(c.config));
   emit(number === undefined ? { number: 0 } : { number });
 }
 
@@ -225,7 +227,7 @@ export function prepareRun(c) {
     requireThat(directory(directoryPath, { missing: true }) && lstat(join(directoryPath, 'gate-code.sh'))?.isFile(),
       'Missing required lane hook: gate-code.sh', EXIT.unavailable);
   }
-  for (const name of c.experiment ? ['preflight'] : ['preflight', 'install']) {
+  for (const name of ['preflight', 'install']) {
     const result = hook(c, name, { phase: 'prepare', env: { BASE_COMMIT: sha } });
     if (result.log) process.stderr.write(result.log);
     requireThat(result.status === 0, `${name} failed during preparation`, result.status === EXIT.reject ? EXIT.unavailable : result.status);
@@ -350,7 +352,11 @@ export function delivery(args) {
       const ledger = readJson(join(r.runState, 'attempt-ledger.json'));
       const commit = ledger?.result?.commit;
       requireThat(ledger?.result?.outcome === 'pass' && oid.test(commit) && (!r.values.commit || r.values.commit === commit), 'No confirmed delivery to close');
-      commentOnce(r, 'delivered', `Delivered to ${r.config.base} at ${commit} via Dagu run ${r.runId}.`);
+      // Use the prepared snapshot so retries generate the same comment even if the issue was edited.
+      const issue = readJson(join(r.runState, 'issue.json'));
+      const setup = postLandHostSetup(issue?.body ?? '');
+      const pending = setup ? `\n\n## ${postLandHostSetupHeading}\n\nManual follow-up (not run by delivery):\n\n${setup}` : '';
+      commentOnce(r, 'delivered', `Delivered to ${r.config.base} at ${commit} via Dagu run ${r.runId}.${pending}`);
       issueClose(r);
     });
     case 'escalate': return completeDelivery(c, r => {

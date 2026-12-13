@@ -1,14 +1,15 @@
 import { checked, EXIT, options, positive, repoSlug, requireThat, text } from './runtime.mjs';
 import { coolingDown } from './infra-cooldown.mjs';
+import { issueShapeErrors } from './issue-shape.mjs';
 
 export const POLICY_VERSION = 1;
-const query = `query($owner: String!, $repo: String!, $endCursor: String) {
+const query = includeBody => `query($owner: String!, $repo: String!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
     nameWithOwner
     issues(first: 100, states: OPEN, after: $endCursor) {
       totalCount pageInfo { hasNextPage endCursor }
       nodes {
-        id number state
+        id number state${includeBody ? ' body' : ''}
         issueDependenciesSummary { blockedBy }
         labels(first: 100) { totalCount pageInfo { hasNextPage endCursor } nodes { name } }
         issueFieldValues(first: 100) {
@@ -107,13 +108,20 @@ export function select(args) {
   if (selected !== undefined) process.stdout.write(`${selected}\n`);
 }
 
-/** @param {string} repo @param {string} mode @param {string} [issue] @param {string} [cooldownState] */
-export function findIssue(repo, mode, issue, cooldownState) {
+/**
+ * @param {string} repo @param {string} mode @param {string} [issue] @param {string} [cooldownState]
+ * @param {() => void} [onInvalidShape]
+ */
+export function findIssue(repo, mode, issue, cooldownState, onInvalidShape) {
   const [owner, name] = repo.split('/');
   const output = checked('gh', ['api', 'graphql', '--hostname', 'github.com', '--paginate', '--slurp',
-    '-f', `owner=${owner}`, '-f', `repo=${name}`, '-f', `query=${query}`], EXIT.transient,
+    '-f', `owner=${owner}`, '-f', `repo=${name}`, '-f', `query=${query(Boolean(onInvalidShape))}`], EXIT.transient,
   { env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
   let pages;
   try { pages = JSON.parse(output); } catch { integrity(false, 'invalid JSON'); }
-  return chooseIssue(pages, repo, mode, issue, cooldownState);
+  const selected = chooseIssue(pages, repo, mode, issue, cooldownState);
+  // Body shape is advisory and never participates in the eligibility decision.
+  if (onInvalidShape && pages.some(({ data }) => data.repository.issues.nodes.some(({ body }) =>
+    (typeof body === 'string' || body === null) && issueShapeErrors(body ?? '').length))) onInvalidShape();
+  return selected;
 }

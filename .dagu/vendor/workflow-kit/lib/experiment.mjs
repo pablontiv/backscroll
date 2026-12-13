@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { atomicWrite, directory, EXIT, finalLine, KitError, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
-import { context, emit, readFile, readJson, roleBrief, writeJson } from './lane.mjs';
+import { context, emit, readFile, readJson, writeJson } from './lane.mjs';
 import { blockIssue, cleanup, commentOnce, hook, infrastructure, issueClose, notifyEscalation, notifyRun, prepareRun, pruneRun, reserve, selectRun, withRun } from './delivery.mjs';
 import { readBlock, stageHandoff } from './attempt.mjs';
 import { readReport, unsafeText } from './experiment-report.mjs';
@@ -29,7 +29,8 @@ export function experiment(args) {
 }
 
 function advance(c) {
-  requireThat(readJson(join(c.runState, 'prepared.json')), 'Experiment has not been prepared');
+  const prepared = readJson(join(c.runState, 'prepared.json'));
+  requireThat(prepared, 'Experiment has not been prepared');
   const review = join(c.runState, 'review');
   const runner = join(c.sessions, 'runner');
   directory(review);
@@ -63,10 +64,10 @@ function advance(c) {
         rmSync(join(c.runState, 'harness-block.json'), { force: true });
       }
       const snapshot = readFile(join(c.runState, 'issue.json'));
-      stageHandoff(c, 'runner', 'experiment-runner', 'Run the requested experiment only within lane authorization. Write report.md in the runner session, not the checkout. Start with VERDICT: PASS, FAIL, or INCONCLUSIVE; then Summary:, a blank line, and evidence. Include BINARY EVIDENCE: where the lane requests it.', { 'issue.json': snapshot });
+      const files = { 'issue.json': snapshot };
+      stageHandoff(c, prepared.base_commit, runner, 'experiment-runner', 'Run the requested experiment only within lane authorization. Write report.md in the runner session, not the checkout. Start with VERDICT: PASS, FAIL, or INCONCLUSIVE; then Summary:, a blank line, and evidence. Include BINARY EVIDENCE: where the lane requests it.', files);
       const seal = c.config.experimentLiveHost ? ' Include REPORT SHA256: <hex> before your final verdict.' : '';
-      atomicWrite(join(review, 'role.md'), roleBrief(c, 'experiment-reviewer', `Independently review the staged report and offline check status. Use flags.txt as a hint, not a verdict; check the whole report for unsafe public disclosure. Never run candidate files on the host. Give VERDICT: PASS, VERDICT: FAIL [evidence|verdict|privacy], or a structured BLOCKED verdict.${seal}`));
-      atomicWrite(join(review, 'issue.json'), snapshot);
+      stageHandoff(c, prepared.base_commit, review, 'experiment-reviewer', `Independently review the staged report and offline check status. Use flags.txt as a hint, not a verdict; check the whole report for unsafe public disclosure. Never run candidate files on the host. Give VERDICT: PASS, VERDICT: FAIL [evidence|verdict|privacy], or a structured BLOCKED verdict.${seal}`, files);
       return transition('rendered', {}, { runner_dir: runner, review_dir: review, reviewer_session: join(c.sessions, 'reviewer'),
         runner_model: c.config.env.IMPL_MODEL, reviewer_model: c.config.env.QA_MODEL });
     }
