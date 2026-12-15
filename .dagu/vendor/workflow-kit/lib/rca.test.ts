@@ -1,11 +1,13 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, readdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { gh, issueView, notifyRun } from './delivery.mjs';
+import { commentOnce, gh, issueClose, issueView, notifyRun } from './delivery.mjs';
 import { rca } from './rca.mjs';
 import { chooseIssue } from './select.mjs';
 import { issueHygiene } from './issue-hygiene.mjs';
+import { admit, gateDir, previewNotice } from './rca-gate.mjs';
 
 const { create, hygieneGh, enqueue } = vi.hoisted(() => ({ create: vi.fn(), hygieneGh: vi.fn(), enqueue: vi.fn() }));
 vi.mock('./runtime.mjs', async importOriginal => {
@@ -16,11 +18,10 @@ vi.mock('./runtime.mjs', async importOriginal => {
         : args[1]?.includes('enqueue') && enqueue.getMockImplementation() ? enqueue(...args) : runtime.checked(...args) };
 });
 
-vi.mock('./delivery.mjs', () => ({ commentOnce: vi.fn(), gh: vi.fn(), issueView: vi.fn(), notifyRun: vi.fn() }));
+vi.mock('./delivery.mjs', () => ({ commentOnce: vi.fn(), gh: vi.fn(), issueClose: vi.fn(), issueView: vi.fn(), notifyRun: vi.fn() }));
 
 const incident = { dag: 'example', runId: 'incident', issue: '42' };
 const issueUrl = 'https://github.com/owner/example/issues/42';
-const healthUrl = 'https://github.com/pablontiv/a4s/issues/999';
 const kind = 'infrastructure';
 let root: string, store: string, state: string, work: string, dags: string;
 
@@ -70,6 +71,7 @@ esac
   for (const [key, value] of Object.entries({ LANE: 'example', DAG: 'example', RUN_ID: 'incident', ISSUE: '42', KIND: kind,
     DAGU_DAGS_DIR: dags, DAGU_BIN: dagu, RCA_TEST_STORE: store, RCA_TEST_ACTIVE: '[]' })) vi.stubEnv(key, value);
   vi.mocked(issueView).mockReturnValue({ number: 42, url: issueUrl, state: 'OPEN', title: 'Fix delivery', body: '', labels: [] });
+  vi.mocked(notifyRun).mockReturnValue(true);
   vi.spyOn(console, 'log').mockImplementation(() => {});
 });
 
@@ -111,6 +113,9 @@ describe('RCA collection from Dagu 2.28', () => {
     ]);
     command('collect');
     expect(read('evidence.json')).toMatchObject({ stage: 'implement', excerpts: ['Gateway rejected the connection', 'Starting the implementation agent'],
+      logFiles: [{ label: 'step stderr', path: join(root, 'implement.err') }, { label: 'step stdout', path: join(root, 'implement.out') }],
+      owningRepo: { name: 'example', repo: 'owner/example', root: join(root, 'example'), base: 'main' },
+      registeredLanes: { sibling: { repo: 'owner/sibling', root: join(root, 'sibling') } },
       missingIncident: [], history: [{ runId: 'other', gaps: ['missing step stderr', 'missing usable failure logs'] }] });
     expect(console.log).toHaveBeenCalledWith(expect.stringContaining('"analyze":"yes"'));
     verdict();
@@ -156,47 +161,21 @@ describe('RCA collection from Dagu 2.28', () => {
     expect(gh).not.toHaveBeenCalled();
   });
 
-  it.each(['cap', 'task block'])('escalates a %s without opening a health issue', (outcome) => {
-    handoff('implement');
-    if (outcome === 'cap') {
-      file(join(state, 'rca/attempts/example#42.json'), JSON.stringify({ attempts: 2, events: { first: {}, second: {} } }));
-    } else {
-      file(join(state, 'runs/incident/attempt-ledger.json'), JSON.stringify({ result: { outcome: 'blocked' } }));
-    }
-    command('collect');
-    expect(read('evidence.json')).toMatchObject({ missingEvidenceFailure: false });
-    if (outcome === 'task block') verdict({ classification: 'rule-conflict', task_reason: 'design' });
-    command('plan');
-    expect(read('plan.json')).toMatchObject({ route: 'escalate_t3', reason: expect.stringMatching(new RegExp(outcome, 'i')) });
-    command('escalate-t3');
-    expect(notifyRun).toHaveBeenCalledOnce();
-    expect(gh).not.toHaveBeenCalled();
-  });
-
-  it('reports each pruned incident but creates only one open RCA-health issue across skips', () => {
-    let openIssue: { html_url: string; body: string } | undefined;
-    let created = 0;
-    vi.mocked(gh).mockImplementation((_, args, options) => {
-      if (args[0] === 'api') return JSON.stringify([openIssue ? [openIssue] : []]);
-      expect(args.slice(0, 4)).toEqual(['issue', 'create', '--repo', 'pablontiv/a4s']);
-      created++;
-      openIssue = { html_url: healthUrl, body: String(options?.input) };
-      return healthUrl;
-    });
-    for (const name of ['pruned-incident', 'another-pruned-incident']) {
-      vi.stubEnv('RUN_ID', name);
-      const dir = join(state, 'runs', name);
-      file(join(dir, `rca-${kind}.json`), JSON.stringify({ ...incident, runId: name, stage: 'implement', detail: 'Original incident alert' }));
+  it('keeps pruned incidents analyzable and records fallback without notices or health issues', () => {
+    for (const runId of ['pruned', 'another-pruned']) {
+      vi.stubEnv('RUN_ID', runId);
+      file(join(state, 'runs', runId, `rca-${kind}.json`), JSON.stringify({ ...incident, runId, stage: 'implement' }));
       command('collect');
-      expect(console.log).toHaveBeenCalledWith(expect.stringContaining('"missing":"yes"'));
+      expect(console.log).toHaveBeenLastCalledWith(expect.stringContaining('"analyze":"yes"'));
       expect(read('evidence.json').missingIncident).toContain('incident run not retained or unreadable');
-      expect(() => command('plan')).toThrow(/Missing incident evidence/);
       command('fallback');
+      const path = join(dags, '.dag-rca/history', `${runId}.json`);
+      expect(JSON.parse(readFileSync(path, 'utf8')).incidents[`example:${runId}:${kind}`]).toMatchObject({
+        diagnosis: 'missing or invalid checked attempt', stage: 'implement',
+      });
     }
-    expect(notifyRun).toHaveBeenCalledTimes(2);
-    expect(notifyRun).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), expect.stringContaining('Original incident alert'), true, { required: true });
-    expect(created).toBe(1);
-    expect(console.log).toHaveBeenCalledWith(`RCA health issue: ${healthUrl}`);
+    expect(notifyRun).not.toHaveBeenCalled();
+    expect(gh).not.toHaveBeenCalled();
   });
 });
 
@@ -235,6 +214,11 @@ function github() {
   vi.mocked(issueView).mockImplementation(c => issues.get(`https://github.com/${c.config.repo}/issues/${c.issue}`));
   vi.mocked(gh).mockImplementation((_, args) => {
     const tail = args.at(-1)!;
+    if (args[0] === 'issue' && args[1] === 'view') return JSON.stringify({ state: issues.get(args[2])?.state });
+    if (args[0] === 'issue' && args[1] === 'reopen') {
+      issues.get(args[2])!.state = 'OPEN';
+      return '';
+    }
     if (args[0] === 'repo') return JSON.stringify({ nameWithOwner: 'owner/platform', isArchived: false, isDisabled: false });
     if (args[1] === 'user') return '{"login":"automation"}';
     if (tail.includes('state=all')) return JSON.stringify([[...issues.values()].filter(i => i.url === rootUrl).map(i => ({ body: i.body, html_url: i.url, labels: i.labels, state: i.state.toLowerCase() }))]);
@@ -266,13 +250,13 @@ function github() {
 function detected(lane = 'example', issue = '42', run = 'incident', overrides: Record<string, unknown> = {}, releasable = false) {
   for (const [key, value] of Object.entries({ LANE: lane, DAG: lane, RUN_ID: run, ISSUE: issue, KIND: kind })) vi.stubEnv(key, value);
   const identity = [lane, lane, run, issue, kind].join(':');
-  file(join(work, 'evidence.json'), JSON.stringify({ identity, missingIncident: [], stage: 'implement', releasable,
+  file(join(work, 'evidence.json'), JSON.stringify({ identity, missingIncident: [], stage: 'implement', detail: 'Gateway rejected the connection', releasable,
     current: { startedAt: '2026-12-12T14:00:00Z' }, ...overrides }));
 }
 
 function sweep() {
   for (const key of ['LANE', 'DAG', 'RUN_ID', 'ISSUE', 'KIND']) vi.stubEnv(key, '');
-  command('collect');
+  command('reconcile');
 }
 
 function fileCause(lane?: string, issue?: string) {
@@ -292,7 +276,7 @@ describe('autonomous RCA actions', () => {
       verdict({ recurrence: true });
       command('plan');
       if (run === 'capped') {
-        expect(read('plan.json').reason).toMatch(/cap/);
+        expect(read('plan.json').reason).toBe('Cause or issue reached the failure limit');
         command('escalate-t3');
       } else {
         expect(read('plan.json').route).toBe('requeue');
@@ -301,6 +285,13 @@ describe('autonomous RCA actions', () => {
         expect(notifyRun).not.toHaveBeenCalled();
       }
     }
+    expect(notifyRun).toHaveBeenCalledOnce();
+    const packet = vi.mocked(notifyRun).mock.calls[0][2];
+    expect(packet).toMatch(/Attempt 1: example run first, issue 42, stage implement/);
+    expect(packet).toMatch(/Attempt 2: example run second, issue 42, stage implement/);
+    expect(packet).toMatch(/Attempt 3: example run capped, issue 42, stage implement/);
+    expect(packet).toContain('Action: requeue');
+    command('fallback');
     expect(notifyRun).toHaveBeenCalledOnce();
   });
 
@@ -315,10 +306,9 @@ describe('autonomous RCA actions', () => {
     vi.mocked(console.log).mockClear();
     const diagnostics = vi.spyOn(console, 'error').mockImplementation(() => {});
     sweep();
-    const stdout = vi.mocked(console.log).mock.calls.map(([line]) => line).join('\n');
-    expect(JSON.parse(stdout)).toMatchObject({ analyze: 'no', missing: 'no' });
     expect(diagnostics).toHaveBeenCalledWith(`RCA linked ${issueUrl} as blocked by ${rootUrl}`);
     fileCause('sibling');
+    // This incident is the same sibling run, so it must not count again.
     fileCause('sibling', '43');
     expect(create).toHaveBeenCalledOnce();
     for (const issue of [hub.first, hub.second, hub.third]) {
@@ -348,34 +338,53 @@ describe('autonomous RCA actions', () => {
     expect(hub.selectable(hub.first)).toBeUndefined();
   });
 
-  it('reuses a marker after a lost create response, but rejects cycles and RCA-of-RCA', () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+  it('starts a fresh notice cycle when a closed root-cause issue releases delivery', () => {
+    const hub = github();
+    fileCause();
+    const gate = gateDir(dags);
+    const event = { repo: 'owner/example', causeRepo: ticket.owner_repo, cause: ticket.cause_key, issue: 42 };
+    admit(gate, { ...event, runId: 'second' });
+    expect(admit(gate, { ...event, runId: 'third' }, { deliver: () => join(gate, 'thread') }).action).toBe('notify');
+    const recurrence = { ...event, runId: 'recurrence' };
+    expect(previewNotice(gate, recurrence).action).toBe('already-notified');
+
+    hub.issues.get(rootUrl)!.state = 'CLOSED';
+    sweep();
+    expect(hub.selectable(hub.first)).toBe(42);
+    expect(previewNotice(gate, recurrence)).toMatchObject({ action: 'queue', failures: 1 });
+    expect(notifyRun).not.toHaveBeenCalled();
+  });
+
+  it('reads back a lost issue creation and reopens a closed root cause on recurrence', () => {
     const hub = github();
     hub.loseCreate();
     fileCause();
+    sweep();
     const blocker = hub.issues.get(rootUrl)!;
-    blocker.blockers.push(hub.second.url);
-    fileCause('sibling');
-    expect(hub.second.blockers).toEqual([]);
-    blocker.blockers.length = 0;
-    fileCause('sibling', '43');
-    expect(hub.third.blockers).toEqual([rootUrl]);
-    expect(create).toHaveBeenCalledOnce();
-    detected('example', '42', 'root-failed', { issue: { state: 'OPEN', rootCause: true } });
+    expect(hub.first.blockers).toEqual([rootUrl]);
+    blocker.state = 'CLOSED';
+    detected('example', '42', 'recurrence');
     verdict(ticket);
     command('plan');
-    expect(read('plan.json').reason).toMatch(/root-cause issue failed/);
-    sweep();
-    expect(hub.first.blockers).toEqual([rootUrl]);
-    expect(notifyRun).toHaveBeenCalledOnce();
+    command('file-issue');
+    expect(blocker.state).toBe('OPEN');
+    expect(hub.first.labels).toEqual([{ name: 'blocked' }]);
+    expect(gh).toHaveBeenCalledWith(expect.anything(), ['issue', 'reopen', rootUrl]);
+    expect(commentOnce).toHaveBeenCalledWith(expect.anything(), 'rca-recurrence', expect.stringContaining('example run recurrence'));
+    expect(causeRecords()[0]).toMatchObject({ status: 'reopened', issueUrl: rootUrl, attempts: [
+      { runId: 'incident' }, { runId: 'recurrence', recurrence: true },
+    ] });
+    expect(create).toHaveBeenCalledOnce();
+    expect(notifyRun).not.toHaveBeenCalled();
   });
 
-  it('uses evidence of a network outage when the RCA analyzer is also down', () => {
+  it('retains the hold and defers when the RCA analyzer is down', () => {
     const hub = github();
     hub.label(hub.first, 'labeled');
     detected('example', '42', 'incident', { excerpts: ['GitHub DNS lookup failed'] }, true);
     command('fallback');
-    expect(hub.selectable(hub.first)).toBe(42);
+    expect(hub.selectable(hub.first)).toBeUndefined();
+    expect(readdirSync(join(dags, '.dag-rca/gate/deferred'))).toHaveLength(1);
     expect(notifyRun).not.toHaveBeenCalled();
   });
 
@@ -418,7 +427,9 @@ describe('autonomous RCA actions', () => {
 
   it.each([
     ['criteria-conflict', 'issue_hygiene'], ['credential-enrollment', 'enroll_credential'],
-    ['credential-change', 'escalate_t3'], ['physical-evidence', 'escalate_t3'], ['design', 'escalate_t3'], ['rule-change', 'escalate_t3'],
+    ['new-permission', 'requeue'], ['spending', 'requeue'],
+    ['physical-action', 'requeue'], ['unconfirmed-hardware-cleanup', 'requeue'],
+    ['design', 'requeue'], ['rule-change', 'requeue'],
   ])('analyzes a task block and routes %s to %s', (task_reason, route) => {
     failureWithLogs();
     file(join(state, 'runs/incident/harness-block.json'), JSON.stringify({ kind: 'task' }));
@@ -432,5 +443,207 @@ describe('autonomous RCA actions', () => {
       expect(notifyRun).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('agent'),
         expect.stringContaining('Do not request, print, copy into chat, or disclose the token'), false, { required: true });
     }
+  });
+});
+
+function causeRecords() {
+  const queue = join(dags, '.dag-rca');
+  return readdirSync(queue).filter(name => /^cause-.*\.json$/.test(name))
+    .map(name => JSON.parse(readFileSync(join(queue, name), 'utf8')));
+}
+
+describe('durable cause recovery', () => {
+  it('uses the same T3 tracking files when a third-attempt notice loses its response', () => {
+    const sent = new Map<string, string>();
+    vi.mocked(notifyRun).mockImplementation((_, _kind, message, _rca, options) => {
+      expect(options).toMatchObject({
+        required: true, stateFile: expect.stringMatching(/t3-thread-cause-[a-f0-9]{64}$/),
+        untrackedStartFile: expect.stringMatching(/t3-untracked-cause-[a-f0-9]{64}$/),
+      });
+      const path = (options as { stateFile: string }).stateFile;
+      if (!sent.has(path)) {
+        sent.set(path, message);
+        throw Error('lost notification response');
+      }
+      return true;
+    });
+    for (const run of ['first', 'second', 'third']) {
+      detected('example', '42', run);
+      verdict();
+      if (run === 'third') expect(() => command('fallback')).toThrow(/lost notification response/);
+      else {
+        command('fallback');
+        expect(notifyRun).not.toHaveBeenCalled();
+      }
+    }
+    expect(causeRecords()[0]).toMatchObject({ notified: false, status: 'open' });
+    command('fallback');
+    sweep();
+    expect(sent.size).toBe(1);
+    expect([...sent.values()][0]).toMatch(/Attempt 1:[\s\S]*run first[\s\S]*Attempt 2:[\s\S]*run second[\s\S]*Attempt 3:[\s\S]*run third/);
+    expect(causeRecords()[0]).toMatchObject({ notified: true, status: 'escalated', attempts: [{}, {}, {}] });
+  });
+
+  it('counts distinct run incidents across affected issues and registered lanes', () => {
+    github();
+    for (const [lane, issue, run] of [['example', '42', 'first'], ['sibling', '42', 'second'], ['sibling', '43', 'third']]) {
+      detected(lane, issue, run);
+      verdict({ owner_repo: 'OWNER/platform', cause_key: 'agent.provider' });
+      command('plan');
+      command(run === 'third' ? 'escalate-t3' : 'requeue');
+    }
+    expect(causeRecords()).toHaveLength(1);
+    expect(causeRecords()[0].attempts).toHaveLength(3);
+    expect(notifyRun).toHaveBeenCalledOnce();
+  });
+
+  it.each(['issue-local', 'ambiguous'])('requeues a low-confidence %s verdict without a thread', classification => {
+    detected();
+    verdict({ classification, confidence: 0.1 });
+    command('plan');
+    expect(read('plan.json').route).toBe('requeue');
+    command('requeue');
+    expect(causeRecords()[0]).toMatchObject({ cause: 'fallback-42-implement', attempts: [{ action: 'requeue' }] });
+    expect(notifyRun).not.toHaveBeenCalled();
+  });
+});
+
+function experimentLane(issue: string, run: string, kind: string) {
+  const laneRoot = join(root, 'example', '.dagu');
+  const dag = 'example-experiment';
+  const experimentState = join(laneRoot, 'retained');
+  const laneFile = join(laneRoot, 'lane.env');
+  file(laneFile, readFileSync(laneFile, 'utf8') + `EXPERIMENT_STATE_DIR=${experimentState}\n`);
+  file(join(laneRoot, `${dag}.yaml`), 'steps: []\n');
+  symlinkSync(join(laneRoot, `${dag}.yaml`), join(dags, `${dag}.yaml`));
+  vi.stubEnv('DAG', dag);
+  vi.stubEnv('ISSUE', issue);
+  vi.stubEnv('RUN_ID', run);
+  vi.stubEnv('KIND', kind);
+  return { laneFile, experimentState, runDir: join(experimentState, 'runs', run), dag };
+}
+
+describe('retained experiment RCA', () => {
+  it.each([['737', 'experiment_escalation', 'FAIL'], ['738', 'experiment_inconclusive', 'PASS']])(
+    're-reviews DHCP fixture issue %s from %s using retained evidence and publishes %s',
+    (issue, kind, outcome) => {
+      const run = 'dhcp-rejected';
+      const { laneFile, experimentState, runDir, dag } = experimentLane(issue, run, kind);
+      const retained = 'VERDICT: INCONCLUSIVE\nSummary: DHCP evidence needs a fresh review.\n\nThe retained capture contains the response.\n';
+      const draft = retained.replace('INCONCLUSIVE', outcome);
+      file(join(runDir, 'report.md'), retained);
+      file(join(runDir, 'experiment.json'), '{"phase":"rejected"}');
+      file(join(runDir, 'offline.log'), 'The DHCP criterion can be evaluated from the retained capture.');
+      file(join(runDir, 'review/offline.txt'), 'passed');
+      file(join(runDir, 'review/report.md'), retained);
+      file(join(runDir, 'review/flags.txt'), 'none');
+      file(join(experimentState, 'pi', run, 'reviewer', 'session.jsonl'), '{}');
+      enqueue.mockReturnValue('');
+      rca(['enqueue', '--lane', laneFile, '--run-id', run, '--dag', dag, '--issue', issue, '--kind', kind,
+        '--stage', 'review_report', '--detail', 'DHCP review rejected', '--releasable']);
+      expect(enqueue).toHaveBeenCalledWith(expect.anything(), ['--context', 'local', 'enqueue', 'dag-rca', '--params',
+        `LANE=example DAG=${dag} RUN_ID=${run} ISSUE=${issue} KIND=${kind}`], expect.anything(), expect.anything());
+      const url = `https://github.com/owner/example/issues/${issue}`;
+      const affected = { number: Number(issue), url, state: 'OPEN', title: 'Test DHCP', body: '', labels: [{ name: 'blocked' }] };
+      vi.mocked(issueView).mockReturnValue(affected);
+      vi.mocked(issueClose).mockImplementation(() => { affected.state = 'CLOSED'; });
+      vi.mocked(gh).mockImplementation((_, args) => {
+        if (args[1] === 'user') return '{"login":"automation"}';
+        if (args.at(-1)?.endsWith('/events?per_page=100')) {
+          return JSON.stringify([[{ id: 1, event: 'labeled', actor: { login: 'automation' }, label: { name: 'blocked' },
+            created_at: '2026-12-12T14:01:00Z' }]]);
+        }
+        expect(args).toEqual(['issue', 'edit', url, '--remove-label=blocked']);
+        affected.labels = [];
+        return '';
+      });
+      command('collect');
+      expect(read('evidence.json')).toMatchObject({ stage: 'review_report', logFiles: expect.arrayContaining(
+        ['experiment.json', 'report.md', 'offline.log', 'review/flags.txt', 'review/offline.txt', 'review/report.md']
+          .map(path => expect.objectContaining({ path: join(runDir, path) })),
+      ) });
+      expect(read('evidence.json').logFiles).toContainEqual(expect.objectContaining({ path: join(experimentState, 'pi', run, 'reviewer') }));
+      file(join(work, 'retained-report.md'), draft);
+      verdict({ classification: 'review-only' });
+      command('plan');
+      expect(read('plan.json').route).toBe('rereview_retained');
+      file(join(work, 'retained-review.txt'), `REPORT SHA256: ${read('retained-input.json').digest}\nAPPROVE ${outcome}\n`);
+      command('rereview-retained');
+      expect(commentOnce).toHaveBeenCalledWith(expect.anything(), 'experiment', expect.stringContaining(draft));
+      expect(issueClose).toHaveBeenCalledOnce();
+      expect(affected.labels).toEqual([]);
+      expect(causeRecords()[0].attempts[0]).toMatchObject({ action: 'rereview_retained', verified: true });
+      expect(notifyRun).toHaveBeenCalledTimes(outcome === 'PASS' ? 1 : 0);
+      if (outcome === 'PASS') {
+        expect(vi.mocked(notifyRun).mock.calls[0].slice(1)).toEqual(['experiment PASS', expect.stringContaining(url)]);
+      }
+    },
+  );
+});
+
+describe('isolated fix replay', () => {
+  it('lands only the independently approved commit and reopens the cause on a later incident', () => {
+    const primary = join(root, 'example');
+    const remote = join(root, 'origin.git');
+    const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    git(root, 'init', '--bare', '-b', 'main', remote);
+    git(primary, 'init', '-b', 'main');
+    git(primary, 'config', 'user.email', 'automation@example.org');
+    git(primary, 'config', 'user.name', 'Fixture');
+    git(primary, 'remote', 'add', 'origin', remote);
+    file(join(primary, 'check.txt'), 'original\n');
+    file(join(primary, '.dagu/gate.sh'), 'test "$(cat check.txt)" = fixed\n');
+    git(primary, 'add', '.');
+    git(primary, 'commit', '-m', 'Initial fixture');
+    git(primary, 'push', 'origin', 'main');
+    failureWithLogs();
+    command('collect');
+    command('checkout');
+    const path = join(work, 'checkout');
+    git(path, 'config', 'user.email', 'automation@example.org');
+    git(path, 'config', 'user.name', 'Fixture');
+    git(path, 'switch', '-c', 'rca-fixture');
+    file(join(path, 'check.txt'), 'fixed\n');
+    git(path, 'add', 'check.txt');
+    git(path, 'commit', '-m', 'Restore marker');
+    const sha = git(path, 'rev-parse', 'HEAD');
+    const pr = 'https://github.com/owner/example/pull/23';
+    let prState = 'OPEN';
+    vi.mocked(gh).mockImplementation((_, args) => {
+      if (args[1] === 'list') return '[]';
+      if (args[1] === 'create') return pr;
+      if (args[1] === 'view') return JSON.stringify({ url: pr, state: prState, headRefOid: sha, baseRefName: 'main', mergeCommit: { oid: sha } });
+      if (args[1] === 'checks') return '';
+      expect(args).toEqual(['pr', 'merge', pr, '--match-head-commit', sha, '--squash', '--delete-branch']);
+      git(path, 'push', 'origin', 'HEAD:main');
+      prState = 'MERGED';
+      return '';
+    });
+    verdict({ classification: 'systemic-pipeline', owner_repo: 'owner/example', cause_key: 'fixture.marker',
+      fix_branch: 'rca-fixture', verify_cmd: 'test "$(cat check.txt)" = fixed && printf replayed > "$RCA_WORK/replay-proof"' });
+    command('plan');
+    expect(readFileSync(join(work, 'qa-input.txt'), 'utf8')).toContain('+fixed');
+    file(join(work, 'qa.txt'), `APPROVE ${sha}\n`);
+    command('fix-pr');
+    expect(causeRecords()[0]).toMatchObject({ status: 'open', fixPr: pr, fixCommit: sha });
+    command('verify');
+    expect(readFileSync(join(work, 'replay-proof'), 'utf8')).toBe('replayed');
+    expect(readFileSync(join(primary, 'check.txt'), 'utf8')).toBe('original\n');
+    expect(git(primary, 'branch', '--show-current')).toBe('main');
+    expect(causeRecords()[0]).toMatchObject({ status: 'fixed', verifiedAt: expect.any(String), attempts: [{ verified: true }] });
+
+    detected('example', '42', 'returned');
+    verdict({ classification: 'ambiguous', owner_repo: 'owner/example', cause_key: 'fixture.marker' });
+    command('plan');
+    command('requeue');
+    expect(causeRecords()[0]).toMatchObject({ status: 'reopened', attempts: [{ verified: true }, { recurrence: true, verified: false }] });
+    expect(notifyRun).not.toHaveBeenCalled();
+
+    detected('example', '42', 'returned-again');
+    verdict({ classification: 'ambiguous', owner_repo: 'owner/example', cause_key: 'fixture.marker' });
+    command('plan');
+    command('requeue');
+    expect(notifyRun).not.toHaveBeenCalled();
+    expect(causeRecords()[0]).toMatchObject({ status: 'reopened', attempts: [{}, {}, {}] });
   });
 });

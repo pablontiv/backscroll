@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "${BASH_SOURCE[0]%/*}/../.."
+node --input-type=module <<'JS'
+import { auditLaneNotices } from './.dagu/vendor/workflow-kit/lib/notice-audit.mjs';
+const { ok, violations } = auditLaneNotices(process.cwd());
+for (const { file, line, reason } of violations) console.error(`${file}:${line}: ${reason}`);
+if (!ok) process.exitCode = 1;
+JS
+
 env -u GH_TOKEN -u GITHUB_TOKEN node .dagu/vendor/a4s/packages/factory/src/queue-conformance.mjs \
   --lane pablontiv/backscroll "$PWD" .dagu/queue-conformance-lifecycle.sh
 

@@ -3,7 +3,7 @@ import { readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { atomicWrite, directory, EXIT, finalLine, KitError, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
 import { context, emit, readFile, readJson, writeJson } from './lane.mjs';
-import { blockIssue, cleanup, commentOnce, hook, infrastructure, issueClose, notifyEscalation, notifyRun, prepareRun, pruneRun, reserve, selectRun, withRun } from './delivery.mjs';
+import { cleanup, commentOnce, holdIssueForRca, hook, infrastructure, issueClose, notifyEscalation, notifyRun, prepareRun, pruneRun, reserve, selectRun, withRun } from './delivery.mjs';
 import { readBlock, stageHandoff } from './attempt.mjs';
 import { readReport, unsafeText } from './experiment-report.mjs';
 import { deliveryRoutes } from './routing.mjs';
@@ -133,10 +133,15 @@ function advance(c) {
       if (c.config.experimentLiveHost && !output.split(/\r?\n/).includes(`REPORT SHA256: ${state.digest}`)) {
         return reject('Manual live-host review did not seal the exact staged report bytes.', 'independent review');
       }
+      if (state.verdict === 'INCONCLUSIVE') {
+        return transition('inconclusive', { reason: 'Approved INCONCLUSIVE experiment routed to RCA', step: 'inconclusive' },
+          { verdict: 'INCONCLUSIVE' });
+      }
       return transition('approved', {}, { verdict: state.verdict });
     }
     case 'publish': {
       phase('approved', 'published');
+      requireThat(['PASS', 'FAIL'].includes(state.verdict), 'Only PASS and FAIL experiment reports can be published');
       const report = approved();
       // An approved report may contain fences; keep all report bytes literal.
       let fenceLength = 4;
@@ -156,10 +161,17 @@ function advance(c) {
       return;
     }
     case 'escalate': {
-      phase('rejected');
-      blockIssue(c);
-      commentOnce(c, 'experiment-rejected', `Experiment blocked without publishing the draft (Dagu run ${c.runId}).\n\n${state.step}: ${state.reason}`);
-      notifyEscalation(c, 'experiment escalation', `${state.step}: ${state.reason}`);
+      phase('rejected', 'inconclusive');
+      const releasable = holdIssueForRca(c);
+      const detail = `${state.step}: ${state.reason}`;
+      const handoff = `${detail}\nRun artifacts: ${c.runState}`;
+      if (state.phase === 'inconclusive') {
+        commentOnce(c, 'experiment-inconclusive', `Experiment held for root-cause analysis (Dagu run ${c.runId}).\n\n${detail}`);
+        notifyEscalation(c, 'experiment inconclusive', handoff, 'inconclusive', releasable);
+      } else {
+        commentOnce(c, 'experiment-rejected', `Experiment blocked without publishing the draft (Dagu run ${c.runId}).\n\n${detail}`);
+        notifyEscalation(c, 'experiment escalation', handoff, state.step, releasable);
+      }
       return;
     }
     default: throw new KitError(EXIT.usage, 'Unknown experiment operation');
