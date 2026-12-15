@@ -1,9 +1,10 @@
-import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { atomicWrite, directory, EXIT, KitError, locked, lstat, options, requireThat, run, text } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { parseEnv } from 'node:util';
 import { loadRouting, resolveRoute } from './routing.mjs';
+import { admit, gateDir, recordDeferredIncident, validateAttemptRecord } from './rca-gate.mjs';
 
 const counter = /^[1-9][0-9]{0,8}$/;
 // The ID becomes a positional CLI argument on reuse, not an option.
@@ -56,24 +57,27 @@ function startedThread(stdout) {
 export function notify(args) {
   const { values } = options(args, { project: { type: 'string' }, title: { type: 'string' },
     'state-file': { type: 'string' }, 'untracked-start-file': { type: 'string' },
-    lane: { type: 'string' }, required: { type: 'boolean' } });
+    lane: { type: 'string' }, required: { type: 'boolean' },
+    'gate-dir': { type: 'string' }, cause: { type: 'string' }, 'run-id': { type: 'string' },
+    issue: { type: 'string' }, repo: { type: 'string' }, 'operator-reason': { type: 'string' },
+    'operator-evidence': { type: 'string' }, 'cause-repo': { type: 'string' }, 'attempt-record': { type: 'string' }, 'retry-incident': { type: 'string' } });
   const { project, title, required, 'state-file': stateArg, 'untracked-start-file': untrackedArg } = values;
   const cap = process.env.T3_NOTIFY_MAX_SENDS || '5';
   requireThat(text(project) && !project.startsWith('-') && text(title) && (stateArg === undefined || text(stateArg)),
     'notify --project DIR --title TITLE [--state-file PATH [--untracked-start-file PATH]] [--required] < message');
   requireThat(counter.test(cap), 'T3_NOTIFY_MAX_SENDS must be a positive integer of up to nine digits');
-  const state = stateArg === undefined ? undefined : resolve(stateArg);
-  const untracked = untrackedArg === undefined ? undefined : resolve(untrackedArg);
+  let state = stateArg === undefined ? undefined : resolve(stateArg);
+  let untracked = untrackedArg === undefined ? undefined : resolve(untrackedArg);
   requireThat(!untracked || (text(untrackedArg) && state && untracked !== state && untracked !== `${state}.lock`),
     '--untracked-start-file requires a separate --state-file');
   let message = readFileSync(0, 'utf8');
   requireThat(text(message), 'notify needs a nonempty message on stdin');
+  const operatorRca = /^\[dag-rca\](?:\s|$)/.test(message.trimStart());
   const t3 = t3Binary();
   const send = (command, body) => run(t3, command, { input: body, stdio: ['pipe', 'pipe', 'inherit'] });
   function deliver() {
     const lane = values.lane ? parseEnv(readFileSync(values.lane, 'utf8')) : undefined;
     const routing = loadRouting(project, lane);
-    const operatorRca = /^\[dag-rca\](?:\s|$)/.test(message.trimStart());
     const role = operatorRca || /^\[dag-rca-agent\](?:\s|$)/.test(message.trimStart()) ? 'rca' : 'notify';
     const route = resolveRoute(routing, role, { parent: routing.env.ROUTING_PARENT_PROVIDER });
     if (operatorRca) message = `${message.trimEnd()}\n\nRCA routing parent for Phase 2: ${route.instanceId}\n`;
@@ -90,6 +94,8 @@ export function notify(args) {
       if (stat) {
         const [id, count, previousRoute] = readFileSync(state, 'utf8').split(/\r?\n/).filter(text);
         if (threadId.test(id ?? '')) {
+          // A state receipt for this notice means the start already succeeded.
+          if (operatorRca) return;
           if (previousRoute === routeKey && counter.test(count ?? '') && Number(count) < Number(cap) &&
               send(['thread', 'send', id, '-'], message).status === 0) {
             atomicWrite(state, `${id}\n${Number(count) + 1}\n${routeKey}\n`);
@@ -100,10 +106,20 @@ export function notify(args) {
         }
       }
     }
-    const result = run(t3, ['thread', 'start', ...(state ? ['--json'] : []), '--title', title,
-      '--provider', route.instanceId, '--model', route.model,
-      ...Object.entries(route.options).flatMap(([key, value]) => ['--option', `${key}=${value}`]), project, '-'],
-      { input: message, stdio: ['pipe', 'pipe', state ? 'pipe' : 'inherit'] });
+    // Reserve the start across interruptions. A reported failure releases
+    // the receipt so the same incident can try again.
+    if (operatorRca && untracked) atomicWrite(untracked, 'start attempted\n');
+    let result;
+    try {
+      result = run(t3, ['thread', 'start', ...(state ? ['--json'] : []), '--title', title,
+        '--provider', route.instanceId, '--model', route.model,
+        ...Object.entries(route.options).flatMap(([key, value]) => ['--option', `${key}=${value}`]), project, '-'],
+        { input: message, stdio: ['pipe', 'pipe', state ? 'pipe' : 'inherit'] });
+    } catch (error) {
+      if (operatorRca && untracked) rmSync(untracked, { force: true });
+      throw error;
+    }
+    if (operatorRca && untracked && result.status !== 0) rmSync(untracked);
     if (result.stderr) process.stderr.write(result.stderr);
     if (state && result.status !== 0) {
       const diagnostics = `${result.stderr}\n${result.stdout}`;
@@ -123,17 +139,59 @@ export function notify(args) {
       // thread or let this incident's fallback perform another start.
       const limit = 1024;
       console.error(`workflow-kit notify: T3 started a thread but returned no usable thread ID; stdout: ${JSON.stringify(stdout.slice(0, limit))}${stdout.length > limit ? ' (truncated)' : ''}`);
-      if (untracked) atomicWrite(untracked, 'started\n');
+      if (untracked && !operatorRca) atomicWrite(untracked, 'started\n');
       return;
     }
     atomicWrite(state, `${id}\n1\n${routeKey}\n`);
     console.log(id);
   }
+  function deliverLocked() {
+    if (!state) return deliver();
+    directory(dirname(state), { create: true });
+    return locked(`${state}.lock`, deliver);
+  }
+
   try {
-    if (state) {
-      directory(dirname(state), { create: true });
-      locked(`${state}.lock`, deliver);
-    } else deliver();
+    if (!operatorRca) return deliverLocked();
+    const fields = new Map();
+    for (const [, key, value] of message.matchAll(/^[\t ]*(repo|dag|run_id|issue|cause_key|operator_reason|operator_evidence):[\t ]*([^\r\n]*)/gm)) {
+      if (!fields.has(key)) fields.set(key, value.trim());
+    }
+    const issue = values.issue ?? fields.get('issue');
+    const dir = values['gate-dir'] || process.env.RCA_GATE_DIR || gateDir();
+    const event = {
+      repo: values.repo ?? fields.get('repo'), causeRepo: values['cause-repo'], dag: fields.get('dag'),
+      runId: values['run-id'] ?? fields.get('run_id'),
+      issue: /^[1-9][0-9]*$/.test(issue ?? '') ? Number(issue) : undefined,
+      cause: values.cause ?? fields.get('cause_key'),
+      operatorReason: values['operator-reason'] ?? fields.get('operator_reason'),
+      operatorEvidence: values['operator-evidence'] ?? fields.get('operator_evidence'),
+      retry: values['retry-incident'] && JSON.parse(values['retry-incident']),
+    };
+    let attempt;
+    try { attempt = JSON.parse(values['attempt-record'] ?? 'null'); } catch { /* Rejected below. */ }
+    if (!state) {
+      const key = createHash('sha256').update(JSON.stringify([event.repo, event.dag, event.runId])).digest('hex');
+      state = join(dir, `thread-${key}`);
+    }
+    untracked ??= `${state}.start-attempted`;
+    const decision = validateAttemptRecord(attempt).valid ? admit(dir, event, { deliver(action, existingState) {
+      if (action === 'notify') {
+        deliverLocked();
+        return state;
+      }
+      const path = existingState ?? (stateArg && state);
+      if (!path || !lstat(path)?.isFile()) return;
+      const [id] = readFileSync(path, 'utf8').split(/\r?\n/);
+      if (!threadId.test(id)) return;
+      const update = message.split('\n').find(line => line.startsWith('Summary: ')) ?? title;
+      requireThat(send(['thread', 'send', id, '-'],
+        `RCA recurrence: ${event.dag} run ${event.runId}${event.issue ? `, issue #${event.issue}` : ''}.\n${update}\n`).status === 0,
+      'Could not send RCA update to the existing thread', EXIT.transient);
+    } }) : recordDeferredIncident(dir, event, 'missing or invalid checked attempt');
+    if (decision.action !== 'notify') {
+      console.error(`workflow-kit notify: suppressed [dag-rca] (${decision.action}: ${decision.reason ?? 'below limit'})`);
+    }
   } catch (error) {
     if (required || (error instanceof KitError && error.status === EXIT.usage)) throw error;
     console.error(`workflow-kit notify (best effort): ${error.message}`);

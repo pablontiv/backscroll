@@ -7,6 +7,8 @@ import { findIssue } from './select.mjs';
 import { coolingDown, recordInfrastructure } from './infra-cooldown.mjs';
 import { requestIssueHygiene } from './issue-hygiene.mjs';
 import { postLandHostSetup, postLandHostSetupHeading } from './issue-shape.mjs';
+import { admit, gateDir, recordDeferredIncident, validateAttemptRecord } from './rca-gate.mjs';
+import { createHash } from 'node:crypto';
 import { prune } from './prune.mjs';
 
 export function gh(c, args, overrides = {}) {
@@ -263,17 +265,39 @@ export function issueClose(c) {
 }
 export const blockIssue = c => gh(c, ['issue', 'edit', c.issue, '--repo', c.config.repo, '--add-label', 'blocked']);
 
-export function notifyRun(c, kind, message, rca = false, { required = false } = {}) {
+export function holdIssueForRca(c) {
+  const ownership = join(c.runState, 'escalation-hold.json');
+  // Record ownership before adding the label so a retry keeps the original decision.
+  if (readJson(ownership) === undefined) {
+    const { labels } = issueView(c, 'labels');
+    requireThat(Array.isArray(labels) && labels.every(label => text(label?.name)), 'Invalid label read-back', EXIT.transient);
+    writeJson(ownership, !labels.some(label => label.name.toLowerCase() === 'blocked'));
+  }
+  blockIssue(c);
+  return readJson(ownership) === true;
+}
+
+/** @param {{ required?: boolean, stateFile?: string, untrackedStartFile?: string, gate?: string, event?: any, attempt?: any }} [options] */
+export function notifyRun(c, kind, message, rca = false, options = {}) {
+  let { required = false, stateFile, untrackedStartFile } = options;
   const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
   const issue = c.issue || 'unknown';
   const args = ['notify', '--required', '--project', c.config.root, '--title', `${c.config.name} ${kind} (#${issue})`];
   if (rca && c.state) {
     const runDir = join(c.state, 'runs', c.runId);
-    const stateFile = c.issue ? join(c.state, `t3-thread-issue-${c.issue}`) : join(runDir, `t3-thread-${c.dag}`);
-    args.push('--state-file', stateFile,
-      '--untracked-start-file', join(runDir, `t3-untracked-${c.dag}-${issue}`));
+    stateFile ??= c.issue ? join(c.state, `t3-thread-issue-${c.issue}`) : join(runDir, `t3-thread-${c.dag}`);
+    untrackedStartFile ??= join(runDir, `t3-untracked-${c.dag}-${issue}`);
   }
+  if (stateFile) args.push('--state-file', stateFile);
+  if (untrackedStartFile) args.push('--untracked-start-file', untrackedStartFile);
   if (c.config.laneFile) args.push('--lane', c.config.laneFile);
+  const { gate, event, attempt } = options;
+  if (gate) args.push('--gate-dir', gate);
+  for (const [flag, value] of Object.entries({ cause: event?.cause, 'cause-repo': event?.causeRepo,
+    'operator-reason': event?.operatorReason, 'operator-evidence': event?.operatorEvidence,
+    'attempt-record': attempt && JSON.stringify(attempt), 'retry-incident': event?.retry && JSON.stringify(event.retry) })) {
+    if (value) args.push(`--${flag}`, value);
+  }
   const input = rca ? `[dag-rca]\ndag: ${c.dag}\nrepo: ${c.config.repo}\nrun_id: ${c.runId}\nissue: ${issue}\n${message}\nApply dag-rca. Link any root-cause issue as a native Blocked by dependency.\n` : message;
   let status;
   let failure;
@@ -291,30 +315,59 @@ export function notifyRun(c, kind, message, rca = false, { required = false } = 
 }
 
 export function enqueueRca(c, kind, detail, stage, releasable = false) {
-  if (c.experiment || !['delivery_escalation', 'infrastructure'].includes(kind) ||
-      ![c.config.name, c.dag, c.runId].every(value => text(value) && identifier.test(value)) ||
-      (c.issue && !positive.test(c.issue))) return false;
   const dags = process.env.DAGU_DAGS_DIR || join(process.env.DAGU_HOME || join(process.env.HOME ?? '', '.dagu'), 'dags');
+  let failure;
   try {
+    requireThat(['delivery_escalation', 'experiment_escalation', 'experiment_inconclusive', 'infrastructure'].includes(kind) &&
+      [c.config.name, c.dag, c.runId].every(value => text(value) && identifier.test(value)) &&
+      (!c.issue || positive.test(c.issue)), 'Invalid RCA intake parameters');
+    directory(c.runState, { create: true });
+    writeJson(join(c.runState, `rca-${kind}.json`), { detail, stage, releasable, issue: c.issue, dag: c.dag, runId: c.runId, at: new Date().toISOString() });
     const names = ['dag-rca.yaml', 'dag-rca.yml'].filter(name => lstat(join(dags, name)));
-    if (names.length !== 1 || !lstat(realpathSync(join(dags, names[0])))?.isFile()) return false;
-    // If the originating step has not reserved state yet, preserve its detail
-    // in the legacy alert instead of queuing a handoff we cannot persist.
-    if (!directory(c.runState, { missing: true })) return false;
-    writeJson(join(c.runState, `rca-${kind}.json`), { detail, stage, releasable, issue: c.issue, dag: c.dag, runId: c.runId });
+    requireThat(names.length === 1 && lstat(realpathSync(join(dags, names[0])))?.isFile(), 'dag-rca registration is missing or ambiguous');
     const params = `LANE=${c.config.name} DAG=${c.dag} RUN_ID=${c.runId} ISSUE=${c.issue ?? ''} KIND=${kind}`;
-    if (run(process.env.DAGU_BIN || process.env.DAGU_EXECUTABLE || 'dagu',
-      ['--context', 'local', 'enqueue', 'dag-rca', '--params', params], { timeout: 5000, killSignal: 'SIGKILL' }).status === 0) return true;
-  } catch { /* Missing registration, state or CLI: retain the legacy alert. */ }
-  console.error('workflow-kit: dag-rca enqueue unavailable; notifying T3 directly');
-  return false;
+    const result = run(process.env.DAGU_BIN || process.env.DAGU_EXECUTABLE || 'dagu',
+      ['--context', 'local', 'enqueue', 'dag-rca', '--params', params]);
+    if (result.status === 0) return true;
+    failure = `dagu enqueue exited ${result.status}`;
+  } catch (error) { failure = error.message; }
+
+  deferRcaOutage(c, gateDir(dags), kind, detail, stage, releasable, failure);
+  // A durable handoff is sufficient for callers. The enqueue failure is logged
+  // by the gate and reconciliation retries from the saved incident.
+  return true;
 }
+
+export function deferRcaOutage(c, gate, kind, detail, stage, releasable, failure) {
+  const event = { repo: c.config.repo.toLowerCase(), dag: c.dag, runId: c.runId, issue: c.issue ? Number(c.issue) : undefined,
+    cause: 'rca.enqueue-unavailable', retry: { lane: c.config.name, kind, detail, stage, releasable, writeHandoff: true } };
+  recordDeferredIncident(gate, event, failure);
+  notifyRcaOutage(c, gate, event, failure);
+}
+
+export function notifyRcaOutage(c, gate, event, failure) {
+  const attempt = { cause: { evidence: failure }, change: 'Attempted RCA enqueue and retained the handoff for reconciliation',
+    replay: `RCA intake failed for ${c.dag} run ${c.runId}: ${failure}` };
+  if (!validateAttemptRecord(attempt).valid || admit(gate, event, { recordOnly: true }).action === 'queue') return true;
+  const key = createHash('sha256').update(`${event.repo}:${event.cause}:${event.runId}`).digest('hex');
+  return notifyRun(c, 'RCA intake unavailable',
+    `Summary: ${failure}\nThe original incident was saved for reconciliation.\n${event.retry.detail ?? ''}`, true, {
+      gate, event, attempt, stateFile: join(dirname(gate), `t3-thread-outage-${key}`),
+      untrackedStartFile: join(dirname(gate), `t3-untracked-outage-${key}`),
+    });
+}
+
+const escalationKinds = new Map([
+  ['delivery escalation', 'delivery_escalation'],
+  ['experiment escalation', 'experiment_escalation'],
+  ['experiment inconclusive', 'experiment_inconclusive'],
+]);
 
 export function notifyEscalation(c, kind, detail, stage = undefined, releasable = false) {
   const marker = join(c.runState, 'escalation-notified.json');
   if (readJson(marker)) return;
-  if ((kind === 'delivery escalation' && enqueueRca(c, 'delivery_escalation', detail, stage, releasable)) ||
-      notifyRun(c, kind, detail, true)) writeJson(marker, true);
+  const rcaKind = escalationKinds.get(kind);
+  if (rcaKind && enqueueRca(c, rcaKind, detail, stage, releasable)) writeJson(marker, true);
 }
 
 function updateCooldown(c, unavailable) {
@@ -334,8 +387,7 @@ export function infrastructure(c, stage = c.values.stage ?? 'unknown') {
   const cooldown = streak?.until ? `Consecutive exit-69 failures: ${streak.count} (capped at 5); automatic selection paused until ${new Date(streak.until).toISOString()}.\n` : '';
   if (cooldown) process.stderr.write(`workflow-kit: #${issue}: ${cooldown}`);
   const detail = `Stage: ${stage}\n${remote}${block ? `${block.kind}: ${block.summary}\n` : ''}${cooldown}Run artifacts: ${c.runState}`;
-  requireThat(enqueueRca(affected, 'infrastructure', detail, stage) || notifyRun(affected, 'infrastructure failure', detail, true),
-    `Could not send infrastructure notification for ${c.dag} run ${c.runId}`, EXIT.transient);
+  enqueueRca(affected, 'infrastructure', detail, stage);
   return true;
 }
 
@@ -376,19 +428,10 @@ export function delivery(args) {
       const detail = block ? `${block.step}: ${block.summary}\n\nDagu run ${r.runId}.` :
         `Delivery exhausted ${ledger.count} implementation attempts at stage ${ledger.result.stage} (Dagu run ${r.runId}).\n\n` +
         `${ledger.summary ?? 'The most recent rejection is recorded in the run artifacts.'}\n\nFull diagnostics are retained privately in the run artifacts.`;
-      const ownership = join(r.runState, 'escalation-hold.json');
-      // Persist before adding the label so a delivery retry cannot mistake its
-      // own hold for a pre-existing operator hold. RCA decides if/when an
-      // automated resolution permits releasing a workflow-owned hold.
-      if (readJson(ownership) === undefined) {
-        const { labels } = issueView(r, 'labels');
-        requireThat(Array.isArray(labels) && labels.every(label => text(label?.name)), 'Invalid label read-back', EXIT.transient);
-        writeJson(ownership, !labels.some(label => label.name.toLowerCase() === 'blocked'));
-      }
-      blockIssue(r);
+      const releasable = holdIssueForRca(r);
       commentOnce(r, ledger.result.outcome, detail);
       notifyEscalation(r, 'delivery escalation', `${detail}\nRun artifacts: ${r.runState}`,
-        block?.step ?? ledger.result.stage, readJson(ownership) === true);
+        block?.step ?? ledger.result.stage, releasable);
     });
     default: throw new KitError(EXIT.usage, 'Unknown delivery operation');
   }

@@ -88,7 +88,7 @@ cases:
           called_with:
             run: {contains: 'root-handler.sh" cleanup'}
 
-  - name: approved FAIL publishes without a PASS notification
+  - name: approved FAIL publishes without notification or escalation
     mocks:
       <<: *ready
       decide:
@@ -102,7 +102,7 @@ cases:
         escalate: skipped
         handler_on.exit: succeeded
 
-  - name: approved INCONCLUSIVE publishes without a PASS notification
+  - name: approved INCONCLUSIVE escalates without publication or a PASS notification
     mocks:
       <<: *ready
       decide:
@@ -111,9 +111,11 @@ cases:
       status: succeeded
       steps:
         review_report: succeeded
-        publish_verdict: succeeded
+        publish_verdict: skipped
         notify_pass: skipped
-        escalate: skipped
+        escalate:
+          called_with:
+            run: {contains: 'root-handler.sh" escalate'}
         handler_on.exit: succeeded
 
   - name: independent rejection escalates without publishing the draft

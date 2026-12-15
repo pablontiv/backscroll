@@ -150,7 +150,7 @@ steps:
     depends: [decide]
     preconditions:
       - condition: ${decide.output.verdict}
-        expected: 're:^(PASS|FAIL|INCONCLUSIVE)$'
+        expected: 're:^(PASS|FAIL)$'
     retry_policy: *network_retry
     run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" experiment publish --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
 
@@ -166,7 +166,7 @@ steps:
     depends: [decide]
     preconditions:
       - condition: ${decide.output.verdict}
-        expected: exhausted
+        expected: 're:^(exhausted|INCONCLUSIVE)$'
     retry_policy: *network_retry
     run: bash "$DAGU_DIR/root-handler.sh" escalate
 

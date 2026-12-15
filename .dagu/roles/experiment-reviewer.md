@@ -15,8 +15,9 @@ claims, including a PASS with required checks missing. Reject any private paths,
 hostnames or addresses, credentials or tokens, raw logs, personal data, session
 identifiers or text, or other non-public material. Do not quote rejected content.
 
-Emit exactly one line: `VERDICT: PASS` approves publication of the exact staged
-report, even if the experiment result was FAIL or INCONCLUSIVE. Otherwise emit
+Emit exactly one line. `VERDICT: PASS` approves the exact staged report. The kit
+publishes approved PASS and FAIL reports and holds approved INCONCLUSIVE
+reports for RCA. Otherwise emit
 `VERDICT: FAIL evidence`, `VERDICT: FAIL verdict`, or `VERDICT: FAIL privacy`.
 If a prerequisite prevents review, emit `VERDICT: BLOCKED <env|tool|task>: <reason>`
 with one public-safe reason (at most 500 characters), not raw diagnostics.

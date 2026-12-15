@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseEnv } from 'node:util';
 import { gitRun } from './delivery.mjs';
+import { auditLaneNotices } from './notice-audit.mjs';
 import { directory, EXIT, KitError, lstat, options, pin, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
 
 const vendor = '.dagu/vendor/workflow-kit';
@@ -20,6 +21,8 @@ function packageGit(root) {
 function checkCandidate(root, expected, env) {
   const fail = message => { throw new KitError(EXIT.reject, message); };
   const file = path => join(root, path);
+  const notices = auditLaneNotices(root);
+  if (!notices.ok) fail(notices.violations.map(({ file, line, reason }) => `${file}:${line}: ${reason}`).join('\n'));
   function check(program, args) {
     console.log('==>', program, ...args);
     const result = run(program, args, { cwd: root, env, stdio: ['ignore', 'inherit', 'inherit'] });
