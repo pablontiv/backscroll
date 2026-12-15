@@ -378,11 +378,12 @@ export function delivery(args) {
         `${ledger.summary ?? 'The most recent rejection is recorded in the run artifacts.'}\n\nFull diagnostics are retained privately in the run artifacts.`;
       const ownership = join(r.runState, 'escalation-hold.json');
       // Persist before adding the label so a delivery retry cannot mistake its
-      // own hold for a pre-existing operator hold. Never release task blocks.
+      // own hold for a pre-existing operator hold. RCA decides if/when an
+      // automated resolution permits releasing a workflow-owned hold.
       if (readJson(ownership) === undefined) {
         const { labels } = issueView(r, 'labels');
         requireThat(Array.isArray(labels) && labels.every(label => text(label?.name)), 'Invalid label read-back', EXIT.transient);
-        writeJson(ownership, ledger.result.outcome === 'exhausted' && !labels.some(label => label.name === 'blocked'));
+        writeJson(ownership, !labels.some(label => label.name.toLowerCase() === 'blocked'));
       }
       blockIssue(r);
       commentOnce(r, ledger.result.outcome, detail);
