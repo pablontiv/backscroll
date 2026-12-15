@@ -263,20 +263,30 @@ export function issueClose(c) {
 }
 export const blockIssue = c => gh(c, ['issue', 'edit', c.issue, '--repo', c.config.repo, '--add-label', 'blocked']);
 
-export function notifyRun(c, kind, message, rca = false) {
+export function notifyRun(c, kind, message, rca = false, { required = false } = {}) {
   const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
-  const args = ['notify', '--required', '--project', c.config.root, '--title', `${c.config.name} ${kind} (#${c.issue ?? 'unknown'})`];
-  if (rca && c.issue) args.push('--state-file', join(c.state, `t3-thread-issue-${c.issue}`));
-  const env = { ...process.env, T3_NOTIFY_MODEL: process.env.T3_NOTIFY_MODEL || 'claude-opus-5-5' };
-  const input = rca ? `[dag-rca]\ndag: ${c.dag}\nrepo: ${c.config.repo}\nrun_id: ${c.runId}\nissue: ${c.issue ?? 'unknown'}\n${message}\nApply dag-rca. Link any root-cause issue as a native Blocked by dependency.\n` : message;
-  const failed = reason => console.error(`workflow-kit: notification FAILED (${kind}, ${c.dag} run ${c.runId}, #${c.issue ?? 'unknown'}): ${reason}`);
-  try {
-    const result = run(process.execPath, [cli, ...args], { input, env, stdio: ['pipe', 'pipe', 'inherit'] });
-    if (result.status === 0) return true;
-    failed(`notify exited ${result.status}`);
-  } catch (error) {
-    failed(error.message);
+  const issue = c.issue || 'unknown';
+  const args = ['notify', '--required', '--project', c.config.root, '--title', `${c.config.name} ${kind} (#${issue})`];
+  if (rca && c.state) {
+    const runDir = join(c.state, 'runs', c.runId);
+    const stateFile = c.issue ? join(c.state, `t3-thread-issue-${c.issue}`) : join(runDir, `t3-thread-${c.dag}`);
+    args.push('--state-file', stateFile,
+      '--untracked-start-file', join(runDir, `t3-untracked-${c.dag}-${issue}`));
   }
+  if (c.config.laneFile) args.push('--lane', c.config.laneFile);
+  const input = rca ? `[dag-rca]\ndag: ${c.dag}\nrepo: ${c.config.repo}\nrun_id: ${c.runId}\nissue: ${issue}\n${message}\nApply dag-rca. Link any root-cause issue as a native Blocked by dependency.\n` : message;
+  let status;
+  let failure;
+  try {
+    ({ status } = run(process.execPath, [cli, ...args], { input, stdio: ['pipe', 'pipe', 'inherit'] }));
+    if (status === 0) return true;
+    failure = `notify exited ${status}`;
+  } catch (error) {
+    failure = error.message;
+  }
+  const diagnostic = `notification FAILED (${kind}, ${c.dag} run ${c.runId}, #${issue}): ${failure}`;
+  if (required) throw new KitError(status === EXIT.usage ? EXIT.usage : EXIT.transient, diagnostic);
+  console.error(`workflow-kit: ${diagnostic}`);
   return false;
 }
 

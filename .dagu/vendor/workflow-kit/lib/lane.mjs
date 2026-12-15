@@ -37,7 +37,8 @@ const defaults = {
   CHECKOUT_MODE: 'standalone', IMPL_MODEL: '', QA_MODEL: '', KIT_VERSION: '', EXPERIMENT_REPAIR: 'false', EXPERIMENT_LIVE_HOST: 'false',
 };
 export function loadLane(file, overrides = {}) {
-  const data = parseEnv(readFile(resolve(file), 65536));
+  const laneFile = resolve(file);
+  const data = parseEnv(readFile(laneFile, 65536));
   /** @type {Record<string, string>} */
   const raw = { ...defaults, ...data, ...overrides };
   for (const key of ['LANE_NAME', 'REPO_ROOT', 'GH_REPO']) requireThat(text(raw[key]), `lane.env requires ${key}`);
@@ -69,7 +70,7 @@ export function loadLane(file, overrides = {}) {
   const registrationMs = integer('CI_REGISTRATION_TIMEOUT') * 1000;
   const waitMs = integer('CI_WAIT_TIMEOUT') * 1000;
   const env = { ...raw, REPO_ROOT: root, LANE_PATH: lanePath, STATE_DIR: state, BRANCH_PREFIX: prefix };
-  return { env, name: raw.LANE_NAME, repo: raw.GH_REPO, root, lanePath, state, experimentState, prefix,
+  return { env, laneFile, name: raw.LANE_NAME, repo: raw.GH_REPO, root, lanePath, state, experimentState, prefix,
     base: raw.BASE, sandbox: raw.SANDBOX_MODE, checkout: raw.CHECKOUT_MODE, max: integer('MAX_ATTEMPTS'),
     registrationMs, waitMs, extra: [...new Set([...list('EXTRA_REQUIRED_CHECKS'), ...list('REQUIRED_STATUS_CONTEXTS')])],
     statusContexts: list('REQUIRED_STATUS_CONTEXTS'), workflows: list('REQUIRED_WORKFLOWS'), requireStrict: bool('REQUIRE_STRICT_STATUS_CHECKS'),

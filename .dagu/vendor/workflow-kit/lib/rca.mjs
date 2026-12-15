@@ -70,13 +70,14 @@ function registration(dags, dag) {
 }
 function load(dags, dag, lane) {
   const laneDir = dirname(registration(dags, dag));
-  const raw = parseEnv(readFile(join(laneDir, 'lane.env'), 65536));
+  const laneFile = join(laneDir, 'lane.env');
+  const raw = parseEnv(readFile(laneFile, 65536));
   requireThat(id(raw.LANE_NAME) && (!lane || lane === raw.LANE_NAME) && text(raw.REPO_ROOT) && isAbsolute(raw.REPO_ROOT) &&
     realpathSync(raw.REPO_ROOT) === dirname(laneDir) && text(raw.GH_REPO) && repoSlug.test(raw.GH_REPO), 'Registered lane identity does not match lane.env');
   const cap = raw.RCA_MAX_ATTEMPTS ?? '2';
   requireThat(positive.test(cap) && Number(cap) <= 1000, 'Invalid RCA_MAX_ATTEMPTS');
   const state = resolve(raw.REPO_ROOT, raw.STATE_DIR ?? '.dagu/state');
-  return { config: { name: raw.LANE_NAME, root: raw.REPO_ROOT, repo: raw.GH_REPO }, state, max: Number(cap), raw,
+  return { config: { name: raw.LANE_NAME, root: raw.REPO_ROOT, repo: raw.GH_REPO, laneFile }, state, max: Number(cap), raw,
     experimentState: resolve(raw.REPO_ROOT, raw.EXPERIMENT_STATE_DIR ?? join(state, 'experiment')) };
 }
 
@@ -305,7 +306,7 @@ function packet(c, e, v, reason) {
 }
 
 function direct(c, detail) {
-  requireThat(notifyRun(c, 'RCA decision required', detail, true), 'Could not notify T3 of the affected run', EXIT.transient);
+  notifyRun(c, 'RCA decision required', detail, true, { required: true });
 }
 
 function apply(c, action, e, v) {
