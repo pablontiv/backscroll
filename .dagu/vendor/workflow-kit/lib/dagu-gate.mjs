@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { parseEnv } from 'node:util';
 import { gitRun } from './delivery.mjs';
 import { directory, EXIT, KitError, lstat, options, pin, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
 
@@ -44,12 +45,23 @@ function checkCandidate(root, expected, env) {
   const manifest = `${vendor}/SHA256SUMS`;
   const lane = '.dagu/lane.env';
   if (!lstat(file(lane))?.isFile()) fail('Missing or symlinked .dagu/lane.env');
+  const laneEnv = readFileSync(file(lane), 'utf8');
   // Read KIT_VERSION exactly as .dagu/gate.sh does: one raw, unquoted line.
-  const pins = readFileSync(file(lane), 'utf8').split('\n').filter(line => line.startsWith('KIT_VERSION='));
+  const pins = laneEnv.split('\n').filter(line => line.startsWith('KIT_VERSION='));
   if (pins.length !== 1) fail('.dagu/lane.env must set KIT_VERSION exactly once');
   const KIT_VERSION = pins[0].slice('KIT_VERSION='.length);
   if (!pin.test(KIT_VERSION)) fail('Invalid KIT_VERSION in .dagu/lane.env');
   if (expected && KIT_VERSION !== expected) fail('Candidate KIT_VERSION does not match the trusted pin');
+
+  const hooks = ['.dagu/hooks/gate-code.sh'];
+  // Use the delivery engine's dotenv semantics without loading host paths.
+  if (parseEnv(laneEnv).EXPERIMENT_INLINE === 'true') hooks.push('.dagu/hooks/experiment.sh');
+  for (const hook of hooks) {
+    if (!lstat(file('.dagu/hooks'))?.isDirectory() || !lstat(file(hook))?.isFile()) {
+      fail(`Required lane hook must be a regular non-symlink file: ${hook}`);
+    }
+  }
+
   if (!files.includes(version) || readFileSync(file(version), 'utf8') !== `${KIT_VERSION}\n`) {
     fail('workflow-kit VERSION does not match .dagu/lane.env KIT_VERSION');
   }
@@ -109,10 +121,16 @@ function pinnedPackageMismatch(root, base, laneRepo) {
     requireThat(git(['init', '--bare', '--object-format=sha1']).status === 0, 'Could not initialize temporary A4S repository', EXIT.unavailable);
     // Fetch only the canonical main ref, not the candidate's pin or lane origin.
     // Use the worker's Git credentials for the private upstream repository.
-    const fetch = gitRun(scratch, ['fetch', '--no-tags', `https://github.com/${a4sRepo}.git`, `refs/heads/main:${a4sMain}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+    // Detached auto-maintenance can keep writing after fetch exits and race cleanup.
+    const fetch = gitRun(scratch, ['fetch', '--no-tags', '--no-auto-maintenance', `https://github.com/${a4sRepo}.git`, `refs/heads/main:${a4sMain}`], { stdio: ['ignore', 'pipe', 'pipe'] });
     requireThat(fetch.status === 0, `Could not fetch A4S main: ${fetch.stderr.toString('utf8').trim()}`, EXIT.unavailable);
     return comparePackage(root, git, sha, a4sMain, 'A4S main', true);
-  } finally { rmSync(scratch, { recursive: true, force: true }); }
+  } finally {
+    try { rmSync(scratch, { recursive: true, force: true }); }
+    catch (error) {
+      console.warn(`workflow-kit dagu-gate: could not clean up temporary A4S repository ${scratch}: ${error.message}`);
+    }
+  }
 }
 
 function comparePackage(root, git, sha, ref, refLabel, applyLanePatches) {

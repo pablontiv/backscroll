@@ -6,6 +6,7 @@ import { context, emit, readFile, readJson, writeJson } from './lane.mjs';
 import { blockIssue, cleanup, commentOnce, hook, infrastructure, issueClose, notifyEscalation, notifyRun, prepareRun, pruneRun, reserve, selectRun, withRun } from './delivery.mjs';
 import { readBlock, stageHandoff } from './attempt.mjs';
 import { readReport, unsafeText } from './experiment-report.mjs';
+import { deliveryRoutes } from './routing.mjs';
 
 const hash = report => createHash('sha256').update(report).digest('hex');
 const reasons = new Map([
@@ -59,6 +60,7 @@ function advance(c) {
   switch (c.step) {
     case 'render': {
       phase(undefined, 'rendered');
+      const models = state.models ?? deliveryRoutes(c.config);
       if (state.phase !== 'rendered') {
         rmSync(join(runner, 'report.md'), { force: true });
         rmSync(join(c.runState, 'harness-block.json'), { force: true });
@@ -68,8 +70,8 @@ function advance(c) {
       stageHandoff(c, prepared.base_commit, runner, 'experiment-runner', 'Run the requested experiment only within lane authorization. Write report.md in the runner session, not the checkout. Start with VERDICT: PASS, FAIL, or INCONCLUSIVE; then Summary:, a blank line, and evidence. Include BINARY EVIDENCE: where the lane requests it.', files);
       const seal = c.config.experimentLiveHost ? ' Include REPORT SHA256: <hex> before your final verdict.' : '';
       stageHandoff(c, prepared.base_commit, review, 'experiment-reviewer', `Independently review the staged report and offline check status. Use flags.txt as a hint, not a verdict; check the whole report for unsafe public disclosure. Never run candidate files on the host. Give VERDICT: PASS, VERDICT: FAIL [evidence|verdict|privacy], or a structured BLOCKED verdict.${seal}`, files);
-      return transition('rendered', {}, { runner_dir: runner, review_dir: review, reviewer_session: join(c.sessions, 'reviewer'),
-        runner_model: c.config.env.IMPL_MODEL, reviewer_model: c.config.env.QA_MODEL });
+      return transition('rendered', { models }, { runner_dir: runner, review_dir: review, reviewer_session: join(c.sessions, 'reviewer'),
+        runner_model: models.impl_model, reviewer_model: models.qa_model });
     }
     case 'check-report': {
       phase('rendered');

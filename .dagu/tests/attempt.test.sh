@@ -27,8 +27,10 @@ LANE
 git init -q --initial-branch=main "$repo"
 git -C "$repo" config user.name Test
 git -C "$repo" config user.email test@example.invalid
-mkdir -p "$repo/.dagu/vendor"
+mkdir -p "$repo/.dagu/vendor" "$repo/.dagu/hooks"
 cp -a -- "$source_lane/vendor/workflow-kit" "$repo/.dagu/vendor/"
+# The Dagu gate checks required hooks in the candidate, not in the host lane.
+cp -- "$lane"/hooks/{gate-code,experiment}.sh "$repo/.dagu/hooks/"
 cp -- "$lane/lane.env" "$repo/.dagu/lane.env"
 git -C "$repo" add .dagu
 git -C "$repo" commit -qm base

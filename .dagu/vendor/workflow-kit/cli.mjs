@@ -14,8 +14,9 @@ import { prCi } from './lib/pr-ci.mjs';
 import { experiment } from './lib/experiment.mjs';
 import { rca } from './lib/rca.mjs';
 import { issueHygiene } from './lib/issue-hygiene.mjs';
+import { route } from './lib/routing.mjs';
 
-const commands = new Map(Object.entries({ select, notify, prune, freeze, delivery, attempt, experiment, rca,
+const commands = new Map(Object.entries({ select, notify, route, prune, freeze, delivery, attempt, experiment, rca,
   'issue-hygiene': issueHygiene, 'pr-ci': prCi,
   'harness-report': harnessReport, 'experiment-report': experimentReport, 'dagu-gate': daguGate }));
 main(() => {

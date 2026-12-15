@@ -6,6 +6,7 @@ import { context, emit, oid, readFile, readJson, rolePrompt, writeJson } from '.
 import { git, gitRun, hook, withRun } from './delivery.mjs';
 import { recordHarnessBlock } from './harness-report.mjs';
 import { ciDeadline, land } from './pr-ci.mjs';
+import { deliveryRoutes } from './routing.mjs';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const logs = ['gate.log', 'diff.md', 'qa.log', 'ci.log', 'experiment.log'];
@@ -94,8 +95,11 @@ function advance(c, id) {
     }
     requireThat(!a && (!ledger.active || ledger.result?.outcome === 'retry'), 'Prior attempt is unfinished or terminal');
     const implement = !ledger.revalidate && ledger.count < c.config.max;
-    const begin = { implement, validate: implement || ledger.revalidate, count: ledger.count, artifacts: dir,
-      sandbox_mode: c.config.sandbox, impl_model: c.config.env.IMPL_MODEL, qa_model: c.config.env.QA_MODEL };
+    const validate = implement || ledger.revalidate;
+    if (ledger.revalidate) requireThat(ledger.models, 'Missing original candidate routing; pause and escalate to Pones', EXIT.unavailable);
+    const models = ledger.revalidate ? ledger.models : implement ? deliveryRoutes(c.config) : {};
+    const begin = { implement, validate, count: ledger.count, artifacts: dir,
+      sandbox_mode: c.config.sandbox, impl_model: '', qa_model: '', ...models };
     for (const log of logs) put(log, '');
     rmSync(join(c.runState, 'harness-block.json'), { force: true });
     if (implement) {
@@ -126,6 +130,7 @@ function advance(c, id) {
       if (a.phase === 'landed') for (const file of ['prior-experiment.sh', 'prior-experiment.log']) rmSync(join(c.runState, file), { force: true });
     }
     writeJson(ledgerFile, { active: id, count, result, revalidate: a.phase === 'base_moved',
+      models: { impl_model: a.begin.impl_model, qa_model: a.begin.qa_model },
       summary: a.rejection?.summary, diagnostics: a.rejection ? read('diagnostics') : undefined });
     return emit(result);
   }
