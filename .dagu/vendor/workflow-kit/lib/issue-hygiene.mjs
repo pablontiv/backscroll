@@ -68,6 +68,8 @@ function keys(obj, ...expected) {
   return obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length === expected.length &&
     expected.every(key => Object.hasOwn(obj, key));
 }
+const rcaRequestPath = (config, number) => join(config.state, 'rca', 'hygiene', `${number}.json`);
+
 function parsePlan(snapshot, input) {
   let plan;
   try { plan = JSON.parse(input); } catch { throw new Error('plan.json is not valid JSON'); }
@@ -76,6 +78,7 @@ function parsePlan(snapshot, input) {
   requireThat(Array.isArray(plan) && plan.length === numbers.size, 'Expected one plan entry per snapshot issue', 1);
   for (const entry of plan) {
     requireThat(numbers.delete(entry?.number), 'Unexpected or repeated issue number in plan', 1);
+    if (snapshot.rcaRequest) requireThat(['keep', 'edit'].includes(entry.action), 'RCA hygiene must preserve the original issue', 1);
     const base = ['number', 'action'];
     const valid = entry.action === 'keep' ? keys(entry, ...base) :
       entry.action === 'edit' ? keys(entry, ...base, 'body') && body(entry.body) :
@@ -174,8 +177,11 @@ function apply(config, work) {
     const current = new Map(census(config).map(issue => [issue.number, issue]));
     const pending = plan.filter(entry => {
       const issue = current.get(entry.number);
+      const previous = receipt(config, entry.number);
+      const request = snapshot.rcaRequest && readJson(rcaRequestPath(config, entry.number));
       return issue && revision(issue) === revision(saved.get(entry.number)) && !reserved(config, entry.number) &&
-        !recorded(receipt(config, entry.number), issue);
+        (snapshot.rcaRequest ? request?.id === snapshot.rcaRequest.id && !request.result && previous?.status !== 'applying'
+          : !recorded(previous, issue));
     });
     const splitUrls = new Set(pending.filter(entry => entry.action === 'split').map(entry => urlFor(config, entry.number).toLowerCase()));
     const sourcePrefix = `https://github.com/${config.repo.toLowerCase()}/issues/`;
@@ -193,10 +199,13 @@ function apply(config, work) {
         action: entry.action, parts: [] };
       const save = () => writeJson(receiptPath(config, entry.number), record);
       save();
-      if (entry.action === 'keep') continue;
-      applyOne(config, entry, metadata, record, save);
-      record.status = 'done';
+      const changed = entry.action !== 'keep' && (!snapshot.rcaRequest || entry.body !== current.get(entry.number).body);
+      if (changed) applyOne(config, entry, metadata, record, save);
+      record.status = changed ? 'done' : 'kept';
       save();
+      if (snapshot.rcaRequest) writeJson(rcaRequestPath(config, entry.number), {
+        ...snapshot.rcaRequest, result: changed ? 'edit' : 'keep',
+      });
     }
   }, true), true);
 }
@@ -233,6 +242,31 @@ export function requestIssueHygiene(config) {
   console.error(`workflow-kit: skipping issue-hygiene for ${config.repo}: ${reason}`);
 }
 
+// A targeted handoff can reach a well-shaped issue that the normal census
+// would not select. Run identity is durable even if enqueue loses its response.
+export function requestRcaHygiene(c, reason) {
+  const path = rcaRequestPath(c, c.issue);
+  const id = `hygiene-rca-${digest([c.dag, c.runId, c.url]).slice(0, 32)}`;
+  const prior = readJson(path);
+  if (prior?.id === id) {
+    if (prior.result) return prior.result;
+    const runs = json(dagu(['history', 'issue-hygiene', '--from', '1970-01-01', '--format', 'json', '--run-id', id]));
+    const run = runs.find(row => row.dagRunId === id);
+    if (/^(running|queued|waiting|not_started)$/i.test(run?.statusLabel ?? run?.status ?? '')) return;
+    requireThat(false, 'Targeted issue hygiene did not confirm an edit');
+  }
+  requireThat(!prior || prior.result, 'Targeted issue hygiene is already pending for this issue');
+  const dag = registration('issue-hygiene') ?? fileURLToPath(new URL('../../factory/dags/issue-hygiene.yaml', import.meta.url));
+  directory(dirname(path), { create: true });
+  writeJson(path, { id, reason });
+  try {
+    dagu(['enqueue', dag, '--run-id', id, '--params', `LANE=${c.config.name} ISSUE=${c.issue} RCA_REQUEST=${id}`]);
+  } catch (error) {
+    // Resolve an uncertain enqueue through the durable run identity on the sweep.
+    console.error(`issue-hygiene enqueue: ${error.message}`);
+  }
+}
+
 export function issueHygiene(args) {
   const { values, positionals: [step, ...extra] } = options(args, { lane: { type: 'string' }, work: { type: 'string' } }, true);
   requireThat(!extra.length && ['collect', 'apply', 'enqueue'].includes(step), 'issue-hygiene collect|apply|enqueue [--lane FILE] [--work DIR]');
@@ -255,7 +289,20 @@ export function issueHygiene(args) {
   directory(work, { create: step === 'collect' });
   if (step === 'apply') return apply(config, work);
   const rule = noTestsRule(config);
-  const issues = candidates(config, rule);
-  writeJson(join(work, 'snapshot.json'), { repo: config.repo, noTestsRule: rule, issues });
+  const id = process.env.HYGIENE_RCA_REQUEST;
+  let issues, rcaRequest, repositoryRules;
+  if (id) {
+    const number = process.env.HYGIENE_ISSUE;
+    requireThat(/^hygiene-rca-[a-f0-9]{32}$/.test(id) && /^[1-9]\d*$/.test(number), 'Invalid RCA hygiene identity');
+    rcaRequest = readJson(rcaRequestPath(config, number));
+    requireThat(rcaRequest?.id === id, 'Missing or mismatched RCA hygiene request');
+    const issue = census(config).find(issue => String(issue.number) === number);
+    issues = issue && !reserved(config, number) && !rcaRequest.result ? [{ ...issue, errors: issueShapeErrors(issue.body) }] : [];
+    repositoryRules = Object.fromEntries(['AGENTS.md', 'docs/constraints.md'].flatMap(path => {
+      const file = join(config.root, path);
+      return lstat(file) ? [[path, readFile(file).slice(0, 12000)]] : [];
+    }));
+  } else issues = candidates(config, rule);
+  writeJson(join(work, 'snapshot.json'), { repo: config.repo, noTestsRule: rule, issues, rcaRequest, repositoryRules });
   emit({ plan: issues.length ? 'yes' : 'no' });
 }

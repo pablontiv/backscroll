@@ -73,9 +73,10 @@ export function notify(args) {
   function deliver() {
     const lane = values.lane ? parseEnv(readFileSync(values.lane, 'utf8')) : undefined;
     const routing = loadRouting(project, lane);
-    const role = /^\[dag-rca\](?:\s|$)/.test(message.trimStart()) ? 'rca' : 'notify';
+    const operatorRca = /^\[dag-rca\](?:\s|$)/.test(message.trimStart());
+    const role = operatorRca || /^\[dag-rca-agent\](?:\s|$)/.test(message.trimStart()) ? 'rca' : 'notify';
     const route = resolveRoute(routing, role, { parent: routing.env.ROUTING_PARENT_PROVIDER });
-    if (role === 'rca') message = `${message.trimEnd()}\n\nRCA routing parent for Phase 2: ${route.instanceId}\n`;
+    if (operatorRca) message = `${message.trimEnd()}\n\nRCA routing parent for Phase 2: ${route.instanceId}\n`;
     const routeKey = createHash('sha256').update(JSON.stringify([route.instanceId, route.model, Object.entries(route.options).sort()])).digest('hex');
     if (state) {
       if (untracked) {
