@@ -7,7 +7,8 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const factory = fileURLToPath(new URL('../../factory/dags/', import.meta.url));
-const verdict = { classification: 'issue-local', summary: 'Retained check failed', root_cause: 'The observed check rejected the input',
+const verdict = { classification: 'issue-local', summary: 'Retained check failed', root_cause: 'The observed check rejected the input', change: 'Inspected the failing step output',
+  replay: 'The retained check output records the rejection',
   recurrence: false, owner_repo: 'fixture/lane', cause_key: 'fixture.failure', task_reason: null,
   ticket_title: '', ticket_body: '', confidence: 1 };
 
@@ -94,7 +95,7 @@ case "$1:$2" in
   pr:view)
     state=OPEN; landed=''
     if [[ -f "$proof/landed" ]]; then state=MERGED; landed=$(cat "$proof/landed"); fi
-    printf '{"url":"https://github.com/fixture/lane/pull/1","state":"%s","headRefOid":"%s","baseRefName":"main","mergeCommit":{"oid":"%s"}}\n' "$state" "$(git rev-parse HEAD)" "$landed"
+    printf '{"url":"https://github.com/fixture/lane/pull/1","state":"%s","headRefOid":"%s","baseRefName":"main","mergeCommit":{"oid":"%s"},"statusCheckRollup":[{"name":"CI","conclusion":"SUCCESS"}]}\n' "$state" "$(git rev-parse HEAD)" "$landed"
     ;;
   *) echo "Unexpected gh command: $*" >&2; exit 1 ;;
 esac
@@ -178,6 +179,7 @@ if (fs.existsSync(join(work, 'qa-input.txt'))) {
   git(checkout, '-c', 'user.name=Fixture', '-c', 'user.email=rca@example.test', 'commit', '-m', 'Repair diagnosed defect');
   console.log(JSON.stringify({...config.verdict, classification:'systemic-pipeline',
     root_cause:config.symptom, cause_key:config.key, fix_applied:true, fix_branch:'rca-repair',
+    change:'Committed a repair to ' + config.file, replay:'The original run recorded: ' + config.symptom,
     verify_cmd:config.alwaysPass ? 'true' : 'bash .dagu/gate.sh'}));
 }
 `, 0o755);

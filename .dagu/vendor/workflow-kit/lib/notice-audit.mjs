@@ -4,7 +4,8 @@ import { join, relative } from 'node:path';
 const direct = /\bt3-notify\.sh\b|\bdelivery\.sh['"]?[\s,]+['"]?notify\b|(?:\bt3\b|\$(?:\{(?:DAGU_)?T3_BIN[^}]*\}|(?:DAGU_)?T3_BIN\b))['"]?[\s,\[]+['"]?thread['"]?[\s,]+['"]?(?:start|send)\b/i;
 const genericNotify = /(?:\bworkflow-kit|\bcli\.mjs)['"]?[\s,]+['"]?notify\b/i;
 const experimentPass = /\bexperiment(?:[\s_-]+verdict)?[\s:_-]+\**PASS\b/i;
-const failure = /\b(?:fail(?:ure|ed)?|escalat\w*|infrastructure|incident|rejected|inconclusive|non[-_ ]PASS|not[-_ ]PASS)\b|\[dag-rca\]/i;
+const rcaLabel = /\[dag-rca(?:-agent)?\]/i;
+const failure = /\b(?:fail(?:ure|ed)?|escalat\w*|infrastructure|incident|rejected|inconclusive|non[-_ ]PASS|not[-_ ]PASS)\b/i;
 const code = /\.(?:sh|bash|zsh|ya?ml|[cm]?js|ts|py)$/i;
 const ignoredDirectories = new Set(['.git', 'state', 'worktrees', 'node_modules']);
 
@@ -21,8 +22,9 @@ export function auditLaneNotices(repoRoot) {
       while (/\\\s*$|\|\s*$/.test(command) && index + 1 < lines.length) {
         command = command.trimEnd().replace(/\\$/, '') + ' ' + lines[++index].trimStart();
       }
-      const uncheckedKitNotice = genericNotify.test(command) && failure.test(command) && !/\[dag-rca\]/i.test(command);
-      if (!(direct.test(command) || uncheckedKitNotice) || (experimentPass.test(command) && !failure.test(command))) continue;
+      const incident = failure.test(command) || rcaLabel.test(command);
+      const uncheckedKitNotice = genericNotify.test(command) && incident && !rcaLabel.test(command);
+      if (!(direct.test(command) || uncheckedKitNotice) || (experimentPass.test(command) && !incident)) continue;
       violations.push({
         file,
         line: start + 1,
@@ -30,6 +32,31 @@ export function auditLaneNotices(repoRoot) {
         reason: 'Direct T3 notice may bypass the workflow-kit RCA gate',
       });
     }
+  }
+  // Check the adapter's known dispatch shape. The two entry points into the
+  // shared sender are the non-RCA guard and the admit callback.
+  function inspectKitNotifier(path) {
+    let contents;
+    try {
+      contents = readFileSync(path, 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    const source = contents.replace(/^\s*\/\/.*$/gm, '');
+    const label = /const \[noticeLabel\] = message\.trimStart\(\)\.split\(\/\\s\/, 1\);/;
+    const bothLabels = /const rcaNotice = noticeLabel === '\[dag-rca\]' \|\| noticeLabel === '\[dag-rca-agent\]';/;
+    const nonRca = /if \(!rcaNotice\) return deliverLocked\(\);/;
+    const admitted = /\badmit\(dir, event, \{ deliver\(action, existingState\) \{\s*if \(action === 'notify'\) \{\s*deliverLocked\(\);/;
+    const starts = [...source.matchAll(/\[\s*['"]thread['"]\s*,\s*['"]start['"]|\bt3\s+thread\s+start\b/g)];
+    const sender = source.indexOf('function deliver() {');
+    const wrapper = source.indexOf('function deliverLocked() {');
+    const singleStartInSender = starts.length === 1 && sender >= 0 && starts[0].index > sender && starts[0].index < wrapper;
+    if (label.test(source) && bothLabels.test(source) && nonRca.test(source) && admitted.test(source) &&
+        [...source.matchAll(/\bdeliverLocked\b/g)].length === 3 &&
+        [...source.matchAll(/\bdeliver\b/g)].length === 4 && singleStartInSender) return;
+    violations.push({ file: relative(repoRoot, path), line: 1, text: 'notify.mjs',
+      reason: '[dag-rca] and [dag-rca-agent] must reach T3 only through admit()' });
   }
   function walk(dir) {
     let entries;
@@ -50,5 +77,7 @@ export function auditLaneNotices(repoRoot) {
     }
   }
   walk(lane);
+  inspectKitNotifier(join(repoRoot, 'packages', 'workflow-kit', 'lib', 'notify.mjs'));
+  inspectKitNotifier(join(lane, 'vendor', 'workflow-kit', 'lib', 'notify.mjs'));
   return { ok: violations.length === 0, violations };
 }

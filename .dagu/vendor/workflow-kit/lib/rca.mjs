@@ -10,13 +10,13 @@ import { requestRcaHygiene } from './issue-hygiene.mjs';
 import { emit, json, loadLane, oid, readFile, readJson, writeJson } from './lane.mjs';
 import { admit, gateDir, hasVerifiedOperatorEvidence, markFixed, OPERATOR_REASONS, operatorReason,
   previewNotice, recordDeferredIncident, validateAttemptRecord } from './rca-gate.mjs';
-import { checked, directory, EXIT, identifier, locked, lstat, options, positive, repoSlug, requireThat, run, text } from './runtime.mjs';
+import { atomicWrite, checked, directory, EXIT, identifier, locked, lstat, options, positive, repoSlug, requireThat, run, text } from './runtime.mjs';
 
 const kinds = ['delivery_escalation', 'experiment_escalation', 'experiment_inconclusive', 'infrastructure'];
 const classes = ['transient', 'systemic-pipeline', 'issue-local', 'rule-conflict', 'ambiguous', 'review-only'];
 const taskReasons = ['criteria-conflict', 'credential-enrollment', 'design', 'rule-change', ...OPERATOR_REASONS];
 const verdictKeys = ['classification', 'summary', 'root_cause', 'recurrence', 'owner_repo', 'cause_key', 'task_reason', 'ticket_title', 'ticket_body', 'confidence'];
-const optionalKeys = ['fix_applied', 'fix_branch', 'verify_cmd'];
+const optionalKeys = ['change', 'replay', 'fix_applied', 'fix_branch', 'verify_cmd'];
 const causeKey = /^[a-z0-9]+(?:[.:-][a-z0-9]+)*$/;
 const hash = value => createHash('sha256').update(value).digest('hex');
 const markerPrefix = '<!-- dag-rca-cause:';
@@ -38,6 +38,7 @@ export function parseVerdict(source) {
   const keys = [...source.matchAll(/"(?:[^"\\]|\\.)*"\s*:?/gs)].filter(match => match[0].endsWith(':'));
   requireThat(v && typeof v === 'object' && !Array.isArray(v) && keys.length === Object.keys(v).length &&
     verdictKeys.filter(key => !['owner_repo', 'cause_key'].includes(key)).every(key => Object.hasOwn(v, key)) && Object.keys(v).every(key => [...verdictKeys, ...optionalKeys].includes(key)) &&
+    ['change', 'replay'].every(key => v[key] === undefined || safe(v[key], 1200)) &&
     (v.fix_applied === undefined || typeof v.fix_applied === 'boolean') &&
     (v.fix_branch == null || id(v.fix_branch)) &&
     (v.verify_cmd == null || (text(v.verify_cmd) && v.verify_cmd.length <= 4000)) &&
@@ -58,7 +59,10 @@ export function routeVerdict(e, v) {
   if (e.issue?.state === 'CLOSED') return { route: 'noop', reason: 'Affected issue is no longer open' };
   if (v?.classification === 'review-only') return { route: 'rereview_retained', reason: 'Review retained experiment evidence' };
   if (v?.task_reason === 'criteria-conflict') return { route: 'issue_hygiene', reason: 'Adapt criteria without changing repository rules' };
-  if (v?.task_reason === 'credential-enrollment') return { route: 'enroll_credential', reason: 'Enroll an existing credential' };
+  if (v?.task_reason === 'credential-enrollment') {
+    return e.notice === 'notify' ? { route: 'escalate_t3', reason: 'Cause or issue reached the failure limit' } :
+      { route: 'requeue', reason: 'Retry existing credential enrollment through the lane' };
+  }
   if (v?.fix_applied === true || (v?.classification === 'systemic-pipeline' && v.fix_branch)) {
     return { route: 'fix_pr', reason: 'Independently review, land and replay the fix' };
   }
@@ -266,6 +270,19 @@ function readIssue(c) {
 }
 
 const evidenceText = value => value.split(/\r?\n/).filter(line => safe(line, 2500)).join('\n').slice(0, 12000);
+
+function writeEvidence(path, evidence) {
+  // Leave room for the field name and indentation in Pi read's 50 KiB page.
+  // JSON escaping can take up to six bytes per UTF-16 code unit.
+  const maxStringBytes = 24 * 1024;
+  const prefixLength = 4000;
+  const limitString = (_key, value) => typeof value === 'string' && value.length > prefixLength &&
+    Buffer.byteLength(JSON.stringify(value)) > maxStringBytes ? `${value.slice(0, prefixLength)}… [truncated]` : value;
+  atomicWrite(path, `${JSON.stringify(evidence, limitString, 2)}\n`);
+}
+
+// Paged evidence has whitespace overhead; leave other JSON readers at their usual limit.
+const readEvidence = path => lstat(path) ? json(readFile(path, 4 * 1024 * 1024)) : undefined;
 
 function collect(c) {
   const primary = maybe(() => history(c.dag, ['--limit', '20']));
@@ -542,7 +559,7 @@ function packet(c, e, v, reason) {
 const incidentKey = c => `${c.dag}:${c.runId}`;
 const jobPath = c => join(c.queue, `job-${hash(`${c.url}:${incidentKey(c)}`)}.json`);
 
-function advance(c, job, save, record, attempt, action = job.action) {
+function advance(c, job, save, record, action = job.action) {
   const { evidence: e, verdict: v } = job;
   const issue = maybe(() => readIssue(c));
   if (!issue) return; // GitHub may be part of this outage. Keep the job pending.
@@ -557,17 +574,6 @@ function advance(c, job, save, record, attempt, action = job.action) {
       save();
     }
     return release(c, job, save, issue);
-  }
-  if (action === 'enroll_credential') {
-    requireThat(!job.handoffClaimed, 'An earlier credential handoff could not be confirmed');
-    job.handoffClaimed = true;
-    save();
-    notifyRun(c, 'RCA agent credential enrollment', `[dag-rca-agent]\n${c.url}\n${v.summary}\n${v.root_cause}\n` +
-      'Enroll only the existing credential through the approved mechanism. No operator response is requested. ' +
-      'Do not request, print, copy into chat, or disclose the token. Do not create a credential or widen its permissions. ' +
-      'Verify enrollment and use the normal lane retry path; preserve operator holds. If enrollment actually needs creation or wider permissions, report that decision without requesting a token.',
-    false, { required: true });
-    return true;
   }
   if (action === 'issue_hygiene') {
     if (!drained(c)) return;
@@ -587,12 +593,7 @@ function advance(c, job, save, record, attempt, action = job.action) {
   }
   const blocker = maybe(() => dependencyGraph(c)(job.blocker));
   if (blocker?.state !== 'CLOSED') return;
-  if (!release(c, job, save, readIssue(c))) return;
-  resetFixedNotice(c, job, record, attempt);
-  attempt.verified = true;
-  record.status = 'fixed';
-  record.verifiedAt = new Date().toISOString();
-  return true;
+  return release(c, job, save, readIssue(c));
 }
 
 function contextFor(dags, lane, dag, runId, issue, kind) {
@@ -663,17 +664,17 @@ function observedEvidence(e) {
   return [...(e.excerpts ?? []), e.detail].filter(text).join('\n');
 }
 
-function checkedAttempt(e, v, action) {
+function checkedAttempt(e, v, change, replay) {
   const evidence = observedEvidence(e);
   if (!v || !text(evidence)) return;
   const record = { cause: { evidence: `${v.root_cause}\n${evidence}` },
-    change: action, replay: `Recorded failure at ${e.stage}: ${evidence}` };
+    change, replay };
   return validateAttemptRecord(record).valid ? record : undefined;
 }
 
 function decision(c, e, v, cause) {
   const operatorEvidence = observedEvidence(e);
-  const notice = checkedAttempt(e, v, 'Evaluate recovery route') &&
+  const notice = checkedAttempt(e, v, v?.change, v?.replay) &&
     previewNotice(c.gate, gateEvent(c, cause, e, v)).action;
   return routeVerdict({ ...e, hasIssue: !!c.issue, operatorEvidence, notice }, v);
 }
@@ -717,7 +718,7 @@ function recordFailure(c, job, record, attempt) {
     .filter(a => admission.runs.includes(a.runId) && validateAttemptRecord(a.check).valid)
     .sort((a, b) => a.at.localeCompare(b.at))
     .map((a, index) => `Attempt ${index + 1}: ${a.dag} run ${a.runId}, issue ${a.issue ?? 'unknown'}, stage ${a.stage}\n` +
-      `${a.summary}\nAction: ${a.action}${a.fixPr ? ` (${a.fixPr})` : ''}\nReplay: ${a.check.replay}`).join('\n\n');
+      `${a.summary}\nAction: ${a.action}${a.fixPr ? ` (${a.fixPr})` : ''}\nChange: ${a.check.change}\nReplay: ${a.check.replay}`).join('\n\n');
   const key = hash(`${job.cause.key}:${c.runId}`);
   const noticeState = { required: true, gate: c.gate, event, attempt: attempt.check,
     stateFile: join(c.queue, `t3-thread-cause-${key}`), untrackedStartFile: join(c.queue, `t3-untracked-cause-${key}`) };
@@ -775,7 +776,27 @@ function replayAt(job, path, commit, phase) {
   }
 }
 
-function approvedFix(c, job, record, attempt, save) {
+const failedChecks = new Set(['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'CANCELLED', 'STARTUP_FAILURE', 'STALE']);
+const passedChecks = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+const checkResult = check => check?.conclusion || check?.state;
+
+function fixPrFailure(pr, head) {
+  if (pr.state === 'MERGED') return;
+  if (pr.state === 'CLOSED') return 'PR was closed without merging';
+  if (pr.headRefOid !== head) return 'fix PR head changed after approval';
+  if (pr.mergeStateStatus === 'DIRTY') return 'PR has a merge conflict';
+  if (pr.mergeStateStatus === 'BEHIND') return 'fix PR is behind base branch';
+  const failed = pr.statusCheckRollup?.find(check => failedChecks.has(checkResult(check)));
+  if (failed) return `PR check ${failed.name || failed.context || 'unknown'} ended with ${checkResult(failed)}`;
+}
+
+function recordFixFailure(attempt, failure, save) {
+  attempt.fixFailure = failure;
+  attempt.check.replay += `; ${failure}`;
+  save();
+}
+
+function approvedFix(c, job, record, attempt, save, { nonBlocking }) {
   const { work, verdict: v } = job;
   const fix = readJson(join(work, 'checkout.json'));
   requireThat(fix?.repo === record.owner && fix.path === join(work, 'checkout') &&
@@ -787,49 +808,102 @@ function approvedFix(c, job, record, attempt, save) {
   const branch = git(path, ['branch', '--show-current']);
   requireThat(id(branch) && branch !== base && branch.startsWith('rca-') && (!v.fix_branch || branch === v.fix_branch), 'Expected the RCA fix branch');
   git(path, ['merge-base', '--is-ancestor', fix.baseCommit, head]);
-  const red = replayAt(job, path, fix.baseCommit, 'base');
-  requireThat(red > 0 && red !== 126 && red !== 127, 'Verification replay must fail on the base commit', EXIT.reject);
-  requireThat(replayAt(job, path, head, 'fix') === 0, 'Verification replay must pass on the approved fix commit', EXIT.reject);
-  attempt.check.replay = `Base ${fix.baseCommit} exited ${red}; approved fix ${head} passed`;
-  save();
-  const gate = [join(path, 'scripts', 'gate.sh'), join(path, '.dagu', 'gate.sh')].find(path => lstat(path)?.isFile());
-  requireThat(gate, 'Owning repository has no recognized gate');
-  checked('bash', [gate], EXIT.reject, { cwd: path, stdio: ['ignore', 'inherit', 'inherit'] });
-  requireThat(cleanHead(path) === head, 'Repository gate changed the approved fix checkout');
   const options = { cwd: path };
-  const prFields = 'url,headRefOid,baseRefName,state,mergeCommit';
-  const matches = json(gh(c, ['pr', 'list', '--repo', repo, '--head', branch, '--base', base, '--state', 'all', '--json', prFields], options));
-  let pr = matches.find(pr => pr.headRefOid === head && ['OPEN', 'MERGED'].includes(pr.state));
-  if (!pr) {
-    git(path, ['push', 'origin', `HEAD:refs/heads/${branch}`]);
-    const url = gh(c, ['pr', 'create', '--repo', repo, '--head', branch, '--base', base,
-      '--title', v.ticket_title || v.summary, '--body-file', '-'],
-    { ...options, input: `${v.root_cause}\n\nRCA for ${c.dag} run ${c.runId}.\n`, stdio: ['pipe', 'pipe', 'inherit'] }).trim();
-    pr = json(gh(c, ['pr', 'view', url, '--json', prFields], options));
+  const mergeFields = 'url,headRefOid,baseRefName,state,mergeCommit';
+  const prFields = `${mergeFields},mergeStateStatus,statusCheckRollup`;
+  const view = () => {
+    const pr = json(gh(c, ['pr', 'view', job.fixPr, '--json', prFields], options));
+    requireThat(pr?.url === job.fixPr && pr.baseRefName === base, 'PR does not match the approved fix');
+    return pr;
+  };
+  const recordTerminalFailure = pr => {
+    const failure = fixPrFailure(pr, head);
+    if (!failure) return false;
+    recordFixFailure(attempt, failure, save);
+    return true;
+  };
+
+  job.fixPr ??= attempt.fixPr;
+  if (!job.fixPr) {
+    const red = replayAt(job, path, fix.baseCommit, 'base');
+    requireThat(red > 0 && red !== 126 && red !== 127, 'Verification replay must fail on the base commit', EXIT.reject);
+    requireThat(replayAt(job, path, head, 'fix') === 0, 'Verification replay must pass on the approved fix commit', EXIT.reject);
+    attempt.check.replay = `Base ${fix.baseCommit} exited ${red}; approved fix ${head} passed`;
+    save();
+    const gate = [join(path, 'scripts', 'gate.sh'), join(path, '.dagu', 'gate.sh')].find(path => lstat(path)?.isFile());
+    requireThat(gate, 'Owning repository has no recognized gate');
+    checked('bash', [gate], EXIT.reject, { cwd: path, stdio: ['ignore', 'inherit', 'inherit'] });
+    requireThat(cleanHead(path) === head, 'Repository gate changed the approved fix checkout');
+    const matches = json(gh(c, ['pr', 'list', '--repo', repo, '--head', branch, '--base', base, '--state', 'all', '--json', mergeFields], options));
+    let url = matches.find(pr => pr.headRefOid === head && ['OPEN', 'MERGED'].includes(pr.state))?.url;
+    if (!url) {
+      git(path, ['push', 'origin', `HEAD:refs/heads/${branch}`]);
+      url = gh(c, ['pr', 'create', '--repo', repo, '--head', branch, '--base', base,
+        '--title', v.ticket_title || v.summary, '--body-file', '-'],
+      { ...options, input: `${v.root_cause}\n\nRCA for ${c.dag} run ${c.runId}.\n`, stdio: ['pipe', 'pipe', 'inherit'] }).trim();
+    }
+    requireThat(text(url), 'Could not identify the fix PR', EXIT.transient);
+    job.fixPr = attempt.fixPr = record.fixPr = url;
+    job.done = false;
+    save();
   }
-  requireThat(pr?.headRefOid === head && pr.baseRefName === base && text(pr.url), 'PR does not match the approved fix');
-  attempt.fixPr = record.fixPr = pr.url;
-  save();
+
+  let pr = view();
+  if (recordTerminalFailure(pr)) return true;
+  if (pr.state === 'OPEN' && !nonBlocking) {
+    const polls = Number(process.env.RCA_CI_REGISTER_POLLS ?? 12);
+    const interval = Number(process.env.RCA_CI_REGISTER_INTERVAL_MS ?? 5000);
+    requireThat(Number.isSafeInteger(polls) && polls > 0 && Number.isSafeInteger(interval) && interval >= 0,
+      'Invalid RCA CI registration polling settings');
+    for (let poll = 1; pr.state === 'OPEN' && !pr.statusCheckRollup?.length && poll < polls; poll++) {
+      if (interval) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, interval);
+      pr = view();
+      if (recordTerminalFailure(pr)) return true;
+    }
+  }
   if (pr.state === 'OPEN') {
-    gh(c, ['pr', 'checks', pr.url, '--watch'], options);
-    const url = pr.url;
+    const checks = pr.statusCheckRollup ?? [];
+    if (nonBlocking) {
+      if (!checks.length || !checks.every(check => passedChecks.has(checkResult(check)))) return false;
+    } else {
+      requireThat(checks.length > 0, 'No checks registered for the fix PR yet', EXIT.transient);
+      try {
+        gh(c, ['pr', 'checks', pr.url, '--watch'], options);
+      } catch (error) {
+        const current = maybe(() => view());
+        if (current && recordTerminalFailure(current)) return true;
+        if (current?.state !== 'MERGED') throw error;
+        pr = current;
+      }
+    }
+  }
+  if (pr.state === 'OPEN') {
     let mergeError;
     try {
-      gh(c, ['pr', 'merge', url, '--match-head-commit', head, '--squash', '--delete-branch'], options);
+      gh(c, ['pr', 'merge', pr.url, '--match-head-commit', head, '--squash', '--delete-branch'], options);
     } catch (error) { mergeError = error; }
-    pr = json(gh(c, ['pr', 'view', url, '--json', prFields], options));
+    pr = view();
+    if (recordTerminalFailure(pr)) return true;
     if (pr.state !== 'MERGED' && mergeError) throw mergeError;
   }
-  requireThat(pr.state === 'MERGED' && pr.headRefOid === head && oid.test(pr.mergeCommit?.oid), 'Could not verify the fix PR merge');
+  requireThat(pr.state === 'MERGED' && oid.test(pr.mergeCommit?.oid), 'Could not verify the fix PR merge');
+  if (pr.headRefOid !== head) {
+    recordFixFailure(attempt, 'fix PR head changed after approval', save);
+    return true;
+  }
   attempt.fixCommit = record.fixCommit = pr.mergeCommit.oid;
   save();
+  return true;
 }
 
-function verifyFix(job, record, attempt) {
+function verifyFix(job, record, attempt, save) {
   const { path, base } = readJson(join(job.work, 'checkout.json'));
   requireThat(path === join(job.work, 'checkout') && oid.test(attempt.fixCommit), 'Fix PR merge has not been recorded');
   git(path, ['fetch', 'origin', base]);
-  requireThat(replayAt(job, path, attempt.fixCommit, 'merged') === 0, 'Verification replay must pass on the merged commit', EXIT.reject);
+  if (replayAt(job, path, attempt.fixCommit, 'merged') !== 0) {
+    recordFixFailure(attempt, 'Verification replay must pass on the merged commit', save);
+    return;
+  }
   attempt.check.replay += `; merged commit ${attempt.fixCommit} passed`;
   attempt.verified = true;
   record.status = 'fixed';
@@ -871,7 +945,7 @@ function publishRetained(c, job, attempt, save) {
   return true;
 }
 
-function processJob(c, job, phase = 'action') {
+function processJob(c, job, { phase = 'action', nonBlocking = false } = {}) {
   if (job.done) return true;
   const { record, save: saveCause } = causeState(c, job.cause);
   const attempt = record.attempts.find(attempt => attempt.incident === incidentKey(c));
@@ -881,41 +955,49 @@ function processJob(c, job, phase = 'action') {
     writeJson(jobPath(c), job);
     withQueue(c.queue, () => saveHistory(c, { cause: job.cause, attempt, done: !!job.done }));
   };
+  if (job.action === 'enroll_credential') job.action = 'requeue'; // Resume jobs saved by the previous route.
   let recoveryAttempted = false;
   try {
     reopen(c, record, attempt);
     let done;
     if (job.action === 'escalate_t3') done = true;
     else if (job.action === 'fix_pr') {
-      if (phase === 'action') {
-        if (!attempt.fixCommit) approvedFix(c, job, record, attempt, save);
-      } else if (phase === 'verify' || (phase === 'reconcile' && attempt.fixCommit)) {
-        if (!attempt.verified) verifyFix(job, record, attempt);
-        resetFixedNotice(c, job, record, attempt);
+      if (phase !== 'verify' && !attempt.fixCommit && !attempt.fixFailure &&
+        !approvedFix(c, job, record, attempt, save, { nonBlocking })) {
+        job.done = false;
         save();
+        return false;
+      }
+      if (!attempt.fixFailure && phase !== 'action') {
+        if (!attempt.verified) verifyFix(job, record, attempt, save);
+        if (attempt.verified) {
+          resetFixedNotice(c, job, record, attempt);
+          save();
+        }
+      }
+      if (attempt.fixFailure || attempt.verified) {
         if (c.issue) directory(c.state, { create: true });
-        done = !c.issue || locked(c.state, () => advance(c, job, save, record, attempt, 'requeue'), true);
+        done = !c.issue || locked(c.state, () => advance(c, job, save, record, 'requeue'), true);
+        if (attempt.fixFailure) recordFailure(c, job, record, attempt);
       }
     } else if (job.action === 'rereview_retained') {
       done = locked(c.state, () => publishRetained(c, job, attempt, save), true);
     } else if (job.action === 'noop' || !c.issue) done = true;
     else {
       directory(c.state, { create: true });
-      done = locked(c.state, () => advance(c, job, save, record, attempt), true);
+      done = locked(c.state, () => advance(c, job, save, record), true);
     }
     recoveryAttempted = true;
     if (!attempt.verified && job.action !== 'fix_pr') {
-      attempt.check.change = `${job.action}: ${done ? 'completed' : 'recovery still pending'}`;
       save();
       recordFailure(c, job, record, attempt);
     }
-    job.done = done;
+    job.done = Boolean(done);
     delete attempt.error;
   } catch (error) {
     attempt.error = excerpt(error.message) || 'RCA action failed; see the RCA run logs';
     console.error(`dag-rca: ${error.message}`);
-    if (!recoveryAttempted && !attempt.verified) {
-      attempt.check.change = `${job.action}: recovery failed`;
+    if (!recoveryAttempted && !attempt.verified && !(job.action === 'fix_pr' && (job.fixPr || attempt.fixPr))) {
       attempt.check.replay += `; recovery error: ${attempt.error}`;
       save();
       try { recordFailure(c, job, record, attempt); }
@@ -952,6 +1034,7 @@ function applyLocked(c, e, v, work, fallback, path) {
       if (fallback && ['fix_pr', 'rereview_retained'].includes(pending.action)) {
         const { record, save } = causeState(c, pending.cause);
         const attempt = record.attempts.find(a => a.incident === incidentKey(c));
+        if (pending.action === 'fix_pr' && (pending.fixPr || attempt?.fixPr)) return;
         if (!attempt?.verified) {
           if (!attempt.fixCommit) {
             pending.action = 'requeue';
@@ -967,7 +1050,7 @@ function applyLocked(c, e, v, work, fallback, path) {
     const planned = decision(c, e, v, cause);
     if (planned.route === 'noop') return;
     const action = fallback && planned.route !== 'escalate_t3' ? 'requeue' : planned.route;
-    const check = checkedAttempt(e, v, action);
+    const check = checkedAttempt(e, v, v?.change, v?.replay);
     if (!check) {
       withQueue(c.queue, () => saveHistory(c, { stage: e.stage, diagnosis: 'missing or invalid checked attempt' }));
       return recordDeferredIncident(c.gate, gateEvent(c, cause), 'missing or invalid checked attempt');
@@ -1009,9 +1092,8 @@ function reconcile(dags) {
         rmSync(path);
         continue;
       }
-      const current = job;
-      if (current.action === 'fix_pr' && !attempt.fixCommit) continue;
-      withCause(c, current.cause, () => processJob(c, readJson(path), 'reconcile'), false);
+      if (job.action === 'fix_pr' && !job.fixPr && !attempt.fixPr && !attempt.fixCommit) continue;
+      withCause(c, job.cause, () => processJob(c, readJson(path), { phase: 'reconcile', nonBlocking: true }), false);
     } catch (error) { console.error(`dag-rca reconciliation: ${error.message}`); }
   }
   const deferred = join(gateDir(dags), 'deferred');
@@ -1077,7 +1159,7 @@ export function rca(args) {
   const work = resolve(values.work ?? '.');
   const evidence = join(work, 'evidence.json');
   const plan = join(work, 'plan.json');
-  if (cmd === 'checkout') return emit(checkout(work, readJson(evidence), values.repo));
+  if (cmd === 'checkout') return emit(checkout(work, readEvidence(evidence), values.repo));
   const { LANE: lane, DAG: dag, RUN_ID: runId, ISSUE: issue = '', KIND: kind } = process.env;
   if (![lane, dag, runId, issue, kind].some(Boolean)) {
     if (cmd === 'collect') return emit({ analyze: 'no', missing: 'no', work, bin: kitBin });
@@ -1103,12 +1185,12 @@ export function rca(args) {
     const e = collect(c);
     const pending = maybe(() => readJson(jobPath(c)));
     e.analyze = e.issue?.state !== 'CLOSED' && !pending?.verdict;
-    writeJson(evidence, e);
+    writeEvidence(evidence, e);
     withQueue(c.queue, () => saveHistory(c, { stage: e.stage, logFiles: e.logFiles,
       missingIncident: e.missingIncident, incidentGaps: e.incidentGaps, collectedAt: new Date().toISOString() }));
     return emit({ analyze: e.analyze ? 'yes' : 'no', missing: e.missingIncident.length ? 'yes' : 'no', work, bin: kitBin });
   }
-  const e = maybe(() => readJson(evidence));
+  const e = maybe(() => readEvidence(evidence));
   const saved = maybe(() => readJson(plan));
   if (cmd === 'fallback') {
     const handoff = maybe(() => getHandoff(c));
@@ -1122,10 +1204,10 @@ export function rca(args) {
     const pending = maybe(() => readJson(jobPath(c)));
     const verdict = pending?.verdict ?? (e.analyze === false ? undefined : maybe(() => parseVerdict(readFile(join(work, 'verdict.json'), 16384))));
     const cause = pending?.cause ?? causeIdentity(c, e, verdict);
-    requireThat(pending || e.issue?.state === 'CLOSED' || checkedAttempt(e, verdict, 'Evaluate recovery route'),
+    requireThat(pending || e.issue?.state === 'CLOSED' || checkedAttempt(e, verdict, verdict?.change, verdict?.replay),
       'Missing or invalid checked RCA attempt', EXIT.malformed);
     const result = { identity, verdict, ...(pending?.done ? { route: 'noop' } :
-      pending ? { route: pending.action, reason: pending.reason } : decision(c, e, verdict, cause)) };
+      pending ? { route: pending.action === 'enroll_credential' ? 'requeue' : pending.action, reason: pending.reason } : decision(c, e, verdict, cause)) };
     writeJson(plan, result);
     if (result.route === 'fix_pr') {
       const fix = readJson(join(work, 'checkout.json'));
@@ -1145,7 +1227,7 @@ export function rca(args) {
   if (cmd === 'verify') {
     const path = jobPath(c);
     const { cause } = readJson(path);
-    return void withCause(c, cause, () => processJob(c, readJson(path), 'verify'));
+    return void withCause(c, cause, () => processJob(c, readJson(path), { phase: 'verify' }));
   }
   return void apply(c, e, saved.verdict, work);
 }

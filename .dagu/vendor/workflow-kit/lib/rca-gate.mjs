@@ -11,8 +11,8 @@ const aliases = new Map([
   ['unconfirmed-hardware-cleanup', 'unconfirmed-live-cleanup'],
 ]);
 const evidencePatterns = new Map([
-  ['new-permission', /\b(?:403|forbidden|access denied|insufficient permissions?|(?:missing|required|read|write|admin) scopes?|scopes? (?:required|missing|denied)|permissions? (?:required|missing|denied)|(?:create|issue|generate) (?:a )?(?:new )?(?:token|credential)|(?:token|credential) (?:creation|issuance))\b/i],
-  ['spending', /\b(?:\d+(?:\.\d+)?\s*(?:USD|EUR|MXN)|(?:USD|EUR|MXN)\s*\d|paid plan (?:required|needed)|(?:costs?|charges?) (?:of |is |are )?\d|(?:billing|payment) (?:required|disabled))\b|\$\s*\d/i],
+  ['new-permission', /\b(?:(?:HTTP(?:\/\d+(?:\.\d+)?|\s+Error)?|status(?:\s+code)?)\s*403|requested\s+URL\s+returned\s+error:\s*403|403\s+Forbidden|INSUFFICIENT_SCOPES|permission\s+denied|access\s+denied|not\s+authorized|missing\s+(?:required\s+)?(?:[\w-]+\s+)?scopes?|scopes?\s+(?:required|missing|denied)|insufficient\s+permissions?|new\s+permission|permissions?\s+(?:required|missing|denied))\b/i],
+  ['spending', /\b(?:billing\s+limit\s+exceeded|invoice\s+(?:is\s+)?(?:due|overdue|unpaid)|paid\s+plan|credit\s+card|payment\s+required|HTTP(?:\/\d+(?:\.\d+)?|\s+Error)?\s*402)\b|\b(?:charges?|costs?|spend(?:ing)?)\s+\$\s*\d+\b|\b\d+(?:\.\d{2})?\s+(?:USD|EUR|MXN)\b|\$\s*\d+(?:\.\d{2})?\s*(?:\/\s*(?:mo|month|hr|hour|day)|per\s+(?:month|hour|day|request))\b/i],
   ['physical-action', /\b(?:(?:connect|reconnect|unplug|replace|reseat) (?:the )?(?:\w+ ){0,2}cable|(?:requires?|needs?) (?:onsite |on-site )?(?:hardware|physical) access|(?:press|hold) (?:the )?(?:power |reset )?button|(?:manual|onsite|on-site) reboot|power[- ]cycl(?:e|ing))\b/i],
   ['unconfirmed-live-cleanup', /\b(?:(?:PVE|Proxmox|host) still (?:lists|shows|reports) .+|VMID\s*[:#=]?\s*\d+ (?:is |still )?(?:visible|present|listed) after (?:cleanup|removal)|(?:live|hardware) (?:cleanup|removal) (?:could not|cannot) be confirmed)\b/i],
 ]);

@@ -78,6 +78,34 @@ test.each(['ambiguous', 'low-confidence', 'missing-evidence', 'review-rejected',
 );
 
 test.each([
+  ['permission', 'Compiled 403 modules', 'HTTP 403 Forbidden: INSUFFICIENT_SCOPES'],
+  ['spending', "awk '{ print $1 }'", 'Billing limit exceeded: $25.00 USD/month'],
+])('requires unambiguous %s evidence', (reason, unrelated, verified) => {
+  expect(hasVerifiedOperatorEvidence(reason, unrelated)).toBe(false);
+  expect(hasVerifiedOperatorEvidence(reason, verified)).toBe(true);
+});
+
+test.each([
+  ['spending', 'Retry budget exhausted after 3 attempts', false],
+  ['spending', 'src/billing/index.ts failed typecheck', false],
+  ['spending', 'service charges $20', true],
+  ['spending', 'HTTP 402', true],
+  ['spending', 'payment required', true],
+  ['spending', 'billing limit exceeded', true],
+  ['spending', '$25.00 USD/month', true],
+  ['spending', 'invoice overdue', true],
+  ['permission', 'The requested URL returned error: 403', true],
+  ['permission', 'HTTP/2 403', true],
+  ['permission', 'HTTP Error 403', true],
+  ['permission', 'HTTP 403 Forbidden', true],
+  ['permission', 'INSUFFICIENT_SCOPES', true],
+  ['permission', 'permission denied', true],
+  ['permission', 'Compiled 403 modules', false],
+] as const)('classifies %s evidence %j as %s', (reason, evidence, verified) => {
+  expect(hasVerifiedOperatorEvidence(reason, evidence)).toBe(verified);
+});
+
+test.each([
   ['permission', 'HTTP 403: missing repo scope'],
   ['new-permission', 'HTTP 403: missing repo scope'],
   ['spending', 'Estimated charge is 25 USD'],
@@ -217,8 +245,14 @@ test('notify CLI gates RCA before invoking T3 and preserves other notifications'
   expect(callCount()).toBe(2);
   expect(readFileSync(join(dir, 'flag-gate', 'counters.json'), 'utf8')).toContain('flags-run');
   notify('Experiment verdict: PASS');
+  expect(callCount()).toBe(3);
   notify('[dag-rca-agent]\nAutomated credential enrollment');
-  expect(callCount()).toBe(4);
+  expect(callCount()).toBe(3);
+  for (let n = 1; n <= 3; n++) {
+    const result = notify(`[dag-rca-agent]\ndag: sample\nrepo: test/lane\nrun_id: enroll-${n}\nissue: 43\ncause_key: enrollment\noperator_reason: credential-enrollment\noperator_evidence: HTTP 403\n`);
+    expect(callCount() - 3).toBe(n === 3 ? 1 : 0);
+    if (n !== 3) expect(result.stderr).toContain('suppressed [dag-rca-agent]');
+  }
 });
 
 test.each([
@@ -301,6 +335,31 @@ test('lane audit reports direct failure notice paths and accepts gated and PASS 
   ]);
   for (const name of ['deliver.sh', 'lane.yaml', 'report.sh', 'unsafe.sh']) rmSync(join(dagu, name));
   expect(auditLaneNotices(dir)).toEqual({ ok: true, violations: [] });
+});
+
+test.each(['packages/workflow-kit/lib', '.dagu/vendor/workflow-kit/lib'])(
+  'audits both RCA labels and rejects direct starts in %s/notify.mjs', location => {
+    const dir = fresh();
+    const folder = join(dir, location);
+    const path = join(folder, 'notify.mjs');
+    mkdirSync(folder, { recursive: true });
+    const safe = readFileSync(new URL('./notify.mjs', import.meta.url), 'utf8');
+    writeFileSync(path, safe);
+    expect(auditLaneNotices(dir)).toEqual({ ok: true, violations: [] });
+
+    const legacy = safe.replace(" || noticeLabel === '[dag-rca-agent]'", '');
+    writeFileSync(path, legacy);
+    expect(auditLaneNotices(dir)).toMatchObject({ ok: false, violations: [{ file: `${location}/notify.mjs` }] });
+
+    writeFileSync(path, safe + "\nif (message.includes('[dag-rca-agent]')) run(t3, ['thread', 'start']);\n");
+    expect(auditLaneNotices(dir)).toMatchObject({ ok: false, violations: [{ file: `${location}/notify.mjs` }] });
+  },
+);
+
+test('the factory skill links to the canonical RCA procedure', () => {
+  const factorySkill = readFileSync(new URL('../../../.agents/skills/dagu-factory/SKILL.md', import.meta.url), 'utf8');
+  expect(factorySkill).toContain('[DAG failure RCA skill](../dag-rca/SKILL.md)');
+  expect(factorySkill).not.toMatch(/If `\[dag-rca\]` files a root-cause issue/i);
 });
 
 test('an uncertain start reserves the notice for the same run before another run is admitted', () => {
