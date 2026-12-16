@@ -88,7 +88,8 @@ function handoff(stage: string) {
 
 function verdict(overrides: Record<string, unknown> = {}) {
   file(join(work, 'verdict.json'), JSON.stringify({ classification: 'transient', summary: 'Connection failed',
-    root_cause: 'Gateway rejected the connection', recurrence: false, owner_repo: null, cause_key: null,
+    root_cause: 'Gateway rejected the connection', change: 'Queried the gateway for the failed connection',
+    replay: 'The gateway returned the same connection error', recurrence: false, owner_repo: null, cause_key: null,
     task_reason: null, ticket_title: '', ticket_body: '', confidence: 0.9, ...overrides }));
 }
 
@@ -121,6 +122,47 @@ describe('RCA collection from Dagu 2.28', () => {
     verdict();
     command('plan');
     expect(read('plan.json')).toMatchObject({ route: 'requeue', verdict: { classification: 'transient' } });
+  });
+
+  it('writes a large incident and its sibling history in lines Pi read can page through', () => {
+    failureWithLogs();
+    const logLine = '診'.repeat(300);
+    const stderr = join(root, 'comparison.err');
+    const stdout = join(root, 'comparison.out');
+    file(stderr, `${logLine}\n${logLine}\n`);
+    file(stdout, `${logLine} in stdout\n${logLine} in stdout\n`);
+    for (let i = 0; i < 12; i++) {
+      const dag = `comparison-${i}`;
+      lane(dag);
+      snapshot(join(store, dag, 'dag-runs/2026/12/12/dag-run_20261212_130014Z_other'), 'other', [
+        { step: { name: 'implement' }, status: 2, error: logLine, stderr, stdout },
+      ]);
+    }
+
+    command('collect');
+
+    const source = readFileSync(join(work, 'evidence.json'), 'utf8');
+    expect(Buffer.byteLength(source)).toBeGreaterThan(50 * 1024);
+    expect(Math.max(...source.split('\n').map(line => Buffer.byteLength(line)))).toBeLessThan(50 * 1024);
+    expect(read('evidence.json')).toMatchObject({
+      excerpts: ['Gateway rejected the connection', 'Starting the implementation agent'],
+      siblings: { 'comparison-11': [expect.objectContaining({ runId: 'other', excerpts: [
+        logLine, expect.stringContaining(logLine), expect.stringContaining('in stdout'),
+      ] }), expect.objectContaining({ runId: 'incident' })] },
+    });
+  });
+
+  it('bounds a single value whose JSON escapes would exceed the read page', () => {
+    failureWithLogs();
+    const longLabel = `label ${'\u0000'.repeat(9000)}`;
+    vi.mocked(issueView).mockReturnValue({ number: 42, url: issueUrl, state: 'OPEN', title: 'Fix delivery', body: '',
+      labels: [{ name: longLabel }, { name: 'blocked' }] });
+
+    command('collect');
+
+    const source = readFileSync(join(work, 'evidence.json'), 'utf8');
+    expect(Math.max(...source.split('\n').map(line => Buffer.byteLength(line)))).toBeLessThan(50 * 1024);
+    expect(read('evidence.json').issue.labels).toEqual([expect.stringMatching(/^label .*\[truncated\]$/s), 'blocked']);
   });
 
   it('uses the failed step in the recorded child, not an aborted sibling or an unrelated handler', () => {
@@ -338,21 +380,25 @@ describe('autonomous RCA actions', () => {
     expect(hub.selectable(hub.first)).toBeUndefined();
   });
 
-  it('starts a fresh notice cycle when a closed root-cause issue releases delivery', () => {
+  it('counts a recurrence after a blocker closes toward the third failure', () => {
     const hub = github();
     fileCause();
-    const gate = gateDir(dags);
     const event = { repo: 'owner/example', causeRepo: ticket.owner_repo, cause: ticket.cause_key, issue: 42 };
-    admit(gate, { ...event, runId: 'second' });
-    expect(admit(gate, { ...event, runId: 'third' }, { deliver: () => join(gate, 'thread') }).action).toBe('notify');
-    const recurrence = { ...event, runId: 'recurrence' };
-    expect(previewNotice(gate, recurrence).action).toBe('already-notified');
+    admit(gateDir(dags), { ...event, runId: 'second' }, { recordOnly: true });
 
     hub.issues.get(rootUrl)!.state = 'CLOSED';
     sweep();
     expect(hub.selectable(hub.first)).toBe(42);
-    expect(previewNotice(gate, recurrence)).toMatchObject({ action: 'queue', failures: 1 });
+    expect(causeRecords()[0]).toMatchObject({ status: 'open', verifiedAt: null, attempts: [{ verified: false }] });
+    expect(previewNotice(gateDir(dags), { ...event, runId: 'recurrence' })).toMatchObject({ action: 'notify', failures: 3 });
     expect(notifyRun).not.toHaveBeenCalled();
+
+    detected('example', '42', 'recurrence');
+    verdict(ticket);
+    command('plan');
+    expect(read('plan.json').route).toBe('escalate_t3');
+    command('escalate-t3');
+    expect(notifyRun).toHaveBeenCalledOnce();
   });
 
   it('reads back a lost issue creation and reopens a closed root cause on recurrence', () => {
@@ -426,7 +472,7 @@ describe('autonomous RCA actions', () => {
   });
 
   it.each([
-    ['criteria-conflict', 'issue_hygiene'], ['credential-enrollment', 'enroll_credential'],
+    ['criteria-conflict', 'issue_hygiene'], ['credential-enrollment', 'requeue'],
     ['new-permission', 'requeue'], ['spending', 'requeue'],
     ['physical-action', 'requeue'], ['unconfirmed-hardware-cleanup', 'requeue'],
     ['design', 'requeue'], ['rule-change', 'requeue'],
@@ -438,11 +484,7 @@ describe('autonomous RCA actions', () => {
     verdict({ classification: 'rule-conflict', task_reason });
     command('plan');
     expect(read('plan.json').route).toBe(route);
-    if (route === 'enroll_credential') {
-      command('enroll-credential');
-      expect(notifyRun).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('agent'),
-        expect.stringContaining('Do not request, print, copy into chat, or disclose the token'), false, { required: true });
-    }
+
   });
 });
 
@@ -495,6 +537,36 @@ describe('durable cause recovery', () => {
     expect(causeRecords()).toHaveLength(1);
     expect(causeRecords()[0].attempts).toHaveLength(3);
     expect(notifyRun).toHaveBeenCalledOnce();
+  });
+
+  it('opens an RCA thread only on the third credential-enrollment failure', () => {
+    github();
+    for (const [index, run] of ['first', 'second', 'third'].entries()) {
+      detected('example', '42', run, { excerpts: ['The existing credential is not enrolled; HTTP 403'] });
+      verdict({ classification: 'rule-conflict', task_reason: 'credential-enrollment' });
+      command('plan');
+      const third = index === 2;
+      expect(read('plan.json').route).toBe(third ? 'escalate_t3' : 'requeue');
+      command(third ? 'escalate-t3' : 'requeue');
+      expect(notifyRun).toHaveBeenCalledTimes(third ? 1 : 0);
+    }
+  });
+
+  it.each([['change', undefined], ['replay', ' ']])('defers an attempt with missing or empty %s', (field, value) => {
+    const hub = github();
+    hub.label(hub.first, 'labeled');
+    detected('example', '42', 'incident', {}, true);
+    verdict({ [field]: value });
+    expect(() => command('plan')).toThrow('Missing or invalid checked RCA attempt');
+    command('fallback');
+    expect(causeRecords()).toEqual([]);
+    expect(hub.selectable(hub.first)).toBeUndefined();
+    expect(notifyRun).not.toHaveBeenCalled();
+    const dir = join(gateDir(dags), 'deferred');
+    const [entry] = readdirSync(dir);
+    expect(JSON.parse(readFileSync(join(dir, entry), 'utf8'))).toMatchObject({
+      event: { runId: 'incident' }, reason: 'missing or invalid checked attempt',
+    });
   });
 
   it.each(['issue-local', 'ambiguous'])('requeues a low-confidence %s verdict without a thread', classification => {
@@ -582,7 +654,20 @@ describe('retained experiment RCA', () => {
 });
 
 describe('isolated fix replay', () => {
-  it('lands only the independently approved commit and reopens the cause on a later incident', () => {
+  const terminalFailures: Partial<Record<string, string>> = {
+    red: 'PR check CI ended with FAILURE',
+    stale: 'PR check CI ended with STALE',
+    closed: 'PR was closed without merging',
+    conflict: 'PR has a merge conflict',
+    behind: 'fix PR is behind base branch',
+    'changed-head': 'fix PR head changed after approval',
+    'merged-replay': 'Verification replay must pass on the merged commit',
+  };
+  it.each(['none', 'registration', 'view', 'watch', 'merge', 'pending', 'merged-red', ...Object.keys(terminalFailures)])(
+    'reconciles the approved fix after late check registration (scenario: %s)', interruption => {
+    vi.stubEnv('RCA_CI_REGISTER_POLLS', '2');
+    vi.stubEnv('RCA_CI_REGISTER_INTERVAL_MS', '0');
+    const hub = github();
     const primary = join(root, 'example');
     const remote = join(root, 'origin.git');
     const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -596,8 +681,20 @@ describe('isolated fix replay', () => {
     git(primary, 'add', '.');
     git(primary, 'commit', '-m', 'Initial fixture');
     git(primary, 'push', 'origin', 'main');
+    const failure = terminalFailures[interruption];
+    if (failure) {
+      for (const run of ['first', 'second']) {
+        detected('example', '42', run);
+        verdict({ owner_repo: 'owner/example', cause_key: 'fixture.marker' });
+        command('plan');
+        command('requeue');
+      }
+      detected();
+    }
     failureWithLogs();
+    hub.label(hub.first, 'labeled');
     command('collect');
+    file(join(work, 'evidence.json'), JSON.stringify({ ...read('evidence.json'), releasable: true }));
     command('checkout');
     const path = join(work, 'checkout');
     git(path, 'config', 'user.email', 'automation@example.org');
@@ -607,15 +704,51 @@ describe('isolated fix replay', () => {
     git(path, 'add', 'check.txt');
     git(path, 'commit', '-m', 'Restore marker');
     const sha = git(path, 'rev-parse', 'HEAD');
+    const mergedSha = interruption === 'merged-replay'
+      ? git(path, 'commit-tree', git(path, 'rev-parse', 'HEAD~1^{tree}'), '-p', sha, '-m', 'Merged with a regression')
+      : sha;
     const pr = 'https://github.com/owner/example/pull/23';
+    const queue = join(dags, '.dag-rca');
+    const job = () => readdirSync(queue).filter(name => name.startsWith('job-') && name.endsWith('.json'))
+      .map(name => JSON.parse(readFileSync(join(queue, name), 'utf8'))).find(job => job.runId === incident.runId);
     let prState = 'OPEN';
-    vi.mocked(gh).mockImplementation((_, args) => {
+    let views = 0;
+    let interrupted = false;
+    let recovering = false;
+    let checks: object[] | undefined;
+    const issueGh = vi.mocked(gh).getMockImplementation()!;
+    vi.mocked(gh).mockImplementation((c, args, options) => {
+      if (args[0] !== 'pr') return issueGh(c, args, options);
       if (args[1] === 'list') return '[]';
       if (args[1] === 'create') return pr;
-      if (args[1] === 'view') return JSON.stringify({ url: pr, state: prState, headRefOid: sha, baseRefName: 'main', mergeCommit: { oid: sha } });
-      if (args[1] === 'checks') return '';
+      if (args[1] === 'view') {
+        expect(args[2]).toBe(pr);
+        expect(job().fixPr).toBe(pr);
+        views++;
+        if (interruption === 'view' && views === 1) throw Error('PR view temporarily unavailable');
+        const delayed = (failure && interruption !== 'merged-replay') || ['registration', 'pending', 'merged-red'].includes(interruption);
+        const registered = recovering || (!delayed && views >= 2);
+        const headRefOid = recovering && interruption === 'changed-head' ? 'a'.repeat(40) : sha;
+        const mergeStates: Partial<Record<string, string>> = { conflict: 'DIRTY', behind: 'BEHIND' };
+        const mergeStateStatus = (recovering && mergeStates[interruption]) || 'UNKNOWN';
+        return JSON.stringify({ url: pr, state: prState, headRefOid, baseRefName: 'main', mergeCommit: { oid: mergedSha }, mergeStateStatus,
+          statusCheckRollup: checks ?? (registered ? [{ name: 'CI', conclusion: 'SUCCESS' }] : []) });
+      }
+      if (args[1] === 'checks') {
+        expect(args).toEqual(['pr', 'checks', pr, '--watch']);
+        expect(views).toBeGreaterThanOrEqual(2);
+        if (interruption === 'watch' && !interrupted) {
+          interrupted = true;
+          throw Error('CI checks still pending');
+        }
+        return '';
+      }
       expect(args).toEqual(['pr', 'merge', pr, '--match-head-commit', sha, '--squash', '--delete-branch']);
-      git(path, 'push', 'origin', 'HEAD:main');
+      if (interruption === 'merge' && !interrupted) {
+        interrupted = true;
+        throw Error('Merge temporarily unavailable');
+      }
+      git(path, 'push', 'origin', `${mergedSha}:main`);
       prState = 'MERGED';
       return '';
     });
@@ -624,9 +757,65 @@ describe('isolated fix replay', () => {
     command('plan');
     expect(readFileSync(join(work, 'qa-input.txt'), 'utf8')).toContain('+fixed');
     file(join(work, 'qa.txt'), `APPROVE ${sha}\n`);
-    command('fix-pr');
-    expect(causeRecords()[0]).toMatchObject({ status: 'open', fixPr: pr, fixCommit: sha });
-    command('verify');
+    if (interruption === 'none' || interruption === 'merged-replay') {
+      command('fix-pr');
+      expect(causeRecords()[0]).toMatchObject({ status: 'open', fixPr: pr, fixCommit: mergedSha });
+      command('verify');
+    } else {
+      expect(() => command('fix-pr')).toThrow();
+      command('fallback');
+      expect(job()).toMatchObject({ action: 'fix_pr', fixPr: pr, done: false });
+      expect(causeRecords()[0]).toMatchObject({ status: 'open', fixPr: pr, fixCommit: null });
+      expect(hub.first.labels).toEqual([{ name: 'blocked' }]);
+      expect(notifyRun).not.toHaveBeenCalled();
+      recovering = true;
+      if (interruption === 'pending') {
+        for (const rollup of [[], [{ name: 'CI', status: 'IN_PROGRESS', conclusion: '' }]]) {
+          checks = rollup;
+          const count = vi.mocked(gh).mock.calls.length;
+          sweep();
+          expect(vi.mocked(gh).mock.calls.slice(count).filter(([, args]) => args[0] === 'pr').map(([, args]) => args[1])).toEqual(['view']);
+          expect(job()).toMatchObject({ fixPr: pr, done: false });
+          expect(hub.first.labels).toEqual([{ name: 'blocked' }]);
+          expect(notifyRun).not.toHaveBeenCalled();
+        }
+        checks = [{ conclusion: 'SUCCESS' }, { conclusion: 'NEUTRAL' }, { conclusion: 'SKIPPED' }];
+      }
+      if (interruption === 'red') checks = [{ name: 'CI', conclusion: 'FAILURE' }, { status: 'IN_PROGRESS' }];
+      if (interruption === 'stale') checks = [{ context: 'CI', state: 'STALE' }];
+      if (interruption === 'closed') prState = 'CLOSED';
+      if (interruption === 'merged-red') {
+        git(path, 'push', 'origin', `${mergedSha}:main`);
+        prState = 'MERGED';
+        checks = [{ name: 'Optional CI', conclusion: 'FAILURE' }];
+      }
+      sweep();
+    }
+    expect(job()).toMatchObject({ action: 'fix_pr', fixPr: pr, done: true });
+    expect(hub.first.labels).toEqual([]);
+    if (failure) {
+      expect(causeRecords()[0]).toMatchObject({ status: 'escalated', attempts: [{}, {},
+        { verified: false, fixFailure: failure, check: { replay: expect.stringContaining(failure) } }] });
+      expect(hub.selectable(hub.first)).toBe(42);
+      expect(notifyRun).toHaveBeenCalledOnce();
+      expect(vi.mocked(notifyRun).mock.calls[0][2]).toContain('Attempt 3: example run incident, issue 42, stage implement');
+      const prActions = vi.mocked(gh).mock.calls.filter(([, args]) => args[0] === 'pr' && ['checks', 'merge'].includes(args[1]));
+      expect(prActions.map(([, args]) => args[1])).toEqual(interruption === 'merged-replay' ? ['checks', 'merge'] : []);
+      const count = views;
+      sweep();
+      expect(views).toBe(count);
+      expect(notifyRun).toHaveBeenCalledOnce();
+      return;
+    }
+    if (interruption === 'pending') {
+      const calls = vi.mocked(gh).mock.calls.filter(([, args]) => args[0] === 'pr').map(([, args]) => args).slice(-3);
+      expect(calls.map(args => args[1])).toEqual(['view', 'merge', 'view']);
+    }
+    if (interruption === 'merged-red') {
+      expect(vi.mocked(gh).mock.calls.filter(([, args]) => args[0] === 'pr' && ['checks', 'merge'].includes(args[1]))).toEqual([]);
+    }
+    expect(vi.mocked(gh).mock.calls.filter(([, args]) => args[0] === 'pr' && args[1] === 'create')).toHaveLength(1);
+    expect(causeRecords()[0].attempts[0].check.replay).toContain(`merged commit ${sha} passed`);
     expect(readFileSync(join(work, 'replay-proof'), 'utf8')).toBe('replayed');
     expect(readFileSync(join(primary, 'check.txt'), 'utf8')).toBe('original\n');
     expect(git(primary, 'branch', '--show-current')).toBe('main');

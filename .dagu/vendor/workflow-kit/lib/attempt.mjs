@@ -1,7 +1,7 @@
 import { rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { atomicWrite, directory, EXIT, finalLine, identifier, KitError, lstat, requireThat, run } from './runtime.mjs';
+import { atomicWrite, directory, EXIT, finalLine, identifier, KitError, lstat, pin, requireThat, run } from './runtime.mjs';
 import { context, emit, oid, readFile, readJson, rolePrompt, writeJson } from './lane.mjs';
 import { git, gitRun, hook, withRun } from './delivery.mjs';
 import { recordHarnessBlock } from './harness-report.mjs';
@@ -192,10 +192,15 @@ function advance(c, id) {
       let daguFailed = false;
       if (a.diff.touches_code) codeFailed = call('gate-code', 'gate.log').status !== 0;
       if (a.diff.touches_dagu || a.kit?.source) {
-        const args = [cli, 'dagu-gate', '--repo', c.path, '--version', c.config.env.KIT_VERSION];
-        // The lane consumes the kit by version. Package source changes keep the
-        // pinned copy; a re-vendor (authorized by the committed diff after rebase)
-        // may change the pin and must match the package at that pin in A4S.
+        // The executable and lane configuration stay frozen, but the trusted
+        // candidate pin follows the exact base used to compute the diff.
+        const lane = git(c.path, ['--no-replace-objects', 'show', `${a.base}:.dagu/lane.env`]);
+        const pins = lane.split('\n').filter(line => line.startsWith('KIT_VERSION='));
+        const version = pins[0]?.slice('KIT_VERSION='.length);
+        requireThat(pins.length === 1 && version && pin.test(version), 'Invalid KIT_VERSION in validated base', EXIT.unavailable);
+        const args = [cli, 'dagu-gate', '--repo', c.path, '--version', version];
+        // A re-vendor (authorized by the committed diff after rebase) may change
+        // the pin and must match the package at that pin in A4S.
         if (a.kit?.vendor) args.push('--verify-package', '--allow-kit-upgrade', '--base', a.base, '--lane-repo', c.config.repo);
         const result = run(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
         append('gate.log', Buffer.concat([result.stdout, result.stderr]));
