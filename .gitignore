@@ -35,3 +35,4 @@ docs/eval/corrections-labeling-*.md
 # Local Dagu delivery artifacts
 /.dagu/state/
 /.dagu/worktrees/
+/.workspace/
