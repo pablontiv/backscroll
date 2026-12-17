@@ -291,6 +291,8 @@ export function notifyRun(c, kind, message, rca = false, options = {}) {
   if (stateFile) args.push('--state-file', stateFile);
   if (untrackedStartFile) args.push('--untracked-start-file', untrackedStartFile);
   if (c.config.laneFile) args.push('--lane', c.config.laneFile);
+  // RCA packets already carry their incident identity in the notice body.
+  if (!rca) args.push('--repo', c.config.repo, '--dag', c.dag, '--run-id', c.runId, '--issue', issue);
   const { gate, event, attempt } = options;
   if (gate) args.push('--gate-dir', gate);
   for (const [flag, value] of Object.entries({ cause: event?.cause, 'cause-repo': event?.causeRepo,

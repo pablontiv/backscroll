@@ -1,5 +1,6 @@
-import { accessSync, constants, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { accessSync, constants, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
 import { atomicWrite, directory, EXIT, KitError, locked, lstat, options, requireThat, run, text } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { parseEnv } from 'node:util';
@@ -54,12 +55,59 @@ function startedThread(stdout) {
   }
 }
 
+function stageNotice({ project, title, laneName, repo, dag, runId, issue, rcaLabel, notice, fallback }) {
+  let scratch;
+  try {
+    const script = join(homedir(), '.agents/skills/handoff/scripts/handoff.mjs');
+    accessSync(script, constants.R_OK);
+    const lane = (laneName || repo?.split('/').at(-1) || basename(project)).toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'dagu';
+    // Keep the brief to structured identifiers; arbitrary notice text may
+    // mention transient paths and belongs in the attachment, not the brief.
+    const label = value => /^[\w.-]+(?:\/[\w.-]+)?$/.test(value ?? '') ? value : 'unknown';
+    const brief = [
+      `# ${rcaLabel ? `${rcaLabel} ` : ''}Dagu notice`, '',
+      'From: Dagu via workflow-kit',
+      'Target: ops',
+      'Result needed by source: no',
+      'Approval: none',
+      'Goal: Investigate the Dagu notice.',
+      `State and evidence: Repo ${label(repo)}, DAG ${label(dag)}, run ${label(runId)}, issue #${label(issue)}.`,
+      'Inputs: [Full notice](files/notice.txt).',
+      `Plan: Read the full notice and verify its evidence.${rcaLabel ? ' Apply dag-rca.' : ''}`,
+      'Limits: Investigate only; this notice does not authorize changes.',
+      'Report: Summarize verified findings and any decision needed from the operator.', '',
+    ].join('\n');
+    const slug = `dagu-${createHash('sha256').update(JSON.stringify([project, title, brief, notice])).digest('hex')}`;
+    scratch = mkdtempSync(join(realpathSync(tmpdir()), 'workflow-kit-notice-'));
+    mkdirSync(join(scratch, 'files'));
+    writeFileSync(join(scratch, 'HANDOFF.md'), brief);
+    writeFileSync(join(scratch, 'files/notice.txt'), notice);
+    const result = run(process.execPath, [script, 'stage', scratch, '--lane', lane, '--slug', slug],
+      { stdio: ['ignore', 'pipe', 'pipe'] });
+    const stdout = result.stdout.toString('utf8');
+    if (result.status !== 0) {
+      throw new Error(`stage exited ${result.status}: ${result.stderr.toString('utf8').trim() || stdout.trim() || 'no diagnostics'}`);
+    }
+    const line = stdout.replace(/\r?\n$/, '');
+    requireThat(!/[\r\n]/.test(line) && /^Execute this handoff: \/.+\/HANDOFF\.md$/.test(line),
+      'stage did not print a handoff line');
+    return line;
+  } catch (error) {
+    console.error(`workflow-kit notify: could not stage handoff; using text notice (${error.message})`);
+    return fallback;
+  } finally {
+    try { if (scratch) rmSync(scratch, { recursive: true, force: true }); }
+    catch (error) { console.error(`workflow-kit notify: could not clean up handoff scratch (${error.message})`); }
+  }
+}
+
 export function notify(args) {
   const { values } = options(args, { project: { type: 'string' }, title: { type: 'string' },
     'state-file': { type: 'string' }, 'untracked-start-file': { type: 'string' },
     lane: { type: 'string' }, required: { type: 'boolean' },
     'gate-dir': { type: 'string' }, cause: { type: 'string' }, 'run-id': { type: 'string' },
-    issue: { type: 'string' }, repo: { type: 'string' }, 'operator-reason': { type: 'string' },
+    dag: { type: 'string' }, issue: { type: 'string' }, repo: { type: 'string' }, 'operator-reason': { type: 'string' },
     'operator-evidence': { type: 'string' }, 'cause-repo': { type: 'string' }, 'attempt-record': { type: 'string' }, 'retry-incident': { type: 'string' } });
   const { project, title, required, 'state-file': stateArg, 'untracked-start-file': untrackedArg } = values;
   const cap = process.env.T3_NOTIFY_MAX_SENDS || '5';
@@ -76,12 +124,18 @@ export function notify(args) {
   const rcaNotice = noticeLabel === '[dag-rca]' || noticeLabel === '[dag-rca-agent]';
   const t3 = t3Binary();
   const send = (command, body) => run(t3, command, { input: body, stdio: ['pipe', 'pipe', 'inherit'] });
+  let event;
   function deliver() {
+    let notice = message;
+    const addContext = line => {
+      notice = `${notice}\n\n${line}\n`;
+      message = `${message.trimEnd()}\n\n${line}\n`;
+    };
     const lane = values.lane ? parseEnv(readFileSync(values.lane, 'utf8')) : undefined;
     const routing = loadRouting(project, lane);
     const role = rcaNotice ? 'rca' : 'notify';
     const route = resolveRoute(routing, role, { parent: routing.env.ROUTING_PARENT_PROVIDER });
-    if (rcaNotice) message = `${message.trimEnd()}\n\nRCA routing parent for Phase 2: ${route.instanceId}\n`;
+    if (rcaNotice) addContext(`RCA routing parent for Phase 2: ${route.instanceId}`);
     const routeKey = createHash('sha256').update(JSON.stringify([route.instanceId, route.model, Object.entries(route.options).sort()])).digest('hex');
     if (state) {
       if (untracked) {
@@ -103,10 +157,16 @@ export function notify(args) {
             console.log(id);
             return;
           }
-          message = `${message.trimEnd()}\n\nPrevious T3 thread: ${id}\n`;
+          addContext(`Previous T3 thread: ${id}`);
         }
       }
     }
+    const input = stageNotice({ project, title, laneName: routing.env.LANE_NAME,
+      repo: event?.repo ?? values.repo ?? routing.env.GH_REPO,
+      dag: event?.dag ?? values.dag ?? routing.env.LANE_NAME,
+      runId: event?.runId ?? values['run-id'] ?? process.env.RUN_ID,
+      issue: event?.issue ?? values.issue ?? process.env.ISSUE_NUM,
+      rcaLabel: rcaNotice ? noticeLabel : undefined, notice, fallback: message });
     // Reserve the start across interruptions. A reported failure releases
     // the receipt so the same incident can try again.
     if (rcaNotice && untracked) atomicWrite(untracked, 'start attempted\n');
@@ -115,7 +175,7 @@ export function notify(args) {
       result = run(t3, ['thread', 'start', ...(state ? ['--json'] : []), '--title', title,
         '--provider', route.instanceId, '--model', route.model,
         ...Object.entries(route.options).flatMap(([key, value]) => ['--option', `${key}=${value}`]), project, '-'],
-        { input: message, stdio: ['pipe', 'pipe', state ? 'pipe' : 'inherit'] });
+        { input, stdio: ['pipe', 'pipe', state ? 'pipe' : 'inherit'] });
     } catch (error) {
       if (rcaNotice && untracked) rmSync(untracked, { force: true });
       throw error;
@@ -160,7 +220,7 @@ export function notify(args) {
     }
     const issue = values.issue ?? fields.get('issue');
     const dir = values['gate-dir'] || process.env.RCA_GATE_DIR || gateDir();
-    const event = {
+    event = {
       repo: values.repo ?? fields.get('repo'), causeRepo: values['cause-repo'], dag: fields.get('dag'),
       runId: values['run-id'] ?? fields.get('run_id'),
       issue: /^[1-9][0-9]*$/.test(issue ?? '') ? Number(issue) : undefined,

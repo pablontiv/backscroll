@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -7,6 +8,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const factory = fileURLToPath(new URL('../../factory/dags/', import.meta.url));
+const hasDagu = spawnSync('dagu', ['version'], { stdio: 'ignore' }).error?.code !== 'ENOENT';
 const verdict = { classification: 'issue-local', summary: 'Retained check failed', root_cause: 'The observed check rejected the input', change: 'Inspected the failing step output',
   replay: 'The retained check output records the rejection',
   recurrence: false, owner_repo: 'fixture/lane', cause_key: 'fixture.failure', task_reason: null,
@@ -63,6 +65,7 @@ beforeEach(() => {
     GIT_AUTHOR_EMAIL: 'rca@example.test', GIT_COMMITTER_NAME: 'RCA fixture', GIT_COMMITTER_EMAIL: 'rca@example.test' };
   const laneFile = join(lane, '.dagu/lane.yaml');
   file(laneFile, `steps:\n  - id: reproduce\n    run: bash "${lane}/.dagu/gate.sh"\n`);
+  file(join(lane, '.dagu/gate.sh'), 'exit 0\n');
   file(join(lane, '.dagu/lane.env'), `LANE_NAME=lane\nREPO_ROOT=${lane}\nGH_REPO=fixture/lane\n`);
   mkdirSync(dags, { recursive: true });
   symlinkSync(laneFile, join(dags, 'lane.yaml'));
@@ -131,20 +134,57 @@ if bash review.sh fail incidental unknown; then exit 1; fi`,
   },
 ];
 
-function seed(defect: typeof defects[number], alwaysPass: boolean) {
+function seed(defect: typeof defects[number], alwaysPass: boolean, attemptGate: false | 'pass' | 'reject' = false) {
   const remote = join(root, 'origin.git');
   git(root, 'init', '--bare', '--initial-branch=main', remote);
   git(lane, 'init', '--initial-branch=main');
   git(lane, 'remote', 'add', 'origin', remote);
   file(join(lane, defect.file), defect.bad);
-  file(join(lane, '.dagu/gate.sh'), `set -eu\ncd "$(dirname "$0")/.."\n${defect.check}\n`);
+  file(join(lane, 'replay.sh'), `set -eu\n${defect.check}\n`);
+  if (attemptGate) {
+    rmSync(join(lane, '.dagu/gate.sh'));
+    file(join(lane, '.gitignore'), '/.installed\n');
+    file(join(lane, '.dagu/attempt-step.sh'), `node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" attempt "$@"\n`);
+    const pin = `a4s@${'1'.repeat(40)}`;
+    const laneEnv = join(lane, '.dagu/lane.env');
+    file(laneEnv, `${read(laneEnv)}KIT_VERSION=${pin}\n`);
+    const vendor = '.dagu/vendor/workflow-kit';
+    const entries = { VERSION: `${pin}\n`, 'cli.mjs': '// fixture\n', 'bin/pi': '#!/bin/bash\n' };
+    file(join(lane, vendor, 'SHA256SUMS'), Object.entries(entries).map(([name, text]) => {
+      file(join(lane, vendor, name), text, name === 'bin/pi' ? 0o755 : undefined);
+      return `${createHash('sha256').update(text).digest('hex')}  ${vendor}/${name}\n`;
+    }).join(''));
+    file(join(lane, '.dagu/hooks/install.sh'), `set -eu\ntest "$HOOK_PHASE" = install\ntouch .installed\n`);
+    file(join(lane, '.dagu/hooks/gate-code.sh'), `set -eu
+    test "$HOOK_PHASE" = gate
+    test "$WORKTREE" = "$PWD" && test "$WORKTREE" != "$REPO_ROOT"
+    test "$VALIDATED_BASE" = "$(git rev-parse HEAD^)"
+    test "$CANDIDATE" = "$(git rev-parse HEAD)"
+    test "$TOUCHES_CODE:$TOUCHES_DAGU" = true:false
+    test -f .installed
+    echo "lane gate checked $CANDIDATE"
+    ${attemptGate === 'reject' ? 'exit 10' : 'bash replay.sh'}
+`);
+  } else {
+    file(join(lane, '.dagu/gate.sh'), 'bash replay.sh\n');
+  }
   file(join(lane, '.dagu/lane.yaml'), `steps:
   - id: reproduce
     run: |
-      if bash "${lane}/.dagu/gate.sh"; then exit 0; fi
+      cd "${lane}"
+      if bash replay.sh; then exit 0; fi
       echo '${defect.symptom}' >&2
       exit 1
-`);
+${attemptGate ? `  - id: attempt
+    depends: [reproduce]
+    action: dag.run
+    with: {dag: lane-attempt}
+---
+name: lane-attempt
+steps:
+  - id: gate
+    run: bash "$DAGU_DIR/attempt-step.sh" gate
+` : ''}`);
   git(lane, 'add', '.');
   git(lane, 'commit', '-m', 'Seed observed defect');
   git(lane, 'push', 'origin', 'main');
@@ -152,7 +192,7 @@ function seed(defect: typeof defects[number], alwaysPass: boolean) {
   file(join(root, 'repair.json'), JSON.stringify({ ...defect, base, alwaysPass, verdict }));
   file(join(root, 'bin/pi'), `#!/usr/bin/env node
 const fs = require('node:fs');
-const {execFileSync, spawnSync} = require('node:child_process');
+const {execFileSync} = require('node:child_process');
 const {join} = require('node:path');
 const assert = require('node:assert/strict');
 const config = JSON.parse(fs.readFileSync(join(__dirname, '../repair.json')));
@@ -165,7 +205,18 @@ if (fs.existsSync(join(work, 'qa-input.txt'))) {
   assert.ok(read('qa-input.txt').includes('Commit: ' + head));
   assert.ok(read('qa-input.txt').includes('+++ b/' + config.file));
   assert.equal(fs.readFileSync(join(checkout, config.file), 'utf8'), config.good);
-  assert.equal(spawnSync('bash', ['.dagu/gate.sh'], {cwd: checkout}).status, 0);
+  const gate = JSON.parse(read('gate-result.json'));
+  assert.equal(gate.head, head);
+  assert.equal(gate.passed, true);
+  assert.ok(read('gate.log').includes('Commit: ' + head));
+  if (gate.gate === 'workflow-kit attempt gate') {
+    if (config.file.startsWith('.dagu/')) {
+      assert.ok(read('gate.log').includes('==> dagu validate .dagu/lane.yaml'));
+      assert.ok(!read('gate.log').includes('gate-code: exit'));
+    } else {
+      assert.ok(read('gate.log').includes('lane gate checked ' + head));
+    }
+  }
   console.log('APPROVE ' + head);
 } else {
   const evidence = JSON.parse(read('evidence.json'));
@@ -180,21 +231,21 @@ if (fs.existsSync(join(work, 'qa-input.txt'))) {
   console.log(JSON.stringify({...config.verdict, classification:'systemic-pipeline',
     root_cause:config.symptom, cause_key:config.key, fix_applied:true, fix_branch:'rca-repair',
     change:'Committed a repair to ' + config.file, replay:'The original run recorded: ' + config.symptom,
-    verify_cmd:config.alwaysPass ? 'true' : 'bash .dagu/gate.sh'}));
+    verify_cmd:config.alwaysPass ? 'true' : 'bash replay.sh'}));
 }
 `, 0o755);
   return { base, remote };
 }
 
-function repair(defect: typeof defects[number], alwaysPass = false) {
-  const { base, remote } = seed(defect, alwaysPass);
+function repair(defect: typeof defects[number], alwaysPass = false, attemptGate: false | 'pass' | 'reject' = false) {
+  const { base, remote } = seed(defect, alwaysPass, attemptGate);
   const original = incident('broken', defect.issue, defect.symptom);
   expect(dagu('start', 'lane', '--run-id', 'broken').status).not.toBe(0);
   const result = dagu('start', 'dag-rca', '--', ...Object.entries(original.params).map(([key, value]) => `${key}=${value}`));
   return { base, remote, result };
 }
 
-test.each(defects)('the real RCA DAG repairs $name with base, fix, and merge replays', defect => {
+test.runIf(hasDagu).each(defects)('the real RCA DAG repairs $name with base, fix, and merge replays', defect => {
   const { base, remote, result } = repair(defect);
   ok(result);
   const landed = git(remote, 'rev-parse', 'main');
@@ -240,7 +291,46 @@ test.each(defects)('the real RCA DAG repairs $name with base, fix, and merge rep
   }
 });
 
-test('an always-passing verification command refuses the fix before PR creation or push', () => {
+test.runIf(hasDagu)('a homeserver-style attempt gate runs on the exact fix before QA and PR creation', () => {
+  const { base, remote, result } = repair(defects[0], false, 'pass');
+  ok(result); // The QA stub approves only if the lane gate result and log match HEAD.
+  const [record] = causes();
+  expect(record).toMatchObject({ status: 'fixed', attempts: [{ verified: true, fixCommit: git(remote, 'rev-parse', 'main') }] });
+  expect(git(lane, 'rev-parse', 'HEAD')).toBe(base);
+  expect(existsSync(join(lane, '.installed'))).toBe(false);
+  expect(read(join(root, 'gh-calls'))).toContain('pr merge');
+});
+
+test.runIf(hasDagu)('an attempt gate routes a workflow-only fix through Dagu validation', () => {
+  const defect = { ...defects[1], file: '.dagu/lane.conf', check: defects[1].check.replace('lane.conf', '.dagu/lane.conf') };
+  const { remote, result } = repair(defect, false, 'pass');
+  ok(result);
+  expect(git(remote, 'show', `main:${defect.file}`) + '\n').toBe(defect.good);
+});
+
+test.runIf(hasDagu)('an attempt gate rejection stops before QA or PR creation', () => {
+  const { base, remote, result } = repair(defects[0], false, 'reject');
+  expect(result.status).not.toBe(0);
+  expect(result.stdout + result.stderr).toContain('Code gate rejected the fix; see gate.log');
+  expect(git(remote, 'rev-parse', 'main')).toBe(base);
+  expect(git(remote, 'branch', '--list', 'rca-*')).toBe('');
+  expect(read(join(root, 'gh-calls'))).not.toMatch(/pr (create|merge)/);
+});
+
+test('a lane without a gate reports a decision packet before analysis and spends no attempt', () => {
+  rmSync(join(lane, '.dagu/gate.sh'));
+  const item = incident('no-gate');
+  expect(JSON.parse(ok(item.command('collect')))).toMatchObject({ analyze: 'no' });
+  expect(JSON.parse(ok(item.command('plan')))).toEqual({ route: 'noop' });
+  expect(json(join(item.work, 'plan.json')).reason).toContain('No resolvable delivery gate for fixture/lane');
+  expect(read(join(item.work, 'decision-packet.txt'))).toContain('No resolvable delivery gate for fixture/lane');
+  ok(item.command('fallback'));
+  expect(causes()).toEqual([]);
+  expect(existsSync(join(queue, 'gate/counters.json'))).toBe(false);
+  expect(notices()).toEqual([]);
+});
+
+test.runIf(hasDagu)('an always-passing verification command refuses the fix before PR creation or push', () => {
   const { base, remote, result } = repair(defects[1], true);
   expect(result.status).not.toBe(0);
   expect(result.stdout + result.stderr).toContain('Verification replay must fail on the base commit');
@@ -312,6 +402,7 @@ test.each(['credential-change', 'physical-evidence'])('%s is rejected even with 
 test('a failed factory canary is a registered RCA origin without an issue', () => {
   const a4s = join(root, 'a4s');
   file(join(a4s, '.dagu/a4s.yaml'), 'steps: []\n');
+  file(join(a4s, '.dagu/gate.sh'), 'exit 0\n');
   file(join(a4s, '.dagu/lane.env'), `LANE_NAME=a4s\nREPO_ROOT=${a4s}\nGH_REPO=fixture/a4s\n`);
   symlinkSync(join(a4s, '.dagu/a4s.yaml'), join(dags, 'a4s.yaml'));
   symlinkSync(join(factory, 'dag-rca-canary.yaml'), join(dags, 'dag-rca-canary.yaml'));
@@ -347,7 +438,7 @@ enqueueRca({config:{name:'lane',repo:'fixture/lane',root}, state,
   }
   const deferred = join(queue, 'gate/deferred');
   expect(readdirSync(deferred)).toHaveLength(3);
-  ok(run(process.execPath, [cli, 'rca', 'reconcile'], dags, { DAGU_BIN: stub }));
+  expect(run(process.execPath, [cli, 'rca', 'reconcile'], dags, { DAGU_BIN: stub }).status).toBe(75);
   expect(readdirSync(deferred)).toHaveLength(3);
   file(join(root, 'enqueues'), '');
   file(join(root, 'restored'), '');

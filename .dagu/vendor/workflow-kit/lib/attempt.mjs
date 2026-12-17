@@ -17,6 +17,37 @@ const dirty = c => git(c.path, ['status', '--porcelain', '-z']).length > 0;
 const unchanged = (c, a) => !dirty(c) && head(c) === a.candidate && branch(c) === c.branch;
 const verdictCount = response => (response.match(/^[ \t]*VERDICT:/gim) ?? []).length;
 
+export function gateDiff(names) {
+  return {
+    diff: { valid: true, touches_dagu: names.some(name => name.startsWith('.dagu/')), touches_code: names.some(name => !name.startsWith('.dagu/')) },
+    kit: {
+      source: names.some(name => /^packages\/workflow-kit\/(?:cli\.mjs$|(?:bin|lib)\/)/.test(name)),
+      vendor: names.some(name => name.startsWith('.dagu/vendor/workflow-kit/')),
+    },
+  };
+}
+
+// Delivery and RCA use the same diff routing, without running the attempt lifecycle.
+export function candidateGate(c, a, call, append) {
+  const codeFailed = a.diff.touches_code && call('gate-code', 'gate.log').status !== 0;
+  let daguFailed = false;
+  if (a.diff.touches_dagu || a.kit?.source) {
+    // The executable and lane configuration stay frozen, but the trusted
+    // candidate pin follows the exact base used to compute the diff.
+    const lane = git(c.path, ['--no-replace-objects', 'show', `${a.base}:.dagu/lane.env`]);
+    const pins = lane.split('\n').filter(line => line.startsWith('KIT_VERSION='));
+    const version = pins[0]?.slice('KIT_VERSION='.length);
+    requireThat(pins.length === 1 && version && pin.test(version), 'Invalid KIT_VERSION in validated base', EXIT.unavailable);
+    const args = [cli, 'dagu-gate', '--repo', c.path, '--version', version];
+    if (a.kit?.vendor) args.push('--verify-package', '--allow-kit-upgrade', '--base', a.base, '--lane-repo', c.config.repo);
+    const result = run(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    append('gate.log', Buffer.concat([result.stdout, result.stderr]));
+    requireThat(result.status === 0 || result.status === EXIT.reject, 'Dagu gate could not run', result.status);
+    daguFailed = result.status !== 0;
+  }
+  return codeFailed && daguFailed ? 'Code and Dagu gates' : codeFailed ? 'Code gate' : daguFailed ? 'Dagu gate' : undefined;
+}
+
 export function readBlock(c, step, artifact) {
   const status = recordHarnessBlock({ state: c.config.state, runState: c.runState, runId: c.runId,
     dag: c.dag, issue: Number(c.issue), step, artifact });
@@ -171,13 +202,7 @@ function advance(c, id) {
       if (!names.length) return reject('inspect', 'No committed candidate changes against the current base.');
       const patch = git(c.path, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--binary', `${a.base}...HEAD`]);
       put('diff.md', `# Candidate ${a.candidate}\n\nBase ${a.base} (${c.config.base})\n\n\`\`\`\`diff\n${patch}\`\`\`\`\n`);
-      a.diff = { valid: true, touches_dagu: names.some(name => name.startsWith('.dagu/')), touches_code: names.some(name => !name.startsWith('.dagu/')) };
-      // Every lane runs its pinned copy. A package source change keeps that copy;
-      // only a re-vendor is compared with the package at its pinned commit.
-      a.kit = {
-        source: names.some(name => /^packages\/workflow-kit\/(?:cli\.mjs$|(?:bin|lib)\/)/.test(name)),
-        vendor: names.some(name => name.startsWith('.dagu/vendor/workflow-kit/')),
-      };
+      Object.assign(a, gateDiff(names));
       return progress('inspected', a.diff);
     }
     case 'install': {
@@ -188,29 +213,8 @@ function advance(c, id) {
     }
     case 'gate': {
       requirePhase(a, 'installed');
-      let codeFailed = false;
-      let daguFailed = false;
-      if (a.diff.touches_code) codeFailed = call('gate-code', 'gate.log').status !== 0;
-      if (a.diff.touches_dagu || a.kit?.source) {
-        // The executable and lane configuration stay frozen, but the trusted
-        // candidate pin follows the exact base used to compute the diff.
-        const lane = git(c.path, ['--no-replace-objects', 'show', `${a.base}:.dagu/lane.env`]);
-        const pins = lane.split('\n').filter(line => line.startsWith('KIT_VERSION='));
-        const version = pins[0]?.slice('KIT_VERSION='.length);
-        requireThat(pins.length === 1 && version && pin.test(version), 'Invalid KIT_VERSION in validated base', EXIT.unavailable);
-        const args = [cli, 'dagu-gate', '--repo', c.path, '--version', version];
-        // A re-vendor (authorized by the committed diff after rebase) may change
-        // the pin and must match the package at that pin in A4S.
-        if (a.kit?.vendor) args.push('--verify-package', '--allow-kit-upgrade', '--base', a.base, '--lane-repo', c.config.repo);
-        const result = run(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-        append('gate.log', Buffer.concat([result.stdout, result.stderr]));
-        requireThat(result.status === 0 || result.status === EXIT.reject, 'Dagu gate could not run', result.status);
-        daguFailed = result.status !== 0;
-      }
-      if (codeFailed || daguFailed) {
-        const gates = codeFailed && daguFailed ? 'Code and Dagu gates' : codeFailed ? 'Code gate' : 'Dagu gate';
-        return reject('gate', `${gates} rejected the candidate.`, read('gate.log'));
-      }
+      const gates = candidateGate(c, a, call, append);
+      if (gates) return reject('gate', `${gates} rejected the candidate.`, read('gate.log'));
       if (!unchanged(c, a)) return reject('gate', 'Gate changed the validated checkout.', read('gate.log'));
       const authorDir = c.config.inline ? stageHandoff(c, a.base, join(c.sessions, 'experiment_author'), 'experiment',
         'Prepare the inline experiment evidence as instructed by the lane. Report unavailable prerequisites with a structured BLOCKED verdict.', {

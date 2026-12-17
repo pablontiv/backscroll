@@ -11,15 +11,14 @@ const oldPin = `a4s@${'1'.repeat(40)}`;
 const newPin = `a4s@${'2'.repeat(40)}`;
 
 function replay(changeCandidatePin: boolean) {
-  // RCA replay takes the issue and run identity from the original evidence;
-  // the Git history and vendor distribution below are entirely local fixtures.
-  const evidence = process.env.RCA_WORK
+  // Repository gates can run these tests under RCA_WORK for unrelated incidents.
+  // Only stale-pin evidence supplies the identity for this local fixture.
+  const incident = process.env.RCA_WORK
     ? JSON.parse(readFileSync(join(process.env.RCA_WORK, 'evidence.json'), 'utf8'))
     : undefined;
-  if (evidence) {
-    expect(evidence.stage).toBe('gate');
-    expect(evidence.excerpts.join('\n')).toContain(pinMismatch);
-  }
+  const evidence = incident?.stage === 'gate' && incident.issue?.url &&
+    incident.excerpts?.some((excerpt: string) => excerpt.includes(pinMismatch))
+    ? incident : undefined;
   const runId = evidence?.current.runId ?? 'fixture-run';
   const issue = evidence ? new URL(evidence.issue.url).pathname.split('/').at(-1) : '1';
   const scratch = mkdtempSync(join(tmpdir(), 'attempt-base-pin-'));
@@ -60,6 +59,9 @@ function replay(changeCandidatePin: boolean) {
     git(root, 'commit', '-qm', 'original base');
     const original = git(root, 'rev-parse', 'HEAD');
     git(root, 'clone', '-q', '--', root, path);
+    git(path, 'config', 'user.name', 'Fixture');
+    git(path, 'config', 'user.email', 'fixture@example.invalid');
+    git(path, 'config', 'commit.gpgSign', 'false');
     git(path, 'switch', '-qc', branch);
     put(join(path, '.dagu/candidate.txt'), 'unrelated workflow change\n');
     git(path, 'add', '.dagu/candidate.txt');
