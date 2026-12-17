@@ -45,60 +45,8 @@ verify a development (`dev`) build.
 
 ## Dagu issue flow
 
-The repository adopts `@a4s/omp-dagu@0.3.108` from
-`pablontiv/a4s@2a0c2b100719627eb3d9214d798ab7c57a47f661`, rendered by
-`bootstrap-backscroll-v0-3-108` for Dagu `2.20.1`. The exact bootstrap artifacts
-are versioned under `.workspace/dagu/dags/`: `feature.yaml` delivers issues,
-`poc.yaml` proves feasibility, `discovery.yaml` investigates repositories, and
-`planning.yaml` imports prepared backlog units for independent review, operator
-approval, and issue materialization.
-
-Adoption preserves `BASE_BRANCH=main`,
-`PRIMARY=/Users/Shared/harness/backscroll`, `GATE=just check && just ci`,
-`REQUIRED_CHECK=candidate`, and
-`TEST_PATHS=(^|/)tests/|_test\.go$|^scripts/test-.*\.sh$`.
-`REBASE_RESOLVER` and `VALIDATION` are empty. Existing Go behavior and CI remain
-unchanged.
-
-From the clean primary clone on `main`, obtain the coordinating session ID with
-`dagu_session_id`, then enqueue through the loaded bundle's admission boundary:
-
-```sh
-dagu enqueue --run-id "backscroll-issue-$ISSUE" \
-  .workspace/dagu/dags/feature.yaml -- \
-  ISSUE="$ISSUE" \
-  PR_NUMBER="" OMP_SESSION_ID="$OMP_SESSION_ID"
-```
-
-The coordinator completes guarded `triage` through the designated
-`triage-reviewer` and owns the human-task transitions. At `implement`, leave the
-delivery uncommitted in the assigned worktree: Dagu captures the candidate,
-rebases it, and runs `just check && just ci`. Independent QA and review bind
-their verdicts to that candidate before guarded publication and auto-merge.
-The scheduled reconciler owns `await_ci` and `await_merge`, including CI
-recovery, merge observation, and return to implementation or rebase when needed.
-Dagu verifies integration, updates the primary clone, and cleans up owned
-worktrees and branches at close.
-
-For Dagu `2.20.1`, recover in the same run when it becomes `Failed` with
-`process terminated unexpectedly - stale local process detected` while a
-checkpoint was `Waiting` or a resume was `Queued`. Confirm this by correlating
-`$DAGU_HOME/logs/admin/events/*.jsonl`: a scheduler (`start-all`)
-`dag.run.failed` must follow `dag.run.waiting` or `dag.run.queued` for the same
-`attempt_id`, DAG and run. Preserve those events, then use
-`dagu retry --run-id <run> --step <step> --downstream <dag>`, selecting the nearest
-preceding non-checkpoint step from the table in the installed `dagu-feature`
-skill's “Recover a checkpoint after native stale-process repair” section and
-following its precautions. This preserves the run, snapshot, parameters, branch,
-worktree and candidate. For other terminal failures or aborts, inspect the logs
-and resource evidence, preserve retained work, and fix the cause before
-enqueueing a replacement with the same `ISSUE`, branch, and coordinating session
-ID plus a suffixed run ID. Set `PR_NUMBER` when an open pull request exists.
-Dagu validates and transfers ownership of the retained branch and worktree while
-preserving HEAD and files.
-For fresh-clone recovery, fetch the durable checkpoint with
-`git fetch origin refs/dagu/checkpoints/issue-$ISSUE` and follow the bundle
-skill's checkpoint recovery procedure.
+See [Dagu Delivery in AGENTS.md](AGENTS.md#dagu-delivery) for the active workflow
+and [`.dagu/`](.dagu/) for its configuration.
 
 ## Releasing
 
