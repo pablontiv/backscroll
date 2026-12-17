@@ -10,6 +10,7 @@ import { requestRcaHygiene } from './issue-hygiene.mjs';
 import { emit, json, loadLane, oid, readFile, readJson, writeJson } from './lane.mjs';
 import { admit, gateDir, hasVerifiedOperatorEvidence, markFixed, OPERATOR_REASONS, operatorReason,
   previewNotice, recordDeferredIncident, validateAttemptRecord } from './rca-gate.mjs';
+import { missingFixGate, resolveFixGate, runFixGate } from './rca-fix-gate.mjs';
 import { atomicWrite, checked, directory, EXIT, identifier, locked, lstat, options, positive, repoSlug, requireThat, run, text } from './runtime.mjs';
 
 const kinds = ['delivery_escalation', 'experiment_escalation', 'experiment_inconclusive', 'infrastructure'];
@@ -74,7 +75,9 @@ export function routeVerdict(e, v) {
 }
 
 function dagu(args) {
-  return checked(process.env.DAGU_BIN || process.env.DAGU_EXECUTABLE || 'dagu', ['--context', 'local', ...args], EXIT.transient,
+  const binary = [process.env.DAGU_BIN, process.env.DAGU_EXECUTABLE]
+    .find(value => value && !/^\$\{[^}]+\}$/.test(value));
+  return checked(binary ?? 'dagu', ['--context', 'local', ...args], EXIT.transient,
     { stdio: ['ignore', 'pipe', 'pipe'] });
 }
 function registration(dags, dag) {
@@ -732,6 +735,11 @@ function git(path, args) {
   return checked('git', args, EXIT.transient, { cwd: path, stdio: ['ignore', 'pipe', 'inherit'] }).trim();
 }
 
+function owningLane(e, owner) {
+  return Object.entries(e.registeredLanes).flatMap(([name, lane]) =>
+    lane.repo.toLowerCase() === owner.toLowerCase() ? [{ ...lane, name }] : [])[0];
+}
+
 function checkout(work, e, owner = e.owningRepo.repo) {
   requireThat(repoSlug.test(owner), 'Invalid RCA checkout repository');
   owner = owner.toLowerCase();
@@ -740,9 +748,11 @@ function checkout(work, e, owner = e.owningRepo.repo) {
   const existing = readJson(manifest);
   if (existing) {
     requireThat(existing.repo === owner && lstat(join(path, '.git'))?.isDirectory(), 'RCA checkout already belongs to a different repository');
+    requireThat(resolveFixGate(owningLane(e, owner), path), missingFixGate(owner), EXIT.unavailable);
     return existing;
   }
-  const lane = Object.values(e.registeredLanes).find(lane => lane.repo.toLowerCase() === owner);
+  const lane = owningLane(e, owner);
+  if (lane) requireThat(resolveFixGate(lane), missingFixGate(owner), EXIT.unavailable);
   const repo = `https://github.com/${owner}.git`;
   const source = lane ? git(lane.root, ['remote', 'get-url', 'origin']) : repo;
   const base = e.repositoryBases?.[owner] ?? json(gh(null, ['repo', 'view', owner, '--json', 'defaultBranchRef']))?.defaultBranchRef?.name;
@@ -752,6 +762,7 @@ function checkout(work, e, owner = e.owningRepo.repo) {
   const baseCommit = git(path, ['rev-parse', `refs/remotes/origin/${base}`]);
   const result = { repo: owner, base, baseCommit, path };
   writeJson(manifest, result);
+  requireThat(resolveFixGate(lane, path), missingFixGate(owner), EXIT.unavailable);
   return result;
 }
 
@@ -825,15 +836,14 @@ function approvedFix(c, job, record, attempt, save, { nonBlocking }) {
 
   job.fixPr ??= attempt.fixPr;
   if (!job.fixPr) {
+    const gate = readJson(join(work, 'gate-result.json'));
+    requireThat(gate?.passed === true && gate.repo === repo && gate.head === head && gate.base === fix.baseCommit,
+      'Expected a passing repository gate for the exact approved fix commit');
     const red = replayAt(job, path, fix.baseCommit, 'base');
     requireThat(red > 0 && red !== 126 && red !== 127, 'Verification replay must fail on the base commit', EXIT.reject);
     requireThat(replayAt(job, path, head, 'fix') === 0, 'Verification replay must pass on the approved fix commit', EXIT.reject);
     attempt.check.replay = `Base ${fix.baseCommit} exited ${red}; approved fix ${head} passed`;
     save();
-    const gate = [join(path, 'scripts', 'gate.sh'), join(path, '.dagu', 'gate.sh')].find(path => lstat(path)?.isFile());
-    requireThat(gate, 'Owning repository has no recognized gate');
-    checked('bash', [gate], EXIT.reject, { cwd: path, stdio: ['ignore', 'inherit', 'inherit'] });
-    requireThat(cleanHead(path) === head, 'Repository gate changed the approved fix checkout');
     const matches = json(gh(c, ['pr', 'list', '--repo', repo, '--head', branch, '--base', base, '--state', 'all', '--json', mergeFields], options));
     let url = matches.find(pr => pr.headRefOid === head && ['OPEN', 'MERGED'].includes(pr.state))?.url;
     if (!url) {
@@ -1097,6 +1107,7 @@ function reconcile(dags) {
     } catch (error) { console.error(`dag-rca reconciliation: ${error.message}`); }
   }
   const deferred = join(gateDir(dags), 'deferred');
+  let deferredFailures = 0;
   locked(join(queue, 'deferred.lock'), () => {
     for (const name of lstat(deferred) ? readdirSync(deferred) : []) {
       if (!/^[a-f0-9-]+\.json$/.test(name)) continue;
@@ -1122,9 +1133,13 @@ function reconcile(dags) {
           }
         }
         if (noticed) rmSync(path);
-      } catch (error) { console.error(`dag-rca deferred reconciliation: ${error.message}`); }
+      } catch (error) {
+        deferredFailures++;
+        console.error(`dag-rca deferred reconciliation (${name}): ${error.message}`);
+      }
     }
   });
+  requireThat(!deferredFailures, `Deferred RCA reconciliation failed for ${deferredFailures} incident(s)`, EXIT.transient);
 }
 
 function enqueueIncident(values) {
@@ -1184,10 +1199,15 @@ export function rca(args) {
     directory(work, { create: true });
     const e = collect(c);
     const pending = maybe(() => readJson(jobPath(c)));
-    e.analyze = e.issue?.state !== 'CLOSED' && !pending?.verdict;
+    if (e.issue?.state !== 'CLOSED' && !pending?.verdict && !resolveFixGate(e.owningRepo)) {
+      e.gateUnavailable = missingFixGate(e.owningRepo.repo);
+      atomicWrite(join(work, 'decision-packet.txt'), packet(c, e, undefined, e.gateUnavailable));
+      console.error(e.gateUnavailable);
+    }
+    e.analyze = e.issue?.state !== 'CLOSED' && !pending?.verdict && !e.gateUnavailable;
     writeEvidence(evidence, e);
     withQueue(c.queue, () => saveHistory(c, { stage: e.stage, logFiles: e.logFiles,
-      missingIncident: e.missingIncident, incidentGaps: e.incidentGaps, collectedAt: new Date().toISOString() }));
+      missingIncident: e.missingIncident, incidentGaps: e.incidentGaps, gateUnavailable: e.gateUnavailable, collectedAt: new Date().toISOString() }));
     return emit({ analyze: e.analyze ? 'yes' : 'no', missing: e.missingIncident.length ? 'yes' : 'no', work, bin: kitBin });
   }
   const e = maybe(() => readEvidence(evidence));
@@ -1195,6 +1215,7 @@ export function rca(args) {
   if (cmd === 'fallback') {
     const handoff = maybe(() => getHandoff(c));
     const incident = e?.identity === identity ? e : { stage: handoff?.stage ?? 'unknown', detail: excerpt(handoff?.detail), releasable: handoff?.releasable };
+    if (incident.gateUnavailable || (saved?.identity === identity && saved.gateUnavailable)) return;
     const verdict = saved?.identity === identity ? saved.verdict : e?.identity === identity ?
       maybe(() => parseVerdict(readFile(join(work, 'verdict.json'), 16384))) : undefined;
     return void apply(c, incident, verdict, work, true);
@@ -1204,18 +1225,33 @@ export function rca(args) {
     const pending = maybe(() => readJson(jobPath(c)));
     const verdict = pending?.verdict ?? (e.analyze === false ? undefined : maybe(() => parseVerdict(readFile(join(work, 'verdict.json'), 16384))));
     const cause = pending?.cause ?? causeIdentity(c, e, verdict);
-    requireThat(pending || e.issue?.state === 'CLOSED' || checkedAttempt(e, verdict, verdict?.change, verdict?.replay),
+    requireThat(pending || e.gateUnavailable || e.issue?.state === 'CLOSED' || checkedAttempt(e, verdict, verdict?.change, verdict?.replay),
       'Missing or invalid checked RCA attempt', EXIT.malformed);
-    const result = { identity, verdict, ...(pending?.done ? { route: 'noop' } :
+    const noGate = reason => ({ route: 'noop', reason, gateUnavailable: reason });
+    const result = { identity, verdict, ...(e.gateUnavailable ? noGate(e.gateUnavailable) : pending?.done ? { route: 'noop' } :
       pending ? { route: pending.action === 'enroll_credential' ? 'requeue' : pending.action, reason: pending.reason } : decision(c, e, verdict, cause)) };
-    writeJson(plan, result);
     if (result.route === 'fix_pr') {
       const fix = readJson(join(work, 'checkout.json'));
-      requireThat(fix?.path === join(work, 'checkout') && oid.test(fix.baseCommit), 'Missing isolated fix checkout');
+      requireThat(fix?.path === join(work, 'checkout') && fix.repo === cause.owner && oid.test(fix.baseCommit), 'Missing isolated fix checkout');
       const head = cleanHead(fix.path);
+      if (!pending?.fixPr) {
+        const gate = resolveFixGate(owningLane(e, fix.repo), fix.path);
+        if (!gate) {
+          const reason = missingFixGate(fix.repo);
+          atomicWrite(join(work, 'decision-packet.txt'), packet(c, e, verdict, reason));
+          console.error(reason);
+          writeJson(plan, { ...result, ...noGate(reason) });
+          return emit({ route: 'noop' });
+        }
+        const branch = git(fix.path, ['branch', '--show-current']);
+        requireThat(head !== fix.baseCommit && id(branch) && branch.startsWith('rca-'), 'Expected a committed fix on an RCA branch');
+        git(fix.path, ['merge-base', '--is-ancestor', fix.baseCommit, head]);
+        runFixGate(gate, c, work, fix, head, branch);
+      }
       const diff = git(fix.path, ['diff', '--no-ext-diff', fix.baseCommit, head, '--']);
-      writeFileSync(join(work, 'qa-input.txt'), `Commit: ${head}\n\n${diff}\n`);
+      writeFileSync(join(work, 'qa-input.txt'), `Commit: ${head}\nGate evidence: gate-result.json and gate.log\n\n${diff}\n`);
     }
+    writeJson(plan, result);
     if (result.route === 'rereview_retained') {
       const { path, digest, outcome } = retainedReport(c, work);
       writeJson(join(work, 'retained-input.json'), { path, digest, outcome });

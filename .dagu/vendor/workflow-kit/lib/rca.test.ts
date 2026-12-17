@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, readdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { commentOnce, gh, issueClose, issueView, notifyRun } from './delivery.mjs';
 import { rca } from './rca.mjs';
@@ -18,7 +19,8 @@ vi.mock('./runtime.mjs', async importOriginal => {
         : args[1]?.includes('enqueue') && enqueue.getMockImplementation() ? enqueue(...args) : runtime.checked(...args) };
 });
 
-vi.mock('./delivery.mjs', () => ({ commentOnce: vi.fn(), gh: vi.fn(), issueClose: vi.fn(), issueView: vi.fn(), notifyRun: vi.fn() }));
+vi.mock('./delivery.mjs', async importOriginal => ({ ...await importOriginal<typeof import('./delivery.mjs')>(),
+  commentOnce: vi.fn(), gh: vi.fn(), issueClose: vi.fn(), issueView: vi.fn(), notifyRun: vi.fn() }));
 
 const incident = { dag: 'example', runId: 'incident', issue: '42' };
 const issueUrl = 'https://github.com/owner/example/issues/42';
@@ -38,6 +40,7 @@ function lane(dag: string) {
   const dir = join(root, dag, '.dagu');
   file(join(dir, 'lane.env'), `LANE_NAME=${dag}\nREPO_ROOT=${dirname(dir)}\nGH_REPO=owner/${dag}\n`);
   file(join(dir, `${dag}.yaml`), 'steps: []\n');
+  file(join(dir, 'gate.sh'), 'exit 0\n');
   symlinkSync(join(dir, `${dag}.yaml`), join(dags, `${dag}.yaml`));
 }
 
@@ -85,6 +88,55 @@ afterEach(() => {
 function handoff(stage: string) {
   file(join(state, `runs/incident/rca-${kind}.json`), JSON.stringify({ ...incident, stage, detail: 'Original incident alert' }));
 }
+
+describe('deferred RCA reconciliation', () => {
+  const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
+  const deferred = () => join(gateDir(dags), 'deferred');
+  const calls = () => readFileSync(join(root, 'enqueue.log'), 'utf8');
+  const reconcile = () => spawnSync(process.execPath, [cli, 'rca', 'reconcile'], { encoding: 'utf8' });
+
+  function defer(name: string, runId: string) {
+    file(join(deferred(), name), JSON.stringify({
+      event: { dag: 'example', runId, issue: 42, retry: { lane: 'example', kind } },
+      reason: 'Dagu unavailable',
+    }));
+  }
+
+  beforeEach(() => {
+    vi.stubEnv('PATH', `${root}:${process.env.PATH}`);
+    vi.stubEnv('DAGU_EXECUTABLE', undefined);
+    vi.stubEnv('RCA_TEST_ROOT', root);
+    file(join(root, 'dagu'), `#!/bin/sh
+test "$3 $4" = 'enqueue dag-rca' || exit 1
+printf '%s\\n' "$6" >> "$RCA_TEST_ROOT/enqueue.log"
+case "$6" in
+  *"RUN_ID=unavailable "*) echo 'Dagu unavailable' >&2; exit 1 ;;
+esac
+`, 0o755);
+  });
+
+  it.each(['DAGU_BIN', 'DAGU_EXECUTABLE'])('ignores an unresolved %s and drains a deferred incident via PATH', variable => {
+    vi.stubEnv('DAGU_BIN', undefined);
+    vi.stubEnv(variable, '${' + variable + '}');
+    defer('01.json', 'incident');
+    const result = reconcile();
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls()).toContain('RUN_ID=incident');
+    expect(readdirSync(deferred())).toEqual([]);
+  });
+
+  it('exits non-zero after retrying every deferred incident and retains the failed enqueue', () => {
+    defer('01.json', 'unavailable');
+    defer('02.json', 'incident');
+    const result = reconcile();
+    expect(result.status).toBe(75);
+    expect(result.stderr).toContain('dag-rca deferred reconciliation (01.json):');
+    expect(result.stderr).toContain('Deferred RCA reconciliation failed for 1 incident(s)');
+    expect(calls()).toContain('RUN_ID=unavailable');
+    expect(calls()).toContain('RUN_ID=incident');
+    expect(readdirSync(deferred())).toEqual(['01.json']);
+  });
+});
 
 function verdict(overrides: Record<string, unknown> = {}) {
   file(join(work, 'verdict.json'), JSON.stringify({ classification: 'transient', summary: 'Connection failed',
