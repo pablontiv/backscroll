@@ -47,6 +47,12 @@ rc=0
 exec {capture}>&-
 wait "$tee_pid" || exit "$rc"
 
+# A watchdog abort takes precedence over any incidental provider errors.
+if [[ $rc != 0 ]] && grep -Eq \
+  '^bash-idle-watchdog: Bash call [^ ]+ had [^ ]+ min without output updates\. Aborting the current Pi operation\.$' "$stderr"; then
+  exit 70
+fi
+
 # Match only terminal provider errors on stderr when Pi reports exit 1.
 if [[ $rc == 1 ]] && grep -Eiq \
   -e '^Codex error: (Our servers are currently (overloaded|unavailable)|(The )?service (is )?(temporarily )?unavailable|server_overloaded|service_unavailable)([[:space:][:punct:]]|$)' \

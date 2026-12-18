@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, lstat, positive, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
 import { context, emit, json, oid, readFile, readJson, writeJson } from './lane.mjs';
 import { findIssue } from './select.mjs';
-import { upgradeLabel } from './kit-admission.mjs';
+import { kitUpgradeDir, upgradeLabel } from './kit-admission.mjs';
 import { coolingDown, recordInfrastructure } from './infra-cooldown.mjs';
 import { requestIssueHygiene } from './issue-hygiene.mjs';
 import { postLandHostSetup, postLandHostSetupHeading } from './issue-shape.mjs';
@@ -38,7 +38,7 @@ function owned(c, issue) {
   return { issue, path, branch, checkout: c.config.checkout };
 }
 
-const upgradeDir = c => c.config.env.KIT_UPGRADE_DIR ?? process.env.KIT_UPGRADE_DIR;
+const upgradeDir = c => kitUpgradeDir(c.config.env.KIT_UPGRADE_DIR || undefined);
 const sameUpgrade = (a, b) => a?.source === b?.source && a?.publication === b?.publication && a?.version === b?.version;
 
 function eligibleUpgrade(c) {
@@ -295,8 +295,9 @@ export function holdIssueForRca(c) {
   return readJson(ownership) === true;
 }
 
-/** @param {{ required?: boolean, stateFile?: string, untrackedStartFile?: string, gate?: string, event?: any, attempt?: any }} [options] */
+/** @param {{ purpose?: 'experiment-decision', required?: boolean, stateFile?: string, untrackedStartFile?: string, gate?: string, event?: any, attempt?: any }} [options] */
 export function notifyRun(c, kind, message, rca = false, options = {}) {
+  const { purpose = rca ? 'rca-recovery' : undefined } = options;
   let { required = false, stateFile, untrackedStartFile } = options;
   const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
   const issue = c.issue || 'unknown';
@@ -306,7 +307,12 @@ export function notifyRun(c, kind, message, rca = false, options = {}) {
     const runDir = join(c.state, 'runs', c.runId);
     stateFile ??= c.issue ? join(c.state, `t3-thread-issue-${c.issue}`) : join(runDir, `t3-thread-${c.dag}`);
     untrackedStartFile ??= join(runDir, `t3-untracked-${c.dag}-${issue}`);
+  } else if (purpose === 'experiment-decision') {
+    const runDir = join(c.state, 'runs', c.runId);
+    stateFile ??= join(runDir, 't3-experiment-decision');
+    untrackedStartFile ??= join(runDir, 't3-experiment-decision-untracked');
   }
+  if (purpose) args.push('--purpose', purpose);
   if (stateFile) args.push('--state-file', stateFile);
   if (untrackedStartFile) args.push('--untracked-start-file', untrackedStartFile);
   if (c.config.laneFile) args.push('--lane', c.config.laneFile);
@@ -447,6 +453,14 @@ export function delivery(args) {
     case 'escalate': return completeDelivery(c, r => {
       const ledger = readJson(join(r.runState, 'attempt-ledger.json'));
       requireThat(['blocked', 'exhausted'].includes(ledger?.result?.outcome), 'No terminal rejection to escalate');
+      if (ledger.result.outcome === 'blocked' && ledger.result.stage === 'acceptance_planning') {
+        // Clarification belongs to the issue owner. This is not an RCA-releasable
+        // hold, and delivery must not rewrite the issue to resolve it.
+        blockIssue(r);
+        commentOnce(r, 'blocked', `Delivery held before implementation: ${ledger.summary}\n\n` +
+          `Clarify the acceptance criteria before releasing the hold. Dagu run ${r.runId}.`);
+        return;
+      }
       const block = ledger.result.outcome === 'blocked' && readJson(join(r.runState, 'harness-block.json'));
       const detail = block ? `${block.step}: ${block.summary}\n\nDagu run ${r.runId}.` :
         `Delivery exhausted ${ledger.count} implementation attempts at stage ${ledger.result.stage} (Dagu run ${r.runId}).\n\n` +

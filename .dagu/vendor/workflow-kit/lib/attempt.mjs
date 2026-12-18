@@ -2,11 +2,14 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWrite, directory, EXIT, finalLine, identifier, KitError, lstat, pin, requireThat, run } from './runtime.mjs';
-import { context, emit, oid, readFile, readJson, rolePrompt, writeJson } from './lane.mjs';
+import { context, emit, json, oid, readBytes, readFile, readJson, rolePrompt, writeJson } from './lane.mjs';
 import { git, gitRun, hook, requireReservedUpgrade, withRun } from './delivery.mjs';
 import { recordHarnessBlock } from './harness-report.mjs';
 import { ciDeadline, land } from './pr-ci.mjs';
 import { deliveryRoutes } from './routing.mjs';
+import { executeProbe, probeEvidence, probeQaFiles, reuseFile, stageProbeAuthor } from './experiment-probe.mjs';
+import { acceptancePlan } from './acceptance-plan.mjs';
+import { checkDecision, evidenceDigest, matchesEvidence } from './review.mjs';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const logs = ['gate.log', 'diff.md', 'qa.log', 'ci.log', 'experiment.log'];
@@ -15,7 +18,8 @@ const branch = c => git(c.path, ['branch', '--show-current']).trim();
 const head = c => git(c.path, ['rev-parse', 'HEAD']).trim();
 const dirty = c => git(c.path, ['status', '--porcelain', '-z']).length > 0;
 const unchanged = (c, a) => !dirty(c) && head(c) === a.candidate && branch(c) === c.branch;
-const verdictCount = response => (response.match(/^[ \t]*VERDICT:/gim) ?? []).length;
+const qaDecision = (output, accepted = ['VERDICT: PASS', 'VERDICT: FAIL']) =>
+  checkDecision(output, { marker: 'VERDICT:', accepted });
 
 export function gateDiff(names) {
   return {
@@ -28,7 +32,7 @@ export function gateDiff(names) {
 }
 
 // Delivery and RCA use the same diff routing, without running the attempt lifecycle.
-export function candidateGate(c, a, call, append) {
+export function candidateGate(c, a, call, append, env = process.env) {
   const codeFailed = a.diff.touches_code && call('gate-code', 'gate.log').status !== 0;
   let daguFailed = false;
   if (a.diff.touches_dagu || a.kit?.source || c.upgrade) {
@@ -44,7 +48,7 @@ export function candidateGate(c, a, call, append) {
     const args = [cli, 'dagu-gate', '--repo', c.path, '--version', version];
     if (a.kit?.vendor || c.upgrade) args.push('--verify-package', '--allow-kit-upgrade', '--base', a.base, '--lane-repo', c.config.repo);
     if (c.upgrade) args.push('--release-source', c.upgrade.source, '--release-publication', c.upgrade.publication);
-    const result = run(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const result = run(process.execPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     append('gate.log', Buffer.concat([result.stdout, result.stderr]));
     requireThat(result.status === 0 || result.status === EXIT.reject, 'Dagu gate could not run', result.status);
     daguFailed = result.status !== 0;
@@ -96,7 +100,7 @@ function advance(c, id) {
   function reject(stage, summary, detail = '', blocked = false) {
     put('diagnostics', (detail ? `${summary}\n${detail}` : summary).slice(-45000));
     a.rejection = { stage, blocked, summary };
-    progress('rejected', { passed: false, validate: false, valid: false, author_experiment: false, repair: false, stage });
+    progress('rejected', { passed: false, validate: false, valid: false, mode: 'rejected', author_experiment: false, repair: false, stage });
     return EXIT.reject;
   }
   const artifact = c.values.artifact && resolve(c.values.artifact);
@@ -114,23 +118,43 @@ function advance(c, id) {
     return result;
   }
   const experimentEnv = { REVALIDATE: String(ledger.revalidate) };
-  function stageQa() {
+  function stageQa(evidence = {}) {
     const qa = join(c.sessions, 'qa');
-    rmSync(join(qa, 'experiment.sh'), { force: true });
-    const files = { 'issue.json': readFile(join(c.runState, 'issue.json')), 'gate.log': read('gate.log'),
-      'diff.md': read('diff.md'), 'experiment.log': read('experiment.log') };
-    if (c.config.repair && a.experimentPlan !== 'skip' && lstat(join(dir, 'experiment.sh'))) files['experiment.sh'] = read('experiment.sh');
-    const qaDir = stageHandoff(c, a.base, qa, 'qa', 'Review the unchanged candidate and private evidence. Finish with VERDICT: PASS, VERDICT: FAIL, or a structured BLOCKED verdict.', files);
+    for (const name of ['acceptance-plan.json', 'experiment.sh', ...probeQaFiles]) rmSync(join(qa, name), { force: true });
+    const issue = readFile(join(c.runState, 'issue.json'));
+    const files = { 'issue.json': issue, 'gate.log': read('gate.log'),
+      'diff.md': read('diff.md'), 'experiment.log': read('experiment.log'), ...evidence };
+    if (a.experimentPlan !== 'skip' && (c.config.repair || a.splitProbe) && lstat(join(dir, 'experiment.sh'))) files['experiment.sh'] = read('experiment.sh');
+    const hasProbe = Object.hasOwn(evidence, 'experiment-evidence.json');
+    if (hasProbe && c.config.acceptancePlanning) {
+      const plan = join(dir, 'acceptance-plan.json');
+      files['acceptance-plan.json'] = lstat(plan) ? readFile(plan) : `${JSON.stringify(acceptancePlan(json(issue).body), null, 2)}\n`;
+    }
+    const audit = hasProbe ?
+      ' Use the original criteria in issue.json. Audit experiment-evidence.json, both script snapshots and execution logs. Check that the assertion tests the original issue without weakening it and that a fixture repair addresses the recorded failure, not a different one.' : '';
+    if (hasProbe) a.qaEvidence = Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, evidenceDigest(bytes)]));
+    const qaDir = stageHandoff(c, a.base, qa, 'qa', `Review the unchanged candidate and private evidence.${audit} Finish with VERDICT: PASS, VERDICT: FAIL, or a structured BLOCKED verdict.`, files);
     return progress('experiment_checked', { passed: true, repair: false, qa_dir: qaDir });
   }
   if (c.step === 'begin') {
     if (c.upgrade) requireReservedUpgrade(c);
     if (ledger.active === id) {
-      requireThat(a?.phase === 'begun' && !ledger.result, 'Attempt has already advanced');
+      requireThat((a?.phase === 'begun' || (a?.phase === 'rejected' && !a.begin.validate)) && !ledger.result,
+        'Attempt has already advanced');
       return emit(a.begin);
     }
     requireThat(!a && (!ledger.active || ledger.result?.outcome === 'retry'), 'Prior attempt is unfinished or terminal');
-    const implement = !ledger.revalidate && ledger.count < c.config.max;
+    const canImplement = !ledger.revalidate && ledger.count < c.config.max;
+    const issue = canImplement ? readFile(join(c.runState, 'issue.json')) : undefined;
+    let hold;
+    if (canImplement && c.config.acceptancePlanning) {
+      const body = json(issue)?.body;
+      requireThat(typeof body === 'string', 'Missing acceptance planning issue snapshot', EXIT.unavailable);
+      const plan = acceptancePlan(body);
+      writeJson(join(dir, 'acceptance-plan.json'), plan);
+      if (plan.status === 'hold') hold = plan.findings[0];
+    }
+    const implement = canImplement && !hold;
     const validate = implement || ledger.revalidate;
     if (ledger.revalidate) requireThat(ledger.models, 'Missing original candidate routing; pause and escalate to Pones', EXIT.unavailable);
     const models = ledger.revalidate ? ledger.models : implement ? deliveryRoutes(c.config) : {};
@@ -139,7 +163,6 @@ function advance(c, id) {
     for (const log of logs) put(log, '');
     rmSync(join(c.runState, 'harness-block.json'), { force: true });
     if (implement) {
-      const issue = readFile(join(c.runState, 'issue.json'));
       const prior = ledger.diagnostics ? `\nPrevious rejection\n${ledger.diagnostics}\n` : '';
       let release = '';
       if (c.upgrade) {
@@ -161,11 +184,12 @@ function advance(c, id) {
       const brief = `${c.config.repo}#${c.issue} against origin/${c.config.base}.\n\n${issue}${release}\nImplementation attempt ${ledger.count + 1} of ${c.config.max}. Commit the candidate in this checkout.\n${prior}`;
       begin.implementation_dir = stageHandoff(c, prepared.base_commit, join(c.sessions, 'implement'), 'impl', 'Read implementation.md and commit your candidate. Report unavailable prerequisites with a structured BLOCKED verdict.', { 'implementation.md': brief });
     }
-    a = { phase: 'begun', begin };
+    a = { phase: 'begun', begin, revalidateFrom: c.config.deliverIntegrated && ledger.revalidate ? ledger.active : undefined };
     if (!begin.validate) {
       a.phase = 'rejected';
-      a.rejection = { stage: 'budget', blocked: false, summary: ledger.summary ?? 'No implementation attempts remain.' };
-      put('diagnostics', ledger.diagnostics ?? a.rejection.summary);
+      a.rejection = hold ? { stage: 'acceptance_planning', blocked: true, summary: hold }
+        : { stage: 'budget', blocked: false, summary: ledger.summary ?? 'No implementation attempts remain.' };
+      put('diagnostics', hold ?? ledger.diagnostics ?? a.rejection.summary);
     }
     save();
     writeJson(ledgerFile, { ...ledger, active: id, result: undefined });
@@ -178,6 +202,7 @@ function advance(c, id) {
     const count = ledger.count + (a.begin.implement && !a.rejection?.blocked ? 1 : 0);
     const outcome = a.phase === 'landed' ? 'pass' : a.phase === 'base_moved' ? 'retry' : a.rejection.blocked ? 'blocked' : count >= c.config.max ? 'exhausted' : 'retry';
     const result = { outcome, count, commit: a.commit ?? '', stage: a.rejection?.stage ?? a.phase };
+    if (a.splitProbe && a.phase !== 'base_moved') rmSync(join(c.runState, reuseFile), { force: true });
     if (c.config.repair && a.phase !== 'base_moved') {
       rmSync(join(c.runState, 'reusable-experiment.sh'), { force: true });
       if (a.phase === 'landed') for (const file of ['prior-experiment.sh', 'prior-experiment.log']) rmSync(join(c.runState, file), { force: true });
@@ -192,6 +217,12 @@ function advance(c, id) {
     case 'verify-impl': {
       requirePhase(a, 'begun');
       if (a.begin.implement) {
+        // Legacy lane YAML only calls this verifier after a successful launch.
+        const exitCode = c.values['impl-exit-code'] ?? '0';
+        if (exitCode === String(EXIT.bashIdle)) {
+          return reject('implement', 'The Bash inactivity watchdog interrupted implementation after a Bash call had no output updates. Check partial work before retrying; the interruption alone does not establish a candidate defect.');
+        }
+        requireThat(exitCode === '0', 'Implementation agent did not complete', EXIT.unavailable);
         readArtifact();
         const block = readBlock(c, 'implement', artifact);
         if (block) return reject('harness_blocked', block.summary, '', true);
@@ -205,6 +236,29 @@ function advance(c, id) {
       const ref = `refs/remotes/origin/${c.config.base}`;
       git(c.path, ['fetch', '--no-tags', 'origin', `+refs/heads/${c.config.base}:${ref}`], EXIT.transient);
       a.base = git(c.path, ['rev-parse', '--verify', `${ref}^{commit}`]).trim();
+      if (c.config.deliverIntegrated && identifier.test(a.revalidateFrom ?? '') && lstat(join(c.config.lanePath, 'hooks', 'deliver.sh'))) {
+        const priorDir = join(c.runState, 'attempts', a.revalidateFrom);
+        const prior = readJson(join(priorDir, 'state.json'));
+        const current = head(c);
+        if (prior?.phase === 'base_moved' && prior.candidate === current) {
+          const contained = gitRun(c.path, ['merge-base', '--is-ancestor', current, a.base]).status;
+          requireThat([0, 1].includes(contained), 'Could not check integrated candidate ancestry', EXIT.unavailable);
+          if (contained === 0) {
+            const result = hook(c, 'deliver', { phase: 'check-integrated', required: true, env: {
+              ...hookEnv(), CANDIDATE: current, VALIDATED_BASE: prior.base, APPROVED_ATTEMPT_DIR: priorDir,
+            } });
+            append('ci.log', result.log);
+            if (result.status === EXIT.reject) return reject('inspect', 'Integrated candidate has no matching prior draft approval.');
+            requireThat(result.status === EXIT.pass, 'Could not verify integrated candidate approval',
+              result.status === EXIT.baseMoved ? EXIT.unavailable : result.status);
+            // The approval and delivery hook refer to the original validated base.
+            a.candidate = current;
+            a.base = prior.base;
+            a.approvedAttemptDir = priorDir;
+            return progress('integrated', { valid: false, mode: 'integrated' });
+          }
+        }
+      }
       const ancestor = gitRun(c.path, ['merge-base', '--is-ancestor', a.base, 'HEAD']).status;
       requireThat([0, 1].includes(ancestor), 'Could not check candidate ancestry', EXIT.unavailable);
       if (ancestor === 1) {
@@ -225,7 +279,7 @@ function advance(c, id) {
       const patch = git(c.path, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--binary', `${a.base}...HEAD`]);
       put('diff.md', `# Candidate ${a.candidate}\n\nBase ${a.base} (${c.config.base})\n\n\`\`\`\`diff\n${patch}\`\`\`\`\n`);
       Object.assign(a, gateDiff(names));
-      return progress('inspected', a.diff);
+      return progress('inspected', { ...a.diff, mode: 'candidate' });
     }
     case 'install': {
       requirePhase(a, 'inspected');
@@ -239,12 +293,18 @@ function advance(c, id) {
       const gates = candidateGate(c, a, call, append);
       if (gates) return reject('gate', `${gates} rejected the candidate.`, read('gate.log'));
       if (!unchanged(c, a)) return reject('gate', 'Gate changed the validated checkout.', read('gate.log'));
+      a.splitProbe = c.config.inline && c.config.experimentProtocol === 'split-v1';
+      requireThat(!a.splitProbe || !c.config.experimentLiveHost, 'Split inline experiments do not run live-host probes');
+      const purpose = a.splitProbe
+        ? 'Author experiment.sh (assertion) and fixture.sh (setup, even if a no-op); do not execute them. The workflow runs fixture.sh in a fresh $EXPERIMENT_DIR, then runs experiment.sh from a disposable candidate copy. Keep expected results in the assertion. A repair may edit fixture.sh only. Exit 10 from the assertion means a confirmed candidate mismatch; exit 0 means pass. Use 69 or 75 for unavailable or transient prerequisites, not a mismatch.'
+        : 'Prepare the inline experiment evidence as instructed by the lane.';
       const authorDir = c.config.inline ? stageHandoff(c, a.base, join(c.sessions, 'experiment_author'), 'experiment',
-        'Prepare the inline experiment evidence as instructed by the lane. Report unavailable prerequisites with a structured BLOCKED verdict.', {
+        `${purpose} Report unavailable prerequisites with a structured BLOCKED verdict.`, {
           'issue.json': readFile(join(c.runState, 'issue.json')), 'gate.log': read('gate.log'), 'diff.md': read('diff.md'),
         }) : undefined;
       let plan = c.config.inline ? 'author' : 'skip';
-      if (c.config.inline && c.config.repair) {
+      if (a.splitProbe) plan = stageProbeAuthor(c, authorDir, ledger.revalidate);
+      else if (c.config.inline && c.config.repair) {
         const result = call('experiment', 'experiment-plan.log', experimentEnv, 'plan');
         plan = result.output.trim();
         requireThat(result.status === 0 && ['author', 'reuse', 'skip'].includes(plan), 'Invalid experiment plan', EXIT.unavailable);
@@ -257,12 +317,33 @@ function advance(c, id) {
     case 'experiment-retry': {
       const retry = c.step === 'experiment-retry';
       requirePhase(a, retry ? 'experiment_repair' : 'gated');
-      if (a.experimentPlan !== 'skip') {
-        if (artifact) {
-          readArtifact();
-          const block = readBlock(c, retry ? 'experiment_repair' : 'experiment_author', artifact);
-          if (block) return reject('harness_blocked', block.summary, '', true);
+      const blockReport = () => {
+        if (!artifact) return;
+        readArtifact();
+        return readBlock(c, retry ? 'experiment_repair' : 'experiment_author', artifact);
+      };
+      if (a.splitProbe && a.experimentPlan !== 'skip') {
+        const author = join(c.sessions, 'experiment_author');
+        const result = executeProbe({ c, dir, retry, author, repairEnabled: c.config.repair, readBlock: blockReport });
+        const { files, log } = probeEvidence(dir);
+        put('experiment.log', log);
+        put('experiment-evidence.json', files['experiment-evidence.json']);
+        requireThat(result.outcome !== 'infrastructure', result.summary, result.status);
+        if (result.outcome === 'blocked') return reject('harness_blocked', result.summary, '', true);
+        if (!unchanged(c, a)) return reject('experiment', 'Experiment changed the validated checkout.');
+        if (result.outcome === 'repair') {
+          atomicWrite(join(author, 'experiment.log'), log);
+          return progress('experiment_repair', { passed: false, repair: true });
         }
+        if (result.outcome !== 'pass') return reject('experiment', result.summary, `Private evidence: ${join(dir, 'experiment-evidence')}`);
+        const round = retry ? 'repair' : 'original';
+        put('experiment.sh', files[`experiment-${round}-experiment.sh`]);
+        writeJson(join(c.runState, reuseFile), { id, round });
+        return stageQa(files);
+      }
+      if (a.experimentPlan !== 'skip') {
+        const block = blockReport();
+        if (block) return reject('harness_blocked', block.summary, '', true);
         const result = call('experiment', 'experiment.log', experimentEnv);
         if (!unchanged(c, a)) return reject('experiment', 'Experiment changed the validated checkout.');
         if (result.status === EXIT.reject) {
@@ -279,24 +360,32 @@ function advance(c, id) {
       const invalid = 'QA must return exactly one final verdict line (VERDICT: PASS or VERDICT: FAIL).';
       const block = readBlock(c, 'qa', artifact);
       if (block) return reject('harness_blocked', block.summary, '', true);
-      if (verdictCount(response) !== 1) return reject('verify-qa', invalid, response);
-      const verdict = finalLine(response);
-      if (verdict !== 'VERDICT: PASS' && verdict !== 'VERDICT: FAIL') return reject('verify-qa', invalid, response);
+      const { decision: verdict, problem } = qaDecision(response);
+      if (problem) return reject('verify-qa', invalid, response);
+      for (const [name, digest] of Object.entries(a.qaEvidence ?? {})) {
+        requireThat(matchesEvidence(readBytes(join(c.sessions, 'qa', name), 64 * 1024 * 1024), digest),
+          'Staged delivery review evidence changed', EXIT.unavailable);
+      }
       const result = call('qa-verify', 'qa.log', { QA_VERDICT: verdict });
       if (!unchanged(c, a)) return reject('verify-qa', 'The candidate changed during QA verification.', read('qa.log'));
       if (result.status === EXIT.reject) return reject('verify-qa', `QA verification hook vetoed the candidate (${verdict}).`, read('qa.log'));
-      const override = finalLine(result.output) === 'VERDICT: PASS' && verdictCount(result.output) === 1;
+      const override = !qaDecision(result.output, ['VERDICT: PASS']).problem;
       if (verdict === 'VERDICT: FAIL' && !override) return reject('verify-qa', 'QA rejected the candidate (VERDICT: FAIL).', read('qa.log'));
       return progress('qa_verified', { passed: true });
     }
-    case 'deliver': {
-      requirePhase(a, 'qa_verified');
+    case 'deliver':
+    case 'deliver-integrated': {
+      const integrated = c.step === 'deliver-integrated';
+      requireThat(!integrated || c.config.deliverIntegrated, 'deliver-integrated requires DELIVER_INTEGRATED=true');
+      requirePhase(a, integrated ? 'integrated' : 'qa_verified');
       try {
         requireThat(unchanged(c, a), 'Checkout changed after QA', EXIT.reject);
-        if (lstat(join(c.config.lanePath, 'hooks', 'deliver.sh'))) {
+        if (integrated || lstat(join(c.config.lanePath, 'hooks', 'deliver.sh'))) {
           // Overrides own the remote idempotency, base race and landing check.
           // They may have to resume activation after already moving the base.
-          const result = hook(c, 'deliver', { env: hookEnv() });
+          const result = hook(c, 'deliver', { required: integrated, env: integrated
+            ? { ...hookEnv(), APPROVED_ATTEMPT_DIR: a.approvedAttemptDir }
+            : hookEnv() });
           append('ci.log', result.log);
           requireThat(result.status === 0, 'Custom delivery did not pass', result.status);
           a.commit = finalLine(result.output);

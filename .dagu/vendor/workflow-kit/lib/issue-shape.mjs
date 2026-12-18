@@ -6,15 +6,16 @@ const postLandHostSetupKey = postLandHostSetupHeading.toLowerCase();
 const allowed = new Set(['goal', 'acceptance criteria', 'edge cases', 'out of scope', postLandHostSetupKey, 'blocked by']);
 const checklist = /^ {0,3}[-*+][ \t]+\[[ xX]\](?:[ \t]+|$)/;
 
-function parseSections(body) {
+export function parseSections(body) {
   const sections = new Map();
   const unknown = new Set();
   const duplicates = new Set();
   let section;
   let fence;
-  for (const line of body.split(/\r\n?|\n/)) {
+  for (const [index, line] of body.split(/\r\n?|\n/).entries()) {
+    const number = index + 1;
     if (fence) {
-      section?.push({ line, fenced: true });
+      section?.push({ line, number, fenced: true });
       const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
       if (close?.[0] === fence[0] && close.length >= fence.length) fence = undefined;
       continue;
@@ -22,7 +23,7 @@ function parseSections(body) {
     const open = /^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$/.exec(line);
     if (open) {
       fence = open[1] ?? open[2];
-      section?.push({ line, fenced: true });
+      section?.push({ line, number, fenced: true });
       continue;
     }
     const heading = /^ {0,3}#{1,6}(?:[ \t]+|$)(.*)$/.exec(line);
@@ -36,10 +37,17 @@ function parseSections(body) {
       continue;
     }
     // Standalone comments (such as the RCA marker) are not visible content.
-    if (!/^\s*<!--(?:(?!-->).)*-->\s*$/.test(line)) section?.push({ line, fenced: false });
+    if (!/^\s*<!--(?:(?!-->).)*-->\s*$/.test(line)) section?.push({ line, number, fenced: false });
   }
   return { sections, unknown, duplicates };
 }
+
+export function acceptanceLines({ sections }) {
+  return (sections.get('acceptance criteria') ?? []).filter(item => !item.fenced && item.line.trim())
+    .map(item => ({ ...item, check: checklist.test(item.line) ? item.line.replace(checklist, '').trim() : undefined }));
+}
+
+export const expectedOutcome = check => /^\S.*\sExpected:\s+(\S[\s\S]*)$/.exec(check)?.[1];
 
 export function postLandHostSetup(body) {
   const { sections } = parseSections(body);
@@ -51,16 +59,17 @@ export function issueShapeErrors(body) {
   const errors = [];
   if (body.length > issueBodyLimit) errors.push(`body has ${body.length} characters; maximum is ${issueBodyLimit}`);
 
-  const { sections, unknown, duplicates } = parseSections(body);
+  const parsed = parseSections(body);
+  const { sections, unknown, duplicates } = parsed;
   if (unknown.size) errors.push(`sections not in factory.yml: ${[...unknown].join(', ')}`);
   if (duplicates.size) errors.push(`duplicate sections: ${[...duplicates].join(', ')}`);
   const goal = (sections.get('goal') ?? []).filter(item => item.fenced || item.line.trim());
   if (goal.length !== 1 || goal[0].fenced) errors.push('## Goal must state one observable outcome on exactly one nonblank line');
-  const acceptance = (sections.get('acceptance criteria') ?? []).filter(item => !item.fenced && item.line.trim());
-  const criteria = acceptance.map(({ line }) => checklist.test(line) ? line.replace(checklist, '').trim() : undefined);
+  const acceptance = acceptanceLines(parsed);
+  const criteria = acceptance.map(({ check }) => check);
   const count = criteria.filter(item => item !== undefined).length;
   if (count < 1 || count > 3) errors.push(`## Acceptance criteria must have 1 to 3 checklist items; found ${count}`);
-  if (criteria.some(item => !item || !/^\S.*\sExpected:\s+\S/.test(item))) {
+  if (criteria.some(item => !item || !expectedOutcome(item))) {
     errors.push('each acceptance criterion must be one checklist line ending with Expected: <observable result>');
   }
   const acceptanceText = acceptance.map(({ line }) => line).join('\n');

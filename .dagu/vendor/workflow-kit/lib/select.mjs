@@ -1,7 +1,7 @@
 import { checked, EXIT, options, positive, repoSlug, requireThat, text } from './runtime.mjs';
 import { coolingDown } from './infra-cooldown.mjs';
 import { issueShapeErrors } from './issue-shape.mjs';
-import { upgradeAdmission, upgradeLabel } from './kit-admission.mjs';
+import { kitUpgradeDir, upgradeAdmission, upgradeLabel } from './kit-admission.mjs';
 
 export const POLICY_VERSION = 1;
 const query = includeBody => `query($owner: String!, $repo: String!, $endCursor: String) {
@@ -27,6 +27,9 @@ const count = value => Number.isSafeInteger(value) && value >= 0;
 const unique = values => new Set(values).size === values.length;
 const lower = value => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const integrity = (condition, problem) => requireThat(condition, `GitHub issue census: ${problem}`, EXIT.transient);
+const opaquePlanningTypes = new Set([
+  'IssueFieldDateValue', 'IssueFieldMultiSelectValue', 'IssueFieldNumberValue', 'IssueFieldTextValue',
+]);
 const rank = priority => {
   const i = ['urgent', 'high', 'medium', 'low'].indexOf(priority);
   return i === -1 ? 4 : i;
@@ -72,9 +75,14 @@ export function chooseIssue(pages, repo, mode, explicit, cooldownState = undefin
     const labels = complete(issue.labels).map(label => label?.name);
     integrity(labels.every(text) && unique(labels), 'invalid or duplicate labels');
     const values = complete(issue.issueFieldValues);
-    integrity(values.every(value => text(value?.__typename)), 'invalid Planning field type');
     const selects = new Map();
-    for (const value of values.filter(value => value.__typename === 'IssueFieldSingleSelectValue')) {
+    for (const value of values) {
+      if (value?.__typename !== 'IssueFieldSingleSelectValue') {
+        // The query requests only the discriminator for these union members.
+        integrity(opaquePlanningTypes.has(value?.__typename) && Object.hasOwn(value, '__typename') &&
+          Reflect.ownKeys(value).length === 1, 'invalid Planning field type or payload');
+        continue;
+      }
       integrity(text(value.field?.name) && text(value.name), 'invalid single-select value');
       const name = lower(value.field.name);
       integrity(!selects.has(name), 'duplicate Planning field');
@@ -85,7 +93,8 @@ export function chooseIssue(pages, repo, mode, explicit, cooldownState = undefin
   });
   integrity(unique(validated.map(issue => issue.id)) && unique(validated.map(issue => issue.number)), 'duplicate issue identity');
   const experiment = mode === 'experiment';
-  const hold = !experiment && validated.some(issue => issue.priority === 'urgent');
+  const hold = !experiment && validated.some(({ priority, labels }) =>
+    priority === 'urgent' && !labels.includes('blocked'));
   return validated.filter(({ labels, blockedBy, number, priority }) => blockedBy === 0 &&
     !labels.includes('blocked') && !labels.includes('deferred') && labels.includes('experiment') === experiment &&
     (!hold || priority === 'urgent') && (!explicit || String(number) === explicit))
@@ -131,7 +140,7 @@ export function select(args) {
  * @param {string} [upgradeDir]
  * @param {(release: {source: string, publication: string, version: string}) => void} [onUpgrade]
  */
-export function findIssue(repo, mode, issue, cooldownState, onInvalidShape, upgradeDir = process.env.KIT_UPGRADE_DIR, onUpgrade) {
+export function findIssue(repo, mode, issue, cooldownState, onInvalidShape, upgradeDir = kitUpgradeDir(), onUpgrade) {
   const [owner, name] = repo.split('/');
   const output = checked('gh', ['api', 'graphql', '--hostname', 'github.com', '--paginate', '--slurp',
     '-f', `owner=${owner}`, '-f', `repo=${name}`, '-f', `query=${query(mode === 'delivery')}`], EXIT.transient,

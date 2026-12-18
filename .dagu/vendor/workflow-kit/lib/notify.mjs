@@ -55,7 +55,26 @@ function startedThread(stdout) {
   }
 }
 
-function stageNotice({ project, title, laneName, repo, dag, runId, issue, rcaLabel, notice, fallback }) {
+const experimentDecision = 'experiment-decision';
+const rcaRecovery = 'rca-recovery';
+// Match the router's known Research instances. A lane pool cannot grant a profile.
+const researchInstances = new Set(['claudeAgent', 'antigravity', 'codex']);
+
+function classifyNotice(purpose, rcaLabel, legacy) {
+  if (purpose === experimentDecision) return {
+    role: legacy ? 'notify' : 'handoff', target: legacy ? 'ops' : 'research',
+    goal: 'Advise whether the published PASS warrants filing an implementation issue.',
+    limits: 'Decision only. Do not file an issue or make changes. Report a recommendation to the operator; any execution needs separate authority and the applicable execution profile.',
+  };
+  return {
+    role: rcaLabel ? 'rca' : 'notify', target: 'ops', goal: 'Investigate the Dagu notice.',
+    limits: rcaLabel
+      ? 'This notice does not authorize changes. A retry, fix or enrollment requires the applicable execution profile and existing RCA authority.'
+      : 'Investigate only; this notice does not authorize changes.',
+  };
+}
+
+function stageNotice({ project, title, laneName, repo, dag, runId, issue, rcaLabel, decision, notice, fallback }) {
   let scratch;
   try {
     const script = join(homedir(), '.agents/skills/handoff/scripts/handoff.mjs');
@@ -68,14 +87,14 @@ function stageNotice({ project, title, laneName, repo, dag, runId, issue, rcaLab
     const brief = [
       `# ${rcaLabel ? `${rcaLabel} ` : ''}Dagu notice`, '',
       'From: Dagu via workflow-kit',
-      'Target: ops',
+      `Target: ${decision.target}`,
       'Result needed by source: no',
       'Approval: none',
-      'Goal: Investigate the Dagu notice.',
+      `Goal: ${decision.goal}`,
       `State and evidence: Repo ${label(repo)}, DAG ${label(dag)}, run ${label(runId)}, issue #${label(issue)}.`,
       'Inputs: [Full notice](files/notice.txt).',
       `Plan: Read the full notice and verify its evidence.${rcaLabel ? ' Apply dag-rca.' : ''}`,
-      'Limits: Investigate only; this notice does not authorize changes.',
+      `Limits: ${decision.limits}`,
       'Report: Summarize verified findings and any decision needed from the operator.', '',
     ].join('\n');
     const slug = `dagu-${createHash('sha256').update(JSON.stringify([project, title, brief, notice])).digest('hex')}`;
@@ -105,7 +124,7 @@ function stageNotice({ project, title, laneName, repo, dag, runId, issue, rcaLab
 export function notify(args) {
   const { values } = options(args, { project: { type: 'string' }, title: { type: 'string' },
     'state-file': { type: 'string' }, 'untracked-start-file': { type: 'string' },
-    lane: { type: 'string' }, required: { type: 'boolean' },
+    lane: { type: 'string' }, purpose: { type: 'string' }, required: { type: 'boolean' },
     'gate-dir': { type: 'string' }, cause: { type: 'string' }, 'run-id': { type: 'string' },
     dag: { type: 'string' }, issue: { type: 'string' }, repo: { type: 'string' }, 'operator-reason': { type: 'string' },
     'operator-evidence': { type: 'string' }, 'cause-repo': { type: 'string' }, 'attempt-record': { type: 'string' }, 'retry-incident': { type: 'string' } });
@@ -122,6 +141,12 @@ export function notify(args) {
   requireThat(text(message), 'notify needs a nonempty message on stdin');
   const [noticeLabel] = message.trimStart().split(/\s/, 1);
   const rcaNotice = noticeLabel === '[dag-rca]' || noticeLabel === '[dag-rca-agent]';
+  const { purpose } = values;
+  const decisionOnly = purpose === experimentDecision;
+  requireThat(purpose === undefined || (decisionOnly && !rcaNotice) || (purpose === rcaRecovery && rcaNotice),
+    'Invalid notice purpose or conflicting RCA label');
+  const decision = classifyNotice(purpose, rcaNotice ? noticeLabel : undefined, process.env.T3_NOTIFY_LEGACY_CLASSIFIER === '1');
+  const decisionReceipt = `${experimentDecision}:`;
   const t3 = t3Binary();
   const send = (command, body) => run(t3, command, { input: body, stdio: ['pipe', 'pipe', 'inherit'] });
   let event;
@@ -131,42 +156,52 @@ export function notify(args) {
       notice = `${notice}\n\n${line}\n`;
       message = `${message.trimEnd()}\n\n${line}\n`;
     };
-    const lane = values.lane ? parseEnv(readFileSync(values.lane, 'utf8')) : undefined;
-    const routing = loadRouting(project, lane);
-    const role = rcaNotice ? 'rca' : 'notify';
-    const route = resolveRoute(routing, role, { parent: routing.env.ROUTING_PARENT_PROVIDER });
-    if (rcaNotice) addContext(`RCA routing parent for Phase 2: ${route.instanceId}`);
-    const routeKey = createHash('sha256').update(JSON.stringify([route.instanceId, route.model, Object.entries(route.options).sort()])).digest('hex');
+    let previous = [];
     if (state) {
       if (untracked) {
         directory(dirname(untracked), { create: true });
         const receipt = lstat(untracked);
         requireThat(!receipt || receipt.isFile(), 'Expected a regular T3 untracked start file');
-        if (receipt) return;
+        if (receipt && (!decisionOnly || readFileSync(untracked, 'utf8') === `${decisionReceipt} started\n`)) return;
       }
       const stat = lstat(state);
       requireThat(!stat || stat.isFile(), 'Expected a regular T3 state file');
-      if (stat) {
-        const [id, count, previousRoute] = readFileSync(state, 'utf8').split(/\r?\n/).filter(text);
-        if (threadId.test(id ?? '')) {
-          // A state receipt for this notice means the start already succeeded.
-          if (rcaNotice) return;
-          if (previousRoute === routeKey && counter.test(count ?? '') && Number(count) < Number(cap) &&
-              send(['thread', 'send', id, '-'], message).status === 0) {
-            atomicWrite(state, `${id}\n${Number(count) + 1}\n${routeKey}\n`);
-            console.log(id);
-            return;
-          }
-          addContext(`Previous T3 thread: ${id}`);
-        }
-      }
+      if (stat) previous = readFileSync(state, 'utf8').split(/\r?\n/).filter(text);
     }
+    const [id, count, previousRoute] = previous;
+    // Decision receipts acknowledge this one notice; they never grant reuse of a thread.
+    if (decisionOnly && threadId.test(id ?? '') && previousRoute?.startsWith(decisionReceipt)) return;
+    const lane = values.lane ? parseEnv(readFileSync(values.lane, 'utf8')) : undefined;
+    let routing = loadRouting(project, lane);
+    const { role } = decision;
+    const instanceIds = decision.target === 'research' ? researchInstances : undefined;
+    if (instanceIds && !Object.hasOwn(routing.pools, role)) {
+      routing = { ...routing, pools: { ...routing.pools, [role]: [...routing.pools.deep ?? [], ...routing.pools.triage ?? []] } };
+    }
+    const route = resolveRoute(routing, role, { parent: routing.env.ROUTING_PARENT_PROVIDER, instanceIds });
+    if (rcaNotice) addContext(`RCA routing parent for Phase 2: ${route.instanceId}`);
+    const routeHash = createHash('sha256').update(JSON.stringify([route.instanceId, route.model, Object.entries(route.options).sort()])).digest('hex');
+    const routeKey = decisionOnly ? `${decisionReceipt}${routeHash}` : routeHash;
+    if (threadId.test(id ?? '')) {
+      // Legacy RCA ownership and recurrence updates stay with the existing thread.
+      if (rcaNotice) return;
+      if (!decisionOnly && previousRoute === routeKey && counter.test(count ?? '') && Number(count) < Number(cap) &&
+          send(['thread', 'send', id, '-'], message).status === 0) {
+        atomicWrite(state, `${id}\n${Number(count) + 1}\n${routeKey}\n`);
+        console.log(id);
+        return;
+      }
+      addContext(`Previous T3 thread: ${id}`);
+    }
+    const fallback = decisionOnly || rcaNotice
+      ? `${message.trimEnd()}\n\nTarget: ${decision.target}\nApproval: none\nGoal: ${decision.goal}\nLimits: ${decision.limits}\n`
+      : message;
     const input = stageNotice({ project, title, laneName: routing.env.LANE_NAME,
       repo: event?.repo ?? values.repo ?? routing.env.GH_REPO,
       dag: event?.dag ?? values.dag ?? routing.env.LANE_NAME,
       runId: event?.runId ?? values['run-id'] ?? process.env.RUN_ID,
       issue: event?.issue ?? values.issue ?? process.env.ISSUE_NUM,
-      rcaLabel: rcaNotice ? noticeLabel : undefined, notice, fallback: message });
+      rcaLabel: rcaNotice ? noticeLabel : undefined, decision, notice, fallback });
     // Reserve the start across interruptions. A reported failure releases
     // the receipt so the same incident can try again.
     if (rcaNotice && untracked) atomicWrite(untracked, 'start attempted\n');
@@ -194,17 +229,17 @@ export function notify(args) {
       return;
     }
     const stdout = result.stdout.toString('utf8');
-    const id = startedThread(stdout);
-    if (!id) {
+    const startedId = startedThread(stdout);
+    if (!startedId) {
       // The start succeeded remotely. Do not replace the issue's last known
       // thread or let this incident's fallback perform another start.
       const limit = 1024;
       console.error(`workflow-kit notify: T3 started a thread but returned no usable thread ID; stdout: ${JSON.stringify(stdout.slice(0, limit))}${stdout.length > limit ? ' (truncated)' : ''}`);
-      if (untracked && !rcaNotice) atomicWrite(untracked, 'started\n');
+      if (untracked && !rcaNotice) atomicWrite(untracked, decisionOnly ? `${decisionReceipt} started\n` : 'started\n');
       return;
     }
-    atomicWrite(state, `${id}\n1\n${routeKey}\n`);
-    console.log(id);
+    atomicWrite(state, `${startedId}\n1\n${routeKey}\n`);
+    console.log(startedId);
   }
   function deliverLocked() {
     if (!state) return deliver();

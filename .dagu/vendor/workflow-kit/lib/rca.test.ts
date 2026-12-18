@@ -9,6 +9,7 @@ import { parseVerdict, rca, routeVerdict } from './rca.mjs';
 import { chooseIssue } from './select.mjs';
 import { issueHygiene } from './issue-hygiene.mjs';
 import { admit, gateDir, previewNotice, recordDeferredIncident } from './rca-gate.mjs';
+import { readStagedNotice, stubT3 } from '../test/fixtures/t3-notice.js';
 
 const { create, hygieneGh, enqueue } = vi.hoisted(() => ({ create: vi.fn(), hygieneGh: vi.fn(), enqueue: vi.fn() }));
 vi.mock('./runtime.mjs', async importOriginal => {
@@ -33,7 +34,7 @@ function file(path: string, contents: string, mode?: number) {
 }
 
 const read = (path: string) => JSON.parse(readFileSync(join(work, path), 'utf8'));
-const command = (name: string) => rca([name, '--work', work]);
+const command = (name: string, ...args: string[]) => rca([name, '--work', work, ...args]);
 const runDir = () => join(store, 'example/dag-runs/2026/12/12/dag-run_20261212_140014Z_incident');
 
 function lane(dag: string) {
@@ -51,6 +52,8 @@ function snapshot(dir: string, runId: string, nodes: object[], attempt = 'a_2026
 }
 
 beforeEach(() => {
+  // Each fixture supplies its own work/verdict.json, not the caller's RCA verdict.
+  vi.stubEnv('RCA_VERDICT_FILE', undefined);
   root = mkdtempSync(join(tmpdir(), 'rca-test-'));
   store = join(root, 'dag-runs');
   dags = join(root, 'dags');
@@ -1053,18 +1056,75 @@ describe('retained experiment RCA', () => {
     expect(enqueue).not.toHaveBeenCalled();
   });
 
+  it.each(['digest mismatch', 'extra output', 'publication verdict', 'changed draft', 'private draft'])('does not authorize recovery: %s', scenario => {
+    const run = 'retained-binding';
+    const kind = 'experiment_escalation';
+    const issue = '42';
+    detected('example', issue, run, { identity: `example:example-experiment:${run}:${issue}:${kind}` });
+    const { runDir } = experimentLane(issue, run, kind);
+    const report = 'VERDICT: FAIL\nSummary: Offline result is negative.\n\nThe fixture did not meet the criterion.\n';
+    const draft = join(work, 'retained-report.md');
+    file(join(runDir, 'report.md'), report);
+    file(draft, scenario === 'private draft' ? `${report}Private service: fixture.local\n` : report);
+    verdict({ classification: 'review-only' });
+    command('plan');
+    expect(read('plan.json').route).toBe('rereview_retained');
+    const { digest } = read('retained-input.json');
+    let output = `REPORT SHA256: ${digest}\nAPPROVE FAIL\n`;
+    let reason = 'approval does not match';
+    if (scenario === 'digest mismatch') output = output.replace(digest, '0'.repeat(64));
+    if (scenario === 'extra output') output = `APPROVE PASS\n${output}`;
+    if (scenario === 'publication verdict') output = `REPORT SHA256: ${digest}\nVERDICT: PASS\n`;
+    if (scenario === 'changed draft') {
+      file(draft, `${report}\n`);
+      reason = 'evidence changed after planning';
+    }
+    if (scenario === 'private draft') reason = 'requires a publishable experiment result';
+    file(join(work, 'retained-review.txt'), output);
+    expect(() => command('rereview-retained')).toThrow(reason);
+    expect(commentOnce).not.toHaveBeenCalled();
+    expect(issueClose).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each(['configured live host', 'recorded live host', 'no independent route'])('pauses retained recovery for %s', scenario => {
+    const run = 'retained-pause';
+    const kind = 'experiment_escalation';
+    const issue = '42';
+    const { runDir, laneFile } = experimentLane(issue, run, kind);
+    const config = scenario === 'configured live host' ? 'EXPERIMENT_LIVE_HOST=true' : 'ROUTING_PARENT_PROVIDER=claude';
+    file(laneFile, `${readFileSync(laneFile, 'utf8')}\n${config}\n`);
+    file(join(runDir, 'report.md'), 'VERDICT: PASS\nSummary: Synthetic teardown note.\n\nA file is not a live check.\n');
+    file(join(runDir, 'experiment.json'), JSON.stringify({ liveHost: scenario === 'recorded live host',
+      models: { impl_model: 'openai-codex/fixture' } }));
+    rca(['enqueue', '--lane', laneFile, '--run-id', run, '--dag', 'example-experiment', '--issue', issue, '--kind', kind,
+      '--stage', 'review_report', '--detail', 'Synthetic review failure']);
+    command('collect', '--route-review');
+    verdict({ classification: 'review-only' });
+    command('plan', '--route-review');
+    expect(read('plan.json')).toMatchObject({ route: 'escalate_t3', reason: expect.stringContaining(
+      scenario === 'no independent route' ? 'no eligible qa provider' : 'mandatory live-host checks') });
+    expect(() => command('rereview-retained')).toThrow('does not match the plan');
+    expect(commentOnce).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['737', 'experiment_escalation', 'FAIL', false], ['737', 'experiment_escalation', 'FAIL', true],
     ['738', 'experiment_inconclusive', 'PASS', false], ['738', 'experiment_inconclusive', 'PASS', true],
   ])(
     're-reviews DHCP fixture issue %s from %s and publishes %s (corrected draft: %s)',
-    (issue, kind, outcome, corrected) => {
+    async (issue, kind, outcome, corrected) => {
+      const t3 = stubT3(root);
+      t3.installStage();
+      for (const [name, value] of Object.entries(t3.env)) vi.stubEnv(name, value);
+      const delivery = await vi.importActual<typeof import('./delivery.mjs')>('./delivery.mjs');
+      vi.mocked(notifyRun).mockImplementation(delivery.notifyRun);
       const run = 'dhcp-rejected';
       const { laneFile, experimentState, runDir, dag } = experimentLane(issue, run, kind);
       const report = `VERDICT: ${outcome}\nSummary: DHCP evidence needs a fresh review.\n\nThe retained capture contains the response.\n`;
       const retained = corrected ? report.replace(outcome, 'INCONCLUSIVE') : report;
       file(join(runDir, 'report.md'), retained);
-      file(join(runDir, 'experiment.json'), '{"phase":"rejected"}');
+      file(join(runDir, 'experiment.json'), '{"phase":"rejected","models":{"impl_model":"openai-codex/fixture"}}');
       file(join(runDir, 'offline.log'), 'The DHCP criterion can be evaluated from the retained capture.');
       file(join(runDir, 'review/offline.txt'), 'passed');
       file(join(runDir, 'review/report.md'), retained);
@@ -1090,7 +1150,11 @@ describe('retained experiment RCA', () => {
         affected.labels = [];
         return '';
       });
-      command('collect');
+      const routeArgs = corrected ? ['--route-review'] : [];
+      command('collect', ...routeArgs);
+      if (corrected) expect(read('evidence.json').retainedReview).toMatchObject({
+        analyst: expect.stringMatching(/^openai-codex\//), reviewer: expect.stringMatching(/^anthropic\//),
+      });
       expect(read('evidence.json')).toMatchObject({ stage: 'review_report', logFiles: expect.arrayContaining(
         ['experiment.json', 'report.md', 'offline.log', 'review/flags.txt', 'review/offline.txt', 'review/report.md']
           .map(path => expect.objectContaining({ path: join(runDir, path) })),
@@ -1098,20 +1162,38 @@ describe('retained experiment RCA', () => {
       expect(read('evidence.json').logFiles).toContainEqual(expect.objectContaining({ path: join(experimentState, 'pi', run, 'reviewer') }));
       if (corrected) file(join(work, 'retained-report.md'), report);
       verdict({ classification: 'review-only' });
-      command('plan');
+      command('plan', ...routeArgs);
       expect(read('plan.json').route).toBe('rereview_retained');
+      if (corrected) expect(read('plan.json').reviewerModel).toMatch(/^anthropic\//);
       const input = read('retained-input.json');
       expect(input).toMatchObject({ outcome, path: corrected ? join(work, 'retained-report.md') : join(runDir, 'report.md') });
       file(join(work, 'retained-review.txt'), `REPORT SHA256: ${input.digest}\nAPPROVE ${outcome}\n`);
-      command('rereview-retained');
-      expect(commentOnce).toHaveBeenCalledWith(expect.anything(), 'experiment', expect.stringContaining(report));
+      const retry = outcome === 'PASS' && corrected;
+      if (retry) {
+        vi.stubEnv('T3_START_FAIL', '1');
+        expect(() => command('rereview-retained')).toThrow('notification FAILED');
+        vi.stubEnv('T3_START_FAIL', '0');
+        rmSync(join(work, 'retained-review.txt'));
+        command('fallback');
+      } else command('rereview-retained');
+      command('fallback');
+      expect(commentOnce).toHaveBeenCalledExactlyOnceWith(expect.anything(), 'experiment', expect.stringContaining(report));
       expect(issueClose).toHaveBeenCalledOnce();
       expect(affected.labels).toEqual([]);
       expect(causeRecords()[0].attempts[0]).toMatchObject({ action: 'rereview_retained', verified: true });
-      expect(notifyRun).toHaveBeenCalledTimes(outcome === 'PASS' ? 1 : 0);
+      expect(notifyRun).toHaveBeenCalledTimes(retry ? 2 : outcome === 'PASS' ? 1 : 0);
+      expect(create).not.toHaveBeenCalled();
       if (outcome === 'PASS') {
-        expect(vi.mocked(notifyRun).mock.calls[0].slice(1)).toEqual(['experiment PASS', expect.stringContaining(url)]);
-      }
+        const calls = t3.calls();
+        expect(calls).toEqual(retry ? [calls[0], calls[0]] : [calls[0]]);
+        const [{ args, body }] = calls;
+        expect(args[args.indexOf('--provider') + 1]).toBe('claudeAgent');
+        const { brief, attachment } = readStagedNotice(body);
+        expect(brief).toContain('Target: research\n');
+        expect(brief).toContain('Approval: none\n');
+        expect(brief).toContain('Do not file an issue or make changes.');
+        expect(attachment).toContain(url);
+      } else expect(t3.calls()).toEqual([]);
     },
   );
 });

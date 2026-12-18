@@ -11,7 +11,9 @@ import { emit, json, loadLane, oid, readFile, readJson, writeJson } from './lane
 import { admit, gateDir, hasKitPrerequisiteEvidence, markFixed, OPERATOR_REASONS, operatorReason,
   previewNotice, recordDeferredIncident, validateAttemptRecord } from './rca-gate.mjs';
 import { missingFixGate, resolveFixGate, runFixGate } from './rca-fix-gate.mjs';
-import { atomicWrite, checked, directory, EXIT, identifier, locked, lstat, options, positive, repoSlug, requireThat, run, text } from './runtime.mjs';
+import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, lstat, options, positive, repoSlug, requireThat, run, text } from './runtime.mjs';
+import { independentReviewRoute, loadRouting, resolveRoute } from './routing.mjs';
+import { checkDecision, evidenceDigest, matchesEvidence } from './review.mjs';
 
 const kinds = ['delivery_escalation', 'experiment_escalation', 'experiment_inconclusive', 'infrastructure'];
 const classes = ['transient', 'systemic-pipeline', 'issue-local', 'rule-conflict', 'ambiguous', 'review-only'];
@@ -252,7 +254,8 @@ function diagnostics(state, dag, runId, store, reportedStage = undefined, reject
     return value;
   });
   const artifacts = ['diagnostics', 'gate.log', 'qa.log', 'ci.log', 'experiment.log'];
-  const retained = ['experiment.json', 'report.md', 'offline.log', 'review/flags.txt', 'review/offline.txt', 'review/report.md'];
+  const retained = ['issue.json', 'acceptance-plan.json', 'experiment-evidence.json', 'experiment-evidence',
+    'experiment.json', 'report.md', 'offline.log', 'review/flags.txt', 'review/offline.txt', 'review/report.md'];
   const logFiles = new Map();
   const add = (label, path) => {
     if (text(path) && isAbsolute(path) && lstat(path) && !logFiles.has(path)) logFiles.set(path, { label, path });
@@ -721,12 +724,15 @@ function decision(c, e, v, cause, work) {
   }
   if (planned.route !== 'rereview_retained') return planned;
 
-  const candidate = maybe(() => retainedReport(c, work));
-  if (['PASS', 'FAIL'].includes(candidate?.outcome)) {
-    const { path, digest, outcome } = candidate;
-    return { ...planned, retainedInput: { path, digest, outcome } };
+  try {
+    const { report, ...candidate } = retainedReport(c, work);
+    if (!['PASS', 'FAIL'].includes(candidate.outcome)) return escalate('No retained experiment candidate with a PASS or FAIL verdict');
+    if (e.retainedReview?.reason) return escalate(e.retainedReview.reason);
+    return { ...planned, retainedInput: candidate };
+  } catch (error) {
+    if (!(error instanceof KitError)) throw error;
+    return escalate(error.message);
   }
-  return escalate('No retained experiment candidate with a PASS or FAIL verdict');
 }
 
 function saveHistory(c, update) {
@@ -974,36 +980,92 @@ function verifyFix(job, record, attempt, save) {
   record.verifiedAt = new Date().toISOString();
 }
 
+const retainedDir = c => join(c.state, 'runs', c.runId);
+const experimentState = c => readJson(join(retainedDir(c), 'experiment.json'));
+const liveReviewRequired = 'Retained review cannot replace mandatory live-host checks and teardown verification';
+
+function retainedReviewRoutes(c) {
+  const config = loadLane(c.config.laneFile);
+  const state = experimentState(c);
+  if (config.experimentLiveHost || state?.liveHost) return { reason: liveReviewRequired };
+  try {
+    const routing = loadRouting(config.root, config.env);
+    const producer = state?.models?.impl_model;
+    // Report missing provenance or an exhausted QA pool before choosing an analyst.
+    independentReviewRoute(routing, [producer]);
+    const parent = routing.env.ROUTING_PARENT_PROVIDER;
+    const tried = [];
+    let reason;
+    for (;;) {
+      let analyst;
+      try { analyst = resolveRoute(routing, 'rca', { parent, implementers: tried, transport: 'pi' }); }
+      catch (error) { if (reason && error instanceof KitError) return { reason }; throw error; }
+      try {
+        const reviewer = independentReviewRoute(routing, [producer, analyst.piModel]);
+        return { analyst: analyst.piModel, reviewer: reviewer.piModel };
+      } catch (error) {
+        if (!(error instanceof KitError)) throw error;
+        reason = error.message;
+        tried.push(analyst.provider);
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof KitError)) throw error;
+    return { reason: error.message };
+  }
+}
+
 function retainedReport(c, work) {
   requireThat(c.experiment && c.issue, 'Retained re-review requires an experiment issue');
-  const dir = join(c.state, 'runs', c.runId);
+  const config = loadLane(c.config.laneFile);
+  const state = experimentState(c);
+  requireThat(!config.experimentLiveHost && !state?.liveHost, liveReviewRequired);
+  const dir = retainedDir(c);
   const retained = [join(dir, 'report.md'), join(dir, 'review', 'report.md'), join(c.state, 'pi', c.runId, 'runner', 'report.md')]
     .find(path => lstat(path)?.isFile());
   requireThat(retained, 'No retained experiment report');
+  const source = readReport(retained, config.reportLimit, { preserveBytes: true });
+  requireThat(state?.digest === undefined || matchesEvidence(source, state.digest), 'Original retained experiment bytes changed');
   const draft = join(work, 'retained-report.md');
   const path = lstat(draft) ? draft : retained;
-  const report = readReport(path, loadLane(c.config.laneFile).reportLimit);
-  return { path, report, digest: hash(report), outcome: report.split('\n')[0].slice('VERDICT: '.length) };
+  const report = path === retained ? source : readReport(path, config.reportLimit, { preserveBytes: true });
+  return { path, report, digest: evidenceDigest(report), sourceDigest: evidenceDigest(source), outcome: report.split('\n')[0].slice('VERDICT: '.length) };
+}
+
+function approvedRetained(c, work, input) {
+  const candidate = retainedReport(c, work);
+  const { report, outcome, digest, path, sourceDigest } = candidate;
+  requireThat(['PASS', 'FAIL'].includes(outcome) && !unsafeText(report), 'Retained review requires a publishable experiment result');
+  requireThat(input?.path === path && input.digest === digest && input.outcome === outcome &&
+    (input.sourceDigest === undefined || input.sourceDigest === sourceDigest), 'Retained review evidence changed after planning');
+  const approval = readFile(join(work, 'retained-review.txt'));
+  requireThat(!checkDecision(approval, { marker: 'APPROVE ', accepted: [`APPROVE ${outcome}`],
+    seal: `REPORT SHA256: ${digest}`, exact: true }).problem, 'Retained report approval does not match its verdict and bytes');
+  return candidate;
 }
 
 function publishRetained(c, job, attempt, save) {
-  const { report, outcome, digest } = retainedReport(c, job.work);
-  requireThat(['PASS', 'FAIL'].includes(outcome) && !unsafeText(report), 'Retained review requires a publishable experiment result');
-  const approval = readFile(join(job.work, 'retained-review.txt')).trim().split(/\r?\n/);
-  requireThat(approval.includes(`REPORT SHA256: ${digest}`) && approval.at(-1) === `APPROVE ${outcome}`, 'Retained report approval does not match its verdict and bytes');
-  const issue = readIssue(c);
-  if (!job.holdChecked) {
-    job.holdEvent = workflowHold(c, job.evidence, issue);
-    job.holdChecked = true;
-    save();
+  if (job.retainedPassSummary === undefined) {
+    const { report, outcome } = approvedRetained(c, job.work, job.retainedInput ?? readJson(join(job.work, 'retained-input.json')));
+    const issue = readIssue(c);
+    if (!job.holdChecked) {
+      job.holdEvent = workflowHold(c, job.evidence, issue);
+      job.holdChecked = true;
+      save();
+    }
+    const fence = '`'.repeat(Math.max(4, ...[...report.matchAll(/`+/g)].map(match => match[0].length + 1)));
+    commentOnce(c, 'experiment', `Experiment verdict: **${outcome}**\n\n${fence}text\n${report}${report.endsWith('\n') ? '' : '\n'}${fence}`);
+    issueClose(c);
+    if (!release(c, job, save, readIssue(c))) return;
+    if (outcome === 'PASS') {
+      // A notice outage must not replay publication or turn a published PASS into an RCA escalation.
+      job.retainedPassSummary = report.split('\n')[1];
+      save();
+    }
   }
-  const fence = '`'.repeat(Math.max(4, ...[...report.matchAll(/`+/g)].map(match => match[0].length + 1)));
-  commentOnce(c, 'experiment', `Experiment verdict: **${outcome}**\n\n${fence}text\n${report}${fence}`);
-  issueClose(c);
-  if (!release(c, job, save, readIssue(c))) return;
-  if (outcome === 'PASS') {
-    requireThat(notifyRun(c, 'experiment PASS', `Experiment verdict: PASS\n${report.split('\n')[1]}\n${c.url}\nOperator decision: whether to file an implementation issue.\n`),
-      'Experiment PASS notice could not be confirmed', EXIT.transient);
+  if (job.retainedPassSummary !== undefined) {
+    notifyRun(c, 'experiment PASS', `Experiment verdict: PASS\n${job.retainedPassSummary}\n${c.url}\nOperator decision: whether to file an implementation issue.\n`,
+      false, { purpose: 'experiment-decision', required: true });
   }
   attempt.verified = true;
   return true;
@@ -1082,7 +1144,8 @@ function processJob(c, job, { phase = 'action', nonBlocking = false } = {}) {
   } catch (error) {
     attempt.error = excerpt(error.message) || 'RCA action failed; see the RCA run logs';
     console.error(`dag-rca: ${error.message}`);
-    if (!recoveryAttempted && !attempt.verified && !(job.action === 'fix_pr' && (job.fixPr || attempt.fixPr))) {
+    if (!recoveryAttempted && !attempt.verified && job.retainedPassSummary === undefined &&
+      !(job.action === 'fix_pr' && (job.fixPr || attempt.fixPr))) {
       attempt.check.replay += `; recovery error: ${attempt.error}`;
       save();
       try { recordFailure(c, job, record, attempt); }
@@ -1102,13 +1165,13 @@ function isRecurrence(c, record) {
   return maybe(() => json(gh(c, ['issue', 'view', record.issueUrl, '--json', 'state'])))?.state === 'CLOSED';
 }
 
-function apply(c, e, v, work, fallback = false) {
+function apply(c, e, v, work, fallback = false, retainedInput = undefined) {
   directory(c.queue, { create: true });
   const path = jobPath(c);
-  return locked(`${path}.lock`, () => applyLocked(c, e, v, work, fallback, path));
+  return locked(`${path}.lock`, () => applyLocked(c, e, v, work, fallback, path, retainedInput));
 }
 
-function applyLocked(c, e, v, work, fallback, path) {
+function applyLocked(c, e, v, work, fallback, path, retainedInput) {
   const previous = readJson(path);
   if (previous?.done) return;
   const cause = previous?.cause ?? causeIdentity(c, e, v ?? previous?.verdict);
@@ -1116,7 +1179,7 @@ function applyLocked(c, e, v, work, fallback, path) {
     const pending = readJson(path);
     if (pending?.done) return;
     if (pending?.cause) {
-      if (fallback && ['fix_pr', 'rereview_retained'].includes(pending.action)) {
+      if (fallback && ['fix_pr', 'rereview_retained'].includes(pending.action) && pending.retainedPassSummary === undefined) {
         const { record, save } = causeState(c, pending.cause);
         const attempt = record.attempts.find(a => a.incident === incidentKey(c));
         if (pending.action === 'fix_pr' && (pending.fixPr || attempt?.fixPr)) return;
@@ -1132,6 +1195,7 @@ function applyLocked(c, e, v, work, fallback, path) {
       return processJob(c, pending);
     }
     const { record, save } = causeState(c, cause);
+    if (retainedInput) approvedRetained(c, work, retainedInput);
     let planned = decision(c, e, v, cause, work);
     if (planned.route === 'noop') return;
     if (fallback && !['escalate_t3', 'requeue'].includes(planned.route)) {
@@ -1158,7 +1222,8 @@ function applyLocked(c, e, v, work, fallback, path) {
       historyCount: e.history?.length, siblingCount: Object.keys(e.siblings ?? {}).length,
       excerpts: e.excerpts, recurrence: e.recurrence, attempts: record.attempts.length - 1,
       missingIncident: e.missingIncident, incidentGaps: e.incidentGaps };
-    const job = { action, reason: planned.reason, evidence, verdict: v, cause, work,
+    const job = { action, reason: planned.reason, evidence, verdict: v, cause, work, retainedInput,
+      reviewerModel: action === 'rereview_retained' ? e.retainedReview?.reviewer : undefined,
       lane: c.config.name, dag: c.dag, runId: c.runId, issue: c.issue, kind: c.kind };
     writeJson(path, job);
     return processJob(c, job);
@@ -1297,7 +1362,7 @@ export function rca(args) {
   const { values, positionals: [cmd, ...extra] } = options(args, {
     work: { type: 'string' }, repo: { type: 'string' }, lane: { type: 'string' }, dag: { type: 'string' },
     'run-id': { type: 'string' }, issue: { type: 'string' }, kind: { type: 'string' }, stage: { type: 'string' },
-    detail: { type: 'string' }, releasable: { type: 'boolean' },
+    detail: { type: 'string' }, releasable: { type: 'boolean' }, 'route-review': { type: 'boolean' },
   }, true);
   requireThat(!extra.length && ['enqueue', 'reconcile', 'checkout', 'collect', 'plan', 'requeue', 'file-issue', 'issue-hygiene',
     'enroll-credential', 'escalate-t3', 'fix-pr', 'verify', 'rereview-retained', 'fallback'].includes(cmd), 'rca COMMAND [--work DIR]');
@@ -1309,10 +1374,11 @@ export function rca(args) {
   const evidence = join(work, 'evidence.json');
   const plan = join(work, 'plan.json');
   if (cmd === 'checkout') return emit(checkout(work, readEvidence(evidence), values.repo));
+  const routed = values['route-review'] ? { analyst_model: '' } : {};
   const { LANE: lane, DAG: dag, RUN_ID: runId, ISSUE: issue = '', KIND: kind } = process.env;
   if (![lane, dag, runId, issue, kind].some(Boolean)) {
-    if (cmd === 'collect') return emit({ analyze: 'no', missing: 'no', work, bin: kitBin });
-    if (cmd === 'plan') return emit({ route: 'noop' });
+    if (cmd === 'collect') return emit({ analyze: 'no', missing: 'no', work, bin: kitBin, ...routed });
+    if (cmd === 'plan') return emit({ route: 'noop', reviewer_model: values['route-review'] ? '' : undefined });
     if (cmd === 'fallback') return;
   }
   const valid = (!lane || id(lane)) && id(dag) && id(runId) && (!issue || positive.test(issue)) && kinds.includes(kind);
@@ -1341,10 +1407,14 @@ export function rca(args) {
       console.error(reason);
     }
     e.analyze = e.issue?.state !== 'CLOSED' && !pending?.verdict && !e.gateUnavailable;
+    if (values['route-review'] && c.experiment && e.analyze) {
+      e.retainedReview = retainedReviewRoutes(c);
+      routed.analyst_model = e.retainedReview.analyst ?? '';
+    }
     writeEvidence(evidence, e);
     withQueue(c.queue, () => saveHistory(c, { stage: e.stage, logFiles: e.logFiles,
       missingIncident: e.missingIncident, incidentGaps: e.incidentGaps, gateUnavailable: e.gateUnavailable, collectedAt: new Date().toISOString() }));
-    return emit({ analyze: e.analyze ? 'yes' : 'no', missing: e.missingIncident.length ? 'yes' : 'no', work, bin: kitBin });
+    return emit({ analyze: e.analyze ? 'yes' : 'no', missing: e.missingIncident.length ? 'yes' : 'no', work, bin: kitBin, ...routed });
   }
   const e = maybe(() => readEvidence(evidence));
   const saved = maybe(() => readJson(plan));
@@ -1360,6 +1430,7 @@ export function rca(args) {
   }
   requireThat(e?.identity === identity, 'RCA evidence is missing or belongs to another event');
   if (cmd === 'plan') {
+    const emitRoute = (route, model = undefined) => emit({ route, reviewer_model: model ?? (values['route-review'] ? '' : undefined) });
     const pending = maybe(() => readJson(jobPath(c)));
     let verdict = pending?.verdict;
     if (verdict == null && e.analyze !== false) {
@@ -1371,7 +1442,7 @@ export function rca(args) {
     requireThat(pending || e.gateUnavailable || e.issue?.state === 'CLOSED' || checkedAttempt(e, verdict),
       'Missing or invalid checked RCA attempt', EXIT.malformed);
     const noGate = reason => ({ route: 'noop', reason, gateUnavailable: reason });
-    const { retainedInput, ...result } = { identity, verdict, retainedInput: undefined,
+    const result = { identity, verdict, retainedInput: undefined,
       ...(e.gateUnavailable ? noGate(e.gateUnavailable) : pending?.done ? { route: 'noop' } :
       pending ? { route: pending.action === 'enroll_credential' ? 'requeue' : pending.action, reason: pending.reason } : decision(c, e, verdict, cause, work)) };
     if (result.route === 'fix_pr') {
@@ -1386,13 +1457,13 @@ export function rca(args) {
           console.error(reason);
           if (c.config.laneFile && c.issue) {
             writeJson(plan, { ...result, ...noGate(reason) });
-            return emit({ route: 'noop' });
+            return emitRoute('noop');
           }
           e.fixGateUnavailable = reason;
           writeEvidence(evidence, e);
           const reviewed = decision(c, e, verdict, cause, work);
           writeJson(plan, { ...result, ...reviewed });
-          return emit({ route: reviewed.route });
+          return emitRoute(reviewed.route);
         }
         const branch = git(fix.path, ['branch', '--show-current']);
         requireThat(head !== fix.baseCommit && id(branch) && branch.startsWith('rca-'), 'Expected a committed fix on an RCA branch');
@@ -1402,12 +1473,17 @@ export function rca(args) {
       const diff = git(fix.path, ['diff', '--no-ext-diff', fix.baseCommit, head, '--']);
       writeFileSync(join(work, 'qa-input.txt'), `Commit: ${head}\nGate evidence: gate-result.json and gate.log\n\n${diff}\n`);
     }
-    writeJson(plan, result);
+    let reviewerModel;
     if (result.route === 'rereview_retained') {
-      const { path, digest, outcome } = retainedInput ?? retainedReport(c, work);
+      result.retainedInput ??= pending?.retainedInput ?? readJson(join(work, 'retained-input.json'));
+      requireThat(result.retainedInput, 'Missing planned retained review evidence');
+      const { path, digest, outcome } = result.retainedInput;
       writeJson(join(work, 'retained-input.json'), { path, digest, outcome });
+      reviewerModel = e.retainedReview?.reviewer ?? pending?.reviewerModel;
+      requireThat(!values['route-review'] || reviewerModel, 'Missing independent retained reviewer route', EXIT.unavailable);
     }
-    return emit({ route: result.route });
+    writeJson(plan, { ...result, reviewerModel });
+    return emitRoute(result.route, reviewerModel);
   }
   const action = cmd === 'verify' ? 'fix_pr' : cmd.replaceAll('-', '_');
   requireThat(saved?.identity === identity && saved.route === action, 'RCA action does not match the plan');
@@ -1416,5 +1492,7 @@ export function rca(args) {
     const { cause } = readJson(path);
     return void withCause(c, cause, () => processJob(c, readJson(path), { phase: 'verify' }));
   }
-  return void apply(c, e, saved.verdict, work);
+  const input = action === 'rereview_retained' ? saved.retainedInput ?? readJson(join(work, 'retained-input.json')) : undefined;
+  requireThat(action !== 'rereview_retained' || input, 'Missing planned retained review evidence');
+  return void apply(c, e, saved.verdict, work, false, input);
 }

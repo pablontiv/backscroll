@@ -20,6 +20,9 @@ shift
 [[ "$1" == -p && "$3" == --session-dir ]]
 [[ "$2" == $'prompt with spaces\nand a newline' && "$4" == "$SESSION_DIR" ]]
 printf '%s\n' 'host Pi invoked'
+if [[ ${PI_FIXTURE_CUT:-false} == true ]]; then
+  echo 'bash-idle-watchdog: Bash call fixture had 15 min without output updates. Aborting the current Pi operation.' >&2
+fi
 exit "${PI_FIXTURE_STATUS:-0}"
 MOCK
 chmod +x "$scratch/pi"
@@ -37,5 +40,10 @@ args=(-p $'prompt with spaces\nand a newline' --session-dir "$SESSION_DIR")
 rc=0
 SANDBOX_MODE=none PI_FIXTURE_STATUS=42 pi "${args[@]}" >/dev/null || rc=$?
 [[ "$rc" == 42 ]]
+
+rc=0
+SANDBOX_MODE=none PI_FIXTURE_CUT=true PI_FIXTURE_STATUS=1 pi "${args[@]}" > /dev/null 2>"$scratch/cut.log" || rc=$?
+[[ "$rc" == 70 ]]
+grep -Fq 'bash-idle-watchdog:' "$scratch/cut.log"
 
 printf 'Pi shim checks passed\n'

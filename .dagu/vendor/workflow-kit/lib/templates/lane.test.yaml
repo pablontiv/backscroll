@@ -1,0 +1,232 @@
+default_mock: {}
+
+cases:
+  - name: no eligible issue skips delivery and the exit handler has nothing to clean
+    mocks:
+      select_issue:
+        outputs: {number: 0}
+    expect:
+      status: succeeded
+      steps:
+        prune_state:
+          status: succeeded
+          called_with:
+            run: {contains: 'cli.mjs" delivery prune'}
+        reserve: skipped
+        freeze_dagu: skipped
+        prepare_worktree: skipped
+        implement: skipped
+        escalate: skipped
+        land: skipped
+        handler_on.exit: succeeded
+
+  - name: one attempt merges the PR before land closes the issue and redispatches
+    mocks: &delivery_mocks
+      select_issue:
+        outputs: {number: 16}
+      reserve:
+        outputs: {path: /tmp, sessions: /tmp/__LANE__-test/sessions}
+      implement:
+        outputs: &pass {outcome: pass, commit: squash-sha}
+    expect:
+      status: succeeded
+      steps:
+        freeze_dagu:
+          status: succeeded
+          called_with:
+            env: {REPO_ROOT: __REPO_ROOT__}
+            run: {contains: 'cli.mjs" freeze'}
+        prepare_worktree:
+          called_with:
+            run: {contains: 'cli.mjs" delivery prepare'}
+        implement:
+          status: succeeded
+          called_with:
+            with: {dag: __LANE__-attempt, params: {WORKTREE: /tmp, SESSIONS: /tmp/__LANE__-test/sessions, MAX_ATTEMPTS: "3"}}
+        escalate: skipped
+        land:
+          status: succeeded
+          called_with:
+            env: {LANDED_COMMIT: squash-sha}
+            run: {contains: 'cli.mjs" delivery close'}
+        handler_on.success:
+          called_with:
+            with: {dag: dispatch, params: {TRIGGER_DAG: __LANE__}}
+        handler_on.exit:
+          called_with:
+            run: {contains: 'root-handler.sh" cleanup'}
+
+  - name: base movement can repeat validation beyond the implementation budget
+    params: {MAX_ATTEMPTS: "1"}
+    mocks:
+      <<: *delivery_mocks
+      implement:
+        results:
+          - &revalidate
+            stdout: '{"status":"succeeded","outputValues":{"outcome":"retry"}}'
+            outputs: {outcome: retry}
+          - *revalidate
+          - stdout: '{"status":"succeeded","outputValues":{"outcome":"pass","commit":"squash-sha"}}'
+            outputs: *pass
+    expect:
+      status: succeeded
+      steps:
+        implement: {status: succeeded, attempts: 3}
+        escalate: skipped
+        land: succeeded
+
+  - name: three watchdog rejections exhaust delivery without landing
+    mocks:
+      <<: *delivery_mocks
+      implement:
+        results:
+          - &watchdog_rejection
+            stdout: '{"status":"succeeded","outputValues":{"outcome":"retry"}}'
+            outputs: {outcome: retry}
+          - *watchdog_rejection
+          - stdout: '{"status":"succeeded","outputValues":{"outcome":"exhausted"}}'
+            outputs: {outcome: exhausted}
+    expect:
+      status: succeeded
+      steps:
+        implement: {status: succeeded, attempts: 3}
+        escalate: succeeded
+        land: skipped
+        handler_on.success: succeeded
+
+  - name: exhausted corrections invoke delivery escalation before redispatch
+    mocks:
+      <<: *delivery_mocks
+      implement:
+        outputs: {outcome: exhausted}
+    expect:
+      status: succeeded
+      steps:
+        escalate:
+          status: succeeded
+          called_with:
+            run: {contains: 'cli.mjs" delivery escalate'}
+        land: skipped
+        handler_on.success: succeeded
+        handler_on.exit: succeeded
+
+  - name: continuous base movement fails the run at the repeat limit
+    mocks:
+      <<: *delivery_mocks
+      implement:
+        results:
+          - *revalidate
+          - *revalidate
+          - *revalidate
+          - *revalidate
+          - stdout: '{"status":"succeeded","outputValues":{"outcome":"pass","commit":"squash-sha"}}'
+            outputs: *pass
+      attempt_repeat_limit: {exit_code: 75}
+    expect:
+      status: failed
+      steps:
+        implement: {status: succeeded, attempts: 4}
+        attempt_repeat_limit:
+          status: failed
+          called_with:
+            run: {contains: 'exit 75'}
+        escalate: aborted
+        land: aborted
+        handler_on.failure:
+          status: succeeded
+          called_with:
+            with: {dag: __LANE__-report-failure}
+        handler_on.exit: succeeded
+
+  - name: a task block stops correction and escalates without landing
+    mocks:
+      <<: *delivery_mocks
+      implement:
+        results:
+          - stdout: '{"status":"succeeded","outputValues":{"outcome":"blocked"}}'
+            outputs: {outcome: blocked}
+    expect:
+      status: succeeded
+      steps:
+        implement: {status: succeeded, attempts: 1}
+        escalate: succeeded
+        land: skipped
+        handler_on.success: succeeded
+
+  - name: checkout preparation failure prevents implementation
+    mocks:
+      <<: *delivery_mocks
+      prepare_worktree:
+        results:
+          - exit_code: 69
+    expect:
+      status: failed
+      steps:
+        prepare_worktree: failed
+        implement: aborted
+        handler_on.failure: succeeded
+        handler_on.exit: succeeded
+
+  - name: infrastructure failure stops delivery without reopening correction or closing the issue
+    mocks:
+      <<: *delivery_mocks
+      implement:
+        results:
+          - exit_code: 69
+    expect:
+      status: failed
+      steps:
+        implement: {status: failed, attempts: 1}
+        escalate: aborted
+        land: aborted
+        handler_on.failure: succeeded
+        handler_on.exit: succeeded
+
+  - name: checkout or preflight failure cleans up before an attempt starts
+    mocks:
+      <<: *delivery_mocks
+      prepare_worktree:
+        results:
+          - exit_code: 1
+    expect:
+      status: failed
+      steps:
+        freeze_dagu: succeeded
+        implement: aborted
+        escalate: aborted
+        handler_on.failure: succeeded
+        handler_on.exit:
+          called_with:
+            run: {contains: 'root-handler.sh" cleanup'}
+
+  - name: snapshot failure stops the attempt and cleans up the worktree
+    mocks:
+      <<: *delivery_mocks
+      freeze_dagu:
+        results:
+          - exit_code: 1
+    expect:
+      status: failed
+      steps:
+        freeze_dagu: failed
+        prepare_worktree: aborted
+        implement: aborted
+        handler_on.failure: succeeded
+        handler_on.exit: succeeded
+
+  - name: infrastructure crash after a correction does not repeat a stale result
+    mocks:
+      <<: *delivery_mocks
+      implement:
+        results:
+          - stdout: '{"status":"succeeded","outputValues":{"outcome":"retry"}}'
+            outputs: {outcome: retry}
+          - exit_code: 1
+    expect:
+      status: failed
+      steps:
+        implement: {status: failed, attempts: 2}
+        escalate: aborted
+        land: aborted
+        handler_on.failure: succeeded
+        handler_on.exit: succeeded

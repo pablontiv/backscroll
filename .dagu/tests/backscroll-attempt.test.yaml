@@ -1,6 +1,7 @@
 default_mock: {}
 cases:
   - name: initial experiment succeeds and QA approves the staged evidence
+    params: &paths {DAGU_DIR: /tmp/backscroll-attempt-test/dagu}
     mocks: &pass
       begin: {outputs: {implement: "true", validate: "true", impl_model: impl-fixture, qa_model: qa-fixture}}
       verify_implementation: {outputs: {validate: "true"}}
@@ -18,20 +19,27 @@ cases:
           status: succeeded
           called_with:
             env: {SANDBOX_MODE: none}
-            with: {model: impl-fixture}
+            with:
+              model: impl-fixture
+              extension: &watchdog /tmp/backscroll-attempt-test/dagu/vendor/workflow-kit/lib/bash-idle-watchdog.ts
+        verify_implementation:
+          called_with:
+            env: {IMPL_EXIT_CODE: '0'}
         experiment_author:
           status: succeeded
           called_with:
             env: {SANDBOX_MODE: none}
-            with: {model: qa-fixture}
+            with: {model: qa-fixture, extension: *watchdog}
         experiment_repair: skipped
         qa:
           status: succeeded
           called_with:
             env: {SANDBOX_MODE: none}
+            with: {extension: *watchdog}
         deliver: succeeded
 
   - name: experiment failure gets one repair on the same attempt
+    params: *paths
     mocks:
       <<: *pass
       run_experiment: {outputs: {passed: "false", repair: "true"}}
@@ -44,7 +52,7 @@ cases:
           attempts: 1
           called_with:
             env: {SANDBOX_MODE: none}
-            with: {model: qa-fixture}
+            with: {model: qa-fixture, extension: *watchdog}
         run_experiment_retry: {status: succeeded, attempts: 1}
         qa: succeeded
         deliver: succeeded
@@ -75,6 +83,28 @@ cases:
         experiment_repair: succeeded
         run_experiment_retry: failed
         qa: aborted
+        finish: aborted
+
+  - name: implementation provider exit remains infrastructure
+    mocks:
+      <<: *pass
+      implement: {exit_code: 69}
+    expect:
+      status: failed
+      steps:
+        implement: failed
+        verify_implementation: aborted
+        finish: aborted
+
+  - name: QA watchdog cut remains infrastructure
+    mocks:
+      <<: *pass
+      qa: {exit_code: 70}
+    expect:
+      status: failed
+      steps:
+        qa: failed
+        verify_qa: aborted
         finish: aborted
 
   - name: base revalidation skips implementation and rechecks the candidate

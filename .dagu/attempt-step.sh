@@ -2,8 +2,12 @@
 # Dagu consumes JSON outputs for normal candidate outcomes. Only infrastructure
 # failures fail the step; base_moved and rejection are finalized by attempt finish.
 set -euo pipefail
+args=("$@")
+if [[ $1 == verify-impl ]]; then
+  args+=(--impl-exit-code "$IMPL_EXIT_CODE")
+fi
 rc=0
-node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" attempt "$@" \
+node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" attempt "${args[@]}" \
   --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR" --run-id "$RUN_ID" \
   --attempt-id "$ATTEMPT_ID" --max-attempts "$MAX_ATTEMPTS" || rc=$?
 

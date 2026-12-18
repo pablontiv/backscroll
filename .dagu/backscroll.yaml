@@ -182,7 +182,7 @@ steps:
       qa_model: {from: stdout, decode: json, select: .qa_model}
 
   - id: implement
-    continue_on: {skipped: true}
+    continue_on: {skipped: true, exit_code: [70], mark_success: true}
     depends: [begin]
     preconditions:
       - condition: ${begin.output.implement}
@@ -200,6 +200,7 @@ steps:
       thinking: medium
       append_system_prompt: ${params.SESSIONS}/implement/role.md
       session_dir: ${params.SESSIONS}/implement
+      extension: ${params.DAGU_DIR}/vendor/workflow-kit/lib/bash-idle-watchdog.ts
       no_session: false
     stdout: {artifact: impl.log}
 
@@ -211,6 +212,7 @@ steps:
         expected: "true"
     env:
       - IMPL_STDOUT: ${context.paths.artifacts_dir}/impl.log
+      - IMPL_EXIT_CODE: ${implement.exit_code}
     run: bash "$DAGU_DIR/attempt-step.sh" verify-impl --artifact "$IMPL_STDOUT"
     output:
       validate: {from: stdout, decode: json, select: .validate}
@@ -271,6 +273,7 @@ steps:
       thinking: medium
       append_system_prompt: ${params.SESSIONS}/experiment_author/role.md
       session_dir: ${params.SESSIONS}/experiment_author
+      extension: ${params.DAGU_DIR}/vendor/workflow-kit/lib/bash-idle-watchdog.ts
       no_session: false
     stdout: {artifact: experiment-author.log}
 
@@ -317,6 +320,7 @@ steps:
       thinking: medium
       append_system_prompt: ${params.SESSIONS}/experiment_author/role.md
       session_dir: ${params.SESSIONS}/experiment_author
+      extension: ${params.DAGU_DIR}/vendor/workflow-kit/lib/bash-idle-watchdog.ts
       no_session: false
     stdout: {artifact: experiment-repair.log}
 
@@ -361,6 +365,7 @@ steps:
       tools: read,grep,find,ls,bash
       append_system_prompt: ${params.SESSIONS}/qa/role.md
       session_dir: ${params.SESSIONS}/qa
+      extension: ${params.DAGU_DIR}/vendor/workflow-kit/lib/bash-idle-watchdog.ts
       no_session: false
     stdout: {artifact: qa.log}
 

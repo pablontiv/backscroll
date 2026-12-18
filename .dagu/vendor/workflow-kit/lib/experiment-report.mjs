@@ -31,7 +31,7 @@ export function reportLimit(value) {
   return Number(value);
 }
 
-export function readReport(path, limit = REPORT_LIMIT) {
+export function readReport(path, limit = REPORT_LIMIT, { preserveBytes = false } = {}) {
   // The host owns the staging parent; do not follow or block on runner files.
   let report;
   try {
@@ -59,7 +59,7 @@ export function readReport(path, limit = REPORT_LIMIT) {
   if (!/^VERDICT: (PASS|FAIL|INCONCLUSIVE)\nSummary: \S[^\n]{0,239}\n\n\S/u.test(report)) {
     reject('expected a verdict, one-line summary, blank line, and evidence');
   }
-  return report.replace(/\n*$/, '\n');
+  return preserveBytes ? report : report.replace(/\n*$/, '\n');
 }
 
 export function validateReport(path, limit = REPORT_LIMIT) {

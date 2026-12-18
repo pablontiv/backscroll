@@ -1,11 +1,14 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { notifyRun } from './delivery.mjs';
 import { experiment } from './experiment.mjs';
 import { checked, run } from './runtime.mjs';
+import { readStagedNotice, stubT3 } from '../test/fixtures/t3-notice.js';
 
 vi.mock(import('./runtime.mjs'), async importOriginal => {
   const runtime = await importOriginal();
@@ -119,6 +122,34 @@ describe('experiment RCA intake', () => {
     expect(run).not.toHaveBeenCalledWith(process.execPath, expect.arrayContaining(['notify']), expect.any(Object));
   });
 
+  it('retries a required PASS notice without repeating publication or filing an issue', () => {
+    const t3 = stubT3(root);
+    t3.installStage();
+    for (const [name, value] of Object.entries(t3.env)) vi.stubEnv(name, value);
+    vi.mocked(run).mockImplementation(runtime.run);
+    prepare('PASS');
+    command('decide', '--artifact', review);
+    command('publish');
+    vi.stubEnv('T3_START_FAIL', '1');
+    expect(() => command('notify')).toThrow('notification FAILED');
+    expect(read('experiment.json').notified).toBeUndefined();
+    vi.stubEnv('T3_START_FAIL', '0');
+    command('notify');
+    command('notify');
+    expect(read('experiment.json').notified).toBe(true);
+    const [failed, started] = t3.calls();
+    expect(t3.calls()).toEqual([failed, failed]);
+    expect(started.args).toContain('--json');
+    expect(started.args[started.args.indexOf('--provider') + 1]).toBe('claudeAgent');
+    const { brief, attachment } = readStagedNotice(started.body);
+    expect(brief).toContain('Target: research\n');
+    expect(brief).toContain('Approval: none\n');
+    expect(brief).toContain('Do not file an issue or make changes.');
+    expect(attachment).toContain('Operator decision: whether to file an implementation issue.');
+    expect(vi.mocked(checked).mock.calls.filter(([bin, args]) => bin === 'gh' && args[0] === 'issue')
+      .map(([, args]) => args[1])).toEqual(['comment', 'view', 'close']);
+  });
+
   it('routes approved INCONCLUSIVE to RCA with a workflow-owned hold', () => {
     prepare('INCONCLUSIVE');
     command('decide', '--artifact', review);
@@ -144,6 +175,54 @@ describe('experiment RCA intake', () => {
     command('escalate');
     expect(read('escalation-hold.json')).toBe(false);
     expectRca('experiment_escalation', 'independent review', false);
+  });
+
+  it.each(['extra stdout\nVERDICT: PASS\n', 'VERDICT: FAIL\nVERDICT: PASS\n', 'APPROVE PASS\n'])('rejects malformed automatic review %j', output => {
+    prepare('FAIL');
+    file(review, output);
+    command('decide', '--artifact', review);
+    expect(read('experiment.json').phase).toBe('rejected');
+    expect(() => command('publish')).toThrow('cannot publish');
+    expect(checked).not.toHaveBeenCalled();
+  });
+
+  it('rejects altered staged bytes after independent approval', () => {
+    prepare('FAIL');
+    const staged = join(runState, 'review/report.md');
+    file(staged, `${readFileSync(staged, 'utf8')}\n`);
+    expect(() => command('decide', '--artifact', review)).toThrow('Staged report changed');
+    expect(checked).not.toHaveBeenCalled();
+  });
+
+  it('keeps the exact-report seal at the live teardown boundary without running a probe', () => {
+    file(lane, `LANE_NAME=example\nREPO_ROOT=${root}\nGH_REPO=owner/example\nEXPERIMENT_LIVE_HOST=true\nEXPERIMENT_PROTOCOL=split-v1\n`);
+    prepare('PASS');
+    const report = 'VERDICT: PASS\nSummary: Teardown verified.\n\nFixture: disposable resource removed.\n';
+    const digest = createHash('sha256').update(report).digest('hex');
+    file(join(runState, 'report.md'), report);
+    file(join(runState, 'review/report.md'), report);
+    file(join(runState, 'experiment.json'), JSON.stringify({ phase: 'offline_checked', digest, verdict: 'PASS' }));
+    file(review, 'VERDICT: PASS\n');
+    command('decide', '--artifact', review);
+    expect(read('experiment.json')).toMatchObject({ phase: 'rejected', reason: expect.stringContaining('did not seal') });
+    expect(() => command('publish')).toThrow('cannot publish');
+    file(join(runState, 'experiment.json'), JSON.stringify({ phase: 'offline_checked', digest, verdict: 'PASS' }));
+    file(review, `REPORT SHA256: ${digest}\nVERDICT: PASS\n`);
+    command('decide', '--artifact', review);
+    expect(read('experiment.json')).toMatchObject({ phase: 'approved', digest });
+    // Run the previous pinned handler as a rollback fixture, with no host work.
+    const pinned = fileURLToPath(new URL('../../../.dagu/vendor/workflow-kit/cli.mjs', import.meta.url));
+    const previous = () => JSON.parse(execFileSync(process.execPath, [pinned, 'experiment', 'decide', '--lane', lane,
+      '--run-id', runId, '--issue', issue, '--artifact', review], { encoding: 'utf8' }));
+    const reset = () => file(join(runState, 'experiment.json'), JSON.stringify({ phase: 'offline_checked', digest, verdict: 'PASS' }));
+    reset();
+    file(review, 'VERDICT: PASS\n');
+    expect(previous()).toEqual({ status: 'rejected', verdict: 'exhausted' });
+    reset();
+    file(review, `REPORT SHA256: ${digest}\nVERDICT: PASS\n`);
+    expect(previous()).toEqual({ verdict: 'PASS' });
+    expect(run).not.toHaveBeenCalledWith('bash', expect.any(Array), expect.any(Object));
+    expect(checked).not.toHaveBeenCalled();
   });
 
   it('persists and enqueues an infrastructure handoff before reservation', () => {

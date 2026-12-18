@@ -134,7 +134,7 @@ function promote(stage, dest, existing, files, lane, nextEnv, laneMode) {
   catch (error) { console.warn(`workflow-kit: installed successfully; staging cleanup pending: ${error.message}`); }
 }
 
-export function vendor(args) {
+export function runVendor(args) {
   const { values, positionals } = options(args, { target: { type: 'string' }, state: { type: 'string' },
     source: { type: 'string' }, publication: { type: 'string' }, 'lane-repo': { type: 'string' } }, true);
   const [command] = positionals;
@@ -156,7 +156,7 @@ export function vendor(args) {
   const lane = join(dagu, 'lane.env');
   const source = values.source ?? upstream;
   const sourceRepo = /^[a-z][a-z\d+.-]*:\/\//i.test(source) || /^[^/]+@[^/]+:/.test(source) ? source : resolve(source);
-  const result = locked(dagu, () => {
+  return locked(dagu, () => {
     directory(dirname(dest), { missing: true });
     if (lstat(stage)) {
       requireThat(command !== 'check', 'Interrupted vendor operation; resume install or update', EXIT.unavailable);
@@ -178,5 +178,8 @@ export function vendor(args) {
     promote(stage, dest, existing, files, lane, nextEnv, laneStat.mode & 0o777);
     return { status: existing ? 'updated' : 'installed', version };
   }, true);
-  console.log(JSON.stringify(result));
+}
+
+export function vendor(args) {
+  console.log(JSON.stringify(runVendor(args)));
 }
