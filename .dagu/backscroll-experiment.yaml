@@ -156,6 +156,8 @@ steps:
     run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" experiment publish --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
 
   - id: notify_pass
+    # The kit records a per-run receipt for this decision-only Research notice.
+    # Publishing the report does not authorize Research to file an issue.
     depends: [publish_verdict]
     preconditions:
       - condition: ${decide.output.verdict}

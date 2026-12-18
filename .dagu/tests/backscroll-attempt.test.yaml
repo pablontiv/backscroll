@@ -29,13 +29,13 @@ cases:
           status: succeeded
           called_with:
             env: {SANDBOX_MODE: none}
-            with: {model: qa-fixture, extension: *watchdog}
+            with: {model: impl-fixture, extension: *watchdog}
         experiment_repair: skipped
         qa:
           status: succeeded
           called_with:
             env: {SANDBOX_MODE: none}
-            with: {extension: *watchdog}
+            with: {model: qa-fixture, extension: *watchdog}
         deliver: succeeded
 
   - name: experiment failure gets one repair on the same attempt
@@ -52,7 +52,7 @@ cases:
           attempts: 1
           called_with:
             env: {SANDBOX_MODE: none}
-            with: {model: qa-fixture, extension: *watchdog}
+            with: {model: impl-fixture, extension: *watchdog}
         run_experiment_retry: {status: succeeded, attempts: 1}
         qa: succeeded
         deliver: succeeded
@@ -60,13 +60,13 @@ cases:
   - name: confirmed experiment failure skips QA and finishes with a retry
     mocks:
       <<: *pass
-      run_experiment: {outputs: {passed: "false", repair: "true"}}
+      run_experiment: {outputs: {passed: "false", repair: "false"}}
       run_experiment_retry: {outputs: {passed: "false"}}
       finish: {outputs: {outcome: retry, commit: ""}}
     expect:
       status: succeeded
       steps:
-        experiment_repair: succeeded
+        experiment_repair: skipped
         qa: skipped
         verify_qa: skipped
         deliver: skipped
@@ -123,6 +123,21 @@ cases:
         run_experiment: succeeded
         qa: succeeded
         deliver: succeeded
+
+  - name: ambiguous criteria hold before implementation or QA
+    mocks:
+      <<: *pass
+      begin: {outputs: {implement: "false", validate: "false", impl_model: '', qa_model: ''}}
+      finish: {outputs: {outcome: blocked, commit: ''}}
+    expect:
+      status: succeeded
+      steps:
+        implement: skipped
+        verify_implementation: skipped
+        experiment_author: skipped
+        qa: skipped
+        deliver: skipped
+        finish: succeeded
 
   - name: implementation block stops validation before inspecting the diff
     mocks:

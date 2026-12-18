@@ -8,7 +8,6 @@ artifacts: {enabled: true}
 params:
   - ISSUE: ""
   - MAX_ATTEMPTS: "3"
-  - EXPERIMENT_IDLE_SECONDS: "120"
 
 env:
   - REPO_ROOT: /home/shared/harness/backscroll
@@ -81,7 +80,6 @@ steps:
         SESSIONS: ${reserve.output.sessions}
         ROOT_ARTIFACTS: ${context.paths.artifacts_dir}
         MAX_ATTEMPTS: ${params.MAX_ATTEMPTS}
-        EXPERIMENT_IDLE_SECONDS: ${params.EXPERIMENT_IDLE_SECONDS}
         PATH: ${env.PATH}
     repeat_policy:
       repeat: while
@@ -166,7 +164,6 @@ params:
   - SESSIONS: ""
   - ROOT_ARTIFACTS: ""
   - MAX_ATTEMPTS: "3"
-  - EXPERIMENT_IDLE_SECONDS: "120"
   - PATH: ""
 
 env:
@@ -265,11 +262,10 @@ steps:
     with:
       prompt: |
         Read issue.json, diff.md, and gate.log in ${params.SESSIONS}/experiment_author/.
-        Write ${params.SESSIONS}/experiment_author/experiment.sh to exercise the
-        candidate against the issue's acceptance criteria. Do not run it here.
-        If prior-experiment.sh or prior-experiment.log is present in that directory,
-        review the available evidence and prefer updating the prior script when available.
-      model: ${begin.output.qa_model}
+        Write experiment.sh (assertions) and fixture.sh (setup) in that directory.
+        The staged candidate binary is ${params.SESSIONS}/qa/backscroll.
+        Use it read-only. Do not execute the probe here.
+      model: ${begin.output.impl_model}
       thinking: medium
       append_system_prompt: ${params.SESSIONS}/experiment_author/role.md
       session_dir: ${params.SESSIONS}/experiment_author
@@ -308,15 +304,10 @@ steps:
       - SANDBOX_MODE: none
     with:
       prompt: |
-        Read ${params.SESSIONS}/experiment_author/experiment.log and inspect
-        ${params.SESSIONS}/experiment_author/experiment.sh. Fix script errors
-        in place for one retry within this implementation attempt. Check for
-        syntax errors, hardcoded #!/bin/bash, broken mocks or fixtures, and
-        incorrect CLI argument assumptions. If the failure confirms
-        a candidate defect, leave experiment.sh unchanged and write
-        a brief explanation to ${params.SESSIONS}/experiment_author/rejection.txt.
-        Do not run the script here or edit the candidate.
-      model: ${begin.output.qa_model}
+        Read experiment.log, issue.json, experiment.sh, and fixture.sh in
+        ${params.SESSIONS}/experiment_author/. Repair only fixture.sh, addressing
+        the recorded setup failure. Do not edit or run the assertion or edit the candidate.
+      model: ${begin.output.impl_model}
       thinking: medium
       append_system_prompt: ${params.SESSIONS}/experiment_author/role.md
       session_dir: ${params.SESSIONS}/experiment_author
@@ -356,8 +347,8 @@ steps:
       prompt: |
         Review the issue, gate results, and diff in ${params.SESSIONS}/qa/issue.json,
         ${params.SESSIONS}/qa/gate.log, and ${params.SESSIONS}/qa/diff.md.
-        If staged, audit the exact ${params.SESSIONS}/qa/experiment.sh and
-        ${params.SESSIONS}/qa/experiment.log.
+        Audit experiment-evidence.json, the original and any repaired script pairs,
+        and their logs in ${params.SESSIONS}/qa/ against the original criteria.
         Run the staged ${params.SESSIONS}/qa/backscroll with isolated synthetic fixtures.
         Report BINARY EVIDENCE and independently review the candidate against origin/main.
       model: ${begin.output.qa_model}

@@ -9,7 +9,7 @@ repo="$scratch/repo"
 state="$scratch/state"
 lane="$scratch/lane"
 mkdir -p "$HOME" "$TMPDIR" "$lane" "$scratch/bin"
-cp -a -- "$source_lane"/{hooks,roles,attempt-step.sh} "$lane/"
+cp -a -- "$source_lane"/{hooks,roles,attempt-step.sh,root-handler.sh,t3-env.sh} "$lane/"
 ln -s -- "$source_lane/vendor" "$lane/vendor"
 cat >"$lane/lane.env" <<LANE
 LANE_NAME=backscroll
@@ -42,11 +42,25 @@ cat >"$scratch/bin/gh" <<'GH'
 set -eu
 case "$1 $2" in
   'api graphql')
-    printf '%s\n' '[{"data":{"repository":{"nameWithOwner":"pablontiv/backscroll","issues":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":"end"},"nodes":[{"id":"issue","number":16,"state":"OPEN","issueDependenciesSummary":{"blockedBy":0},"labels":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}},"issueFieldValues":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}]}}}}]'
+    printf '%s\n' '[{"data":{"repository":{"nameWithOwner":"pablontiv/backscroll","issues":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":"end"},"nodes":[{"id":"issue","number":16,"state":"OPEN","issueDependenciesSummary":{"blockedBy":0},"labels":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}},"issueFieldValues":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}]}}}}]' |
+      jq -c --arg experiment "${FIXTURE_EXPERIMENT:-}" 'if $experiment == "true" then
+        .[0].data.repository.issues.nodes[0].labels |= (.totalCount = 1 | .pageInfo.endCursor = "label-end" | .nodes = [{name:"experiment"}]) else . end'
     ;;
   'issue view')
-    printf '%s\n' '{"number":16,"title":"Fixture","body":"","state":"OPEN","url":"https://github.com/pablontiv/backscroll/issues/16","labels":[],"comments":[]}'
+    jq -nc --arg body "${FIXTURE_CRITERIA:-}" --arg experiment "${FIXTURE_EXPERIMENT:-}" \
+      '{number:16,title:"Fixture",body:$body,state:"OPEN",url:"https://github.com/pablontiv/backscroll/issues/16",
+        labels:(if $experiment == "true" then [{name:"experiment"}] else [] end),comments:[]}'
     ;;
+  'issue edit') [[ $* == 'issue edit 16 --repo pablontiv/backscroll --add-label blocked' ]] ;;
+  'api user') echo '{"login":"fixture"}' ;;
+  'api --paginate') echo '[[]]' ;;
+  'issue comment')
+    if [[ ${FIXTURE_EXPERIMENT:-} == true ]]; then
+      grep -F 'Experiment verdict: **PASS**'
+    else
+      grep -F 'Clarify the acceptance criteria before releasing the hold.'
+    fi ;;
+  'issue close') [[ ${FIXTURE_EXPERIMENT:-} == true && $3 == 16 ]] ;;
   *) exit 99 ;;
 esac
 GH
@@ -131,6 +145,108 @@ done
 delivery cleanup
 [[ ! -e $candidate && ! -e $state/reservations/16 ]]
 
+# Exercise the opt-ins from the real lane, using the current kit in both modes.
+# The legacy run above also checks the single-script contract on base revalidation.
+grep -E '^(EXPERIMENT_PROTOCOL|ACCEPTANCE_PLANNING|IMPL_MODEL|QA_MODEL)=' "$source_lane/lane.env" >>"$lane/lane.env"
+printf 'ROUTING_CONFIG=%s\n' "$lane/routing.json" >>"$lane/lane.env"
+cp -- "$source_lane/routing.json" "$lane/routing.json"
+export FIXTURE_CRITERIA=$'## Acceptance criteria\n- [ ] Run the candidate. Expected: stdout is fixture candidate.'
+split_attempt() {
+  local frozen="$state/runs/$run/dagu"
+  if [[ ! -e $frozen ]]; then cp -a -- "$lane" "$frozen"; fi
+  DAGU_DIR="$frozen" RUN_ID="$run" ATTEMPT_ID="$attempt_id" MAX_ATTEMPTS=2 ROOT_ARTIFACTS="$scratch/artifacts" \
+    bash "$frozen/attempt-step.sh" "$@"
+}
+for run in fixed-fixture weaker-assertion candidate-defect; do
+  attempt_id=first
+  delivery reserve --issue 16 >/dev/null
+  candidate=$(delivery prepare --base-commit "$base" | jq -er .path)
+  sessions="$state/pi/$run"
+  author="$sessions/experiment_author"
+  qa="$sessions/qa"
+  retained="$state/runs/$run/attempts/$attempt_id/experiment-evidence"
+  printf 'candidate workflow\n' >"$candidate/.dagu/fixture"
+  git -C "$candidate" add .dagu/fixture
+  git -C "$candidate" commit -qm candidate
+  split_attempt begin | jq -e '.implement and .validate and .count == 0 and
+    .impl_model == "openai-codex/gpt-6.2-sol" and .qa_model == "anthropic/claude-opus-5-5"'
+  IMPL_EXIT_CODE=0 split_attempt verify-impl --artifact "$scratch/impl.log" | jq -e .validate
+  split_attempt inspect | jq -e .valid
+  split_attempt install | jq -e .passed
+  split_attempt gate | jq -e '.passed and .author_experiment'
+  expected='fixture candidate'
+  if [[ $run == candidate-defect ]]; then expected='corrected candidate'; fi
+  printf 'test -f "$EXPERIMENT_DIR/ready" || exit 1\nprintf "assertion ran\\n"\n[[ $(%q) == %q ]] || exit 10\n' \
+    "$qa/backscroll" "$expected" >"$author/experiment.sh"
+  if [[ $run == candidate-defect ]]; then
+    # A valid assertion finds a mismatch. No repair or QA is staged.
+    printf 'touch "$EXPERIMENT_DIR/ready"\n' >"$author/fixture.sh"
+    split_attempt experiment | jq -e '(.passed or .repair) | not'
+    jq -e '.outcome == "candidate" and .status == 10' "$retained/original/result.json"
+    [[ ! -e $retained/repair && ! -e $qa/experiment-evidence.json ]]
+    split_attempt finish | jq -e '.outcome == "retry" and .stage == "experiment" and .count == 1'
+    attempt_id=next
+    split_attempt begin | jq -e '.implement and .count == 1'
+    grep -Fq 'Experiment assertion rejected the candidate.' "$sessions/implement/implementation.md"
+  else
+    printf 'echo setup-failed; exit 1\n' >"$author/fixture.sh"
+    split_attempt experiment | jq -e '(.passed | not) and .repair'
+    grep -Fxq setup-failed "$author/experiment.log"
+    printf 'echo setup-fixed; touch "$EXPERIMENT_DIR/ready"\n' >"$author/fixture.sh"
+    if [[ $run == weaker-assertion ]]; then
+      printf ':\n' >"$author/experiment.sh"
+      split_attempt experiment-retry | jq -e '(.passed or .repair) | not'
+      jq -e '.outcome == "invalid" and (.phases | length == 0)' "$retained/repair/result.json"
+      [[ ! -e $qa/experiment-evidence.json ]]
+      split_attempt finish | jq -e '.outcome == "retry" and .stage == "experiment" and .count == 1'
+    else
+      split_attempt experiment-retry | jq -e '.passed and (.repair | not)'
+      cmp "$state/runs/$run/issue.json" "$qa/issue.json"
+      jq -e --arg criteria "${FIXTURE_CRITERIA##*$'\n'}" '.status == "ready" and .criteria == [$criteria]' "$qa/acceptance-plan.json"
+      jq -e '.final == "repair" and .changed == {"experiment.sh":false,"fixture.sh":true} and
+        .runs.original.result.outcome == "repair" and .runs.repair.result.outcome == "pass"' "$qa/experiment-evidence.json"
+      cmp "$qa/experiment-evidence.json" "$scratch/artifacts/experiment-evidence.json"
+      for round in original repair; do
+        for script in experiment.sh fixture.sh; do
+          cmp "$retained/$round/$script" "$qa/experiment-$round-$script"
+        done
+        cmp "$retained/$round/execution.log" "$qa/experiment-$round.log"
+      done
+      grep -Fxq setup-failed "$qa/experiment-original.log"
+      if grep -Fxq 'assertion ran' "$qa/experiment-original.log"; then exit 1; fi
+      grep -Fxq setup-fixed "$qa/experiment-repair.log"
+      grep -Fxq 'assertion ran' "$qa/experiment-repair.log"
+      split_attempt verify-qa --artifact "$scratch/qa.log" | jq -e .passed
+    fi
+  fi
+  delivery cleanup
+done
+
+run=ambiguous
+attempt_id=first
+FIXTURE_CRITERIA=$'## Acceptance criteria\n- [ ] Check the candidate. Expected: TBD.'
+delivery reserve --issue 16 >/dev/null
+delivery prepare --base-commit "$base" >/dev/null
+split_attempt begin | jq -e '(.implement or .validate) | not'
+[[ ! -e $state/pi/$run/implement/implementation.md ]]
+split_attempt finish | jq -e '.outcome == "blocked" and .stage == "acceptance_planning" and .count == 0'
+delivery escalate
+[[ ! -e $state/runs/$run/escalation-hold.json ]]
+delivery cleanup
+FIXTURE_CRITERIA=$'## Acceptance criteria\n- [ ] Run the candidate. Expected: stdout is fixture candidate.'
+
+run=no-independent-route
+attempt_id=first
+delivery reserve --issue 16 >/dev/null
+delivery prepare --base-commit "$base" >/dev/null
+cp -a -- "$lane" "$state/runs/$run/dagu"
+printf 'ROUTING_PARENT_PROVIDER=claudeAgent\n' >>"$state/runs/$run/dagu/lane.env"
+rc=0
+split_attempt begin >"$scratch/route.out" 2>"$scratch/route.err" || rc=$?
+[[ $rc == 69 && ! -s $scratch/route.out && ! -e $state/runs/$run/attempt-ledger.json ]]
+grep -Fq 'no eligible qa provider' "$scratch/route.err"
+delivery cleanup
+
 # Run the real child bookkeeping against a shared attempt ledger, simulating
 # only Pi's exit code. An interrupted implementation can leave partial work.
 run=watchdog
@@ -181,3 +297,61 @@ SPEC
 done
 delivery cleanup
 [[ ! -e $candidate && ! -e $state/reservations/16 ]]
+
+# Exercise the standalone PASS path through the lane's real notice entry point.
+# Only GitHub, T3 transport, and the external handoff staging CLI are mocked.
+export FIXTURE_EXPERIMENT=true T3_BIN="$scratch/bin/t3" NOTICE_FIXTURE="$scratch/notice"
+unset T3_NOTIFY_LEGACY_CLASSIFIER
+mkdir -p "$NOTICE_FIXTURE" "$HOME/.agents/skills/handoff/scripts"
+cat >"$HOME/.agents/skills/handoff/scripts/handoff.mjs" <<'STAGE'
+import { cpSync, appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+const [cmd, source, laneFlag, lane, slugFlag, slug] = process.argv.slice(2);
+if (cmd !== 'stage' || laneFlag !== '--lane' || lane !== 'backscroll' || slugFlag !== '--slug' || !/^dagu-[a-f0-9]{64}$/.test(slug)) process.exit(99);
+const dir = join(process.env.NOTICE_FIXTURE, slug);
+cpSync(source, dir, { recursive: true });
+appendFileSync(join(process.env.NOTICE_FIXTURE, 'stage.calls'), 'stage\n');
+console.log(`Execute this handoff: ${join(dir, 'HANDOFF.md')}`);
+STAGE
+cat >"$T3_BIN" <<'T3'
+#!/usr/bin/env bash
+set -eu
+[[ $1 == thread && $2 == start && $3 == --json && $6 == --provider && $7 == claudeAgent ]]
+printf 'start\n' >>"$NOTICE_FIXTURE/t3.calls"
+IFS= read -r message || [[ -n $message ]]
+[[ $message == 'Execute this handoff: '* ]]
+brief=${message#Execute this handoff: }
+grep -Fx 'Target: research' "$brief" >&2
+grep -Fx 'Approval: none' "$brief" >&2
+grep -F 'Do not file an issue or make changes.' "$brief" >&2
+grep -Fx 'Experiment verdict: PASS' "${brief%/*}/files/notice.txt" >&2
+printf '%s\n' '{"threadId":"f0000000-0000-4000-8000-000000000000"}'
+T3
+chmod +x "$T3_BIN"
+run=notice
+experiment() { node "$cli" experiment "$@" --lane "$lane/lane.env" --run-id "$run"; }
+experiment reserve --issue 16 >/dev/null
+candidate=$(experiment prepare --base-commit "$base" | jq -er .path)
+# Match the standalone DAG's frozen lane: its offline step does not need a binary hook.
+mv -- "$lane/hooks/experiment.sh" "$scratch/legacy-hook.sh"
+[[ -e $state/experiment/reservations/16 && ! -e $state/reservations/16 ]]
+runner=$(experiment render | jq -er 'select(.runner_model != .reviewer_model) | .runner_dir')
+printf 'VERDICT: PASS\nSummary: Candidate returned the expected output.\n\nEvidence: Synthetic fixture passed.\n' >"$runner/report.md"
+printf 'Report staged.\n' >"$scratch/runner.log"
+printf 'VERDICT: PASS\n' >"$scratch/reviewer.log"
+experiment check-report --artifact "$scratch/runner.log" | jq -e '.status == "ready"'
+experiment offline | jq -e '.status == "passed"'
+experiment decide --artifact "$scratch/reviewer.log" | jq -e '.verdict == "PASS"'
+experiment publish | jq -e '.verdict == "PASS"'
+notice() { DAGU_DIR="$lane" ENGINE=experiment RUN_ID="$run" bash "$lane/root-handler.sh" notify; }
+notice | jq -e .notified
+notice_state="$state/experiment/runs/$run"
+grep -Eq '^experiment-decision:' "$notice_state/t3-experiment-decision"
+# Replay both after completion and after loss of the outer notified bit.
+notice
+jq 'del(.notified)' "$notice_state/experiment.json" >"$scratch/replay.json"
+mv -- "$scratch/replay.json" "$notice_state/experiment.json"
+notice | jq -e .notified
+[[ $(<"$NOTICE_FIXTURE/t3.calls") == start && $(<"$NOTICE_FIXTURE/stage.calls") == stage ]]
+experiment cleanup
+[[ ! -e $candidate && ! -e $state/experiment/reservations/16 ]]
