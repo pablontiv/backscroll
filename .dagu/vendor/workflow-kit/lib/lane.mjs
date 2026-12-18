@@ -33,7 +33,7 @@ export const writeJson = (path, value) => atomicWrite(path, `${JSON.stringify(va
 const defaults = {
   BASE: 'main', MAX_ATTEMPTS: '3', SANDBOX_MODE: 'none', CI_REGISTRATION_TIMEOUT: '600', CI_WAIT_TIMEOUT: '1800',
   EXTRA_REQUIRED_CHECKS: '', REQUIRED_STATUS_CONTEXTS: '', REQUIRED_WORKFLOWS: '', REQUIRE_STRICT_STATUS_CHECKS: 'false',
-  ACCEPT_SKIPPED_NON_REQUIRED: 'false', EXPERIMENT_INLINE: 'false', INFRA_COOLDOWN: 'false',
+  ACCEPT_SKIPPED_NON_REQUIRED: 'false', EXPERIMENT_INLINE: 'false', INFRA_COOLDOWN: 'true',
   CHECKOUT_MODE: 'standalone', IMPL_MODEL: '', QA_MODEL: '', KIT_VERSION: '', EXPERIMENT_REPAIR: 'false', EXPERIMENT_LIVE_HOST: 'false',
 };
 export function loadLane(file, overrides = {}) {

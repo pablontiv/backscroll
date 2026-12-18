@@ -19,8 +19,21 @@ const evidencePatterns = new Map([
 
 export const operatorReason = reason => aliases.get(reason) ?? reason;
 
+// Match missing or invalid inputs, not a passing log that merely names them.
+// Include the action messages emitted by upgradeAdmission.
+const kitPrerequisitePatterns = [
+  /\b(?:configure an absolute KIT_UPGRADE_DIR|KIT_UPGRADE_DIR\s+(?:is\s+)?(?:missing|unset|not\s+(?:set|configured))|(?:missing|unset)\s+KIT_UPGRADE_DIR)\b/i,
+  /\b(?:(?:specify one|add the) full Workflow-kit publication commit|(?:missing|no)\s+(?:full\s+|immutable\s+)?(?:Workflow-kit\s+)?publication (?:commit|reference)|publication (?:commit|reference)\s+(?:is\s+)?missing)\b/i,
+  /\b(?:stage a readable worker authorization|correct the worker authorization|(?:missing|no)\s+worker (?:grant|authorization)|worker (?:grant|authorization)\s+(?:is\s+)?missing)\b/i,
+  /\b(?:restore worker access to the staged a4s\.git|re-stage the authorized publication)\b/i,
+];
+export function hasKitPrerequisiteEvidence(evidence) {
+  return text(evidence) && kitPrerequisitePatterns.some(pattern => pattern.test(evidence));
+}
+
 export function hasVerifiedOperatorEvidence(reason, evidence) {
-  return text(evidence) && (evidencePatterns.get(operatorReason(reason))?.test(evidence) ?? false);
+  return hasKitPrerequisiteEvidence(evidence) ||
+    (text(evidence) && (evidencePatterns.get(operatorReason(reason))?.test(evidence) ?? false));
 }
 
 export function validateAttemptRecord(record) {

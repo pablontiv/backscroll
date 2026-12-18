@@ -19,10 +19,12 @@ let t3: string;
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'notify-test-'));
+  // The experiment's TMPDIR can sit below the delivery lane's .dagu/lane.env.
+  mkdirSync(join(root, '.git'));
   stageDir = join(root, '.agents/skills/handoff/scripts');
   store = join(root, '.local/state/a4s/handoffs/open/repo');
   calls = join(root, 'calls');
-  t3 = join(root, 't3');
+  t3 = join(root, 't3.cjs');
   writeFileSync(t3, `#!${process.execPath}
 const fs = require('node:fs');
 const body = fs.readFileSync(0, 'utf8');

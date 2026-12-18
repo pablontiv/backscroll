@@ -8,7 +8,7 @@ import { readReport, unsafeText } from './experiment-report.mjs';
 import { issueShapeErrors } from './issue-shape.mjs';
 import { requestRcaHygiene } from './issue-hygiene.mjs';
 import { emit, json, loadLane, oid, readFile, readJson, writeJson } from './lane.mjs';
-import { admit, gateDir, hasVerifiedOperatorEvidence, markFixed, OPERATOR_REASONS, operatorReason,
+import { admit, gateDir, hasKitPrerequisiteEvidence, markFixed, OPERATOR_REASONS, operatorReason,
   previewNotice, recordDeferredIncident, validateAttemptRecord } from './rca-gate.mjs';
 import { missingFixGate, resolveFixGate, runFixGate } from './rca-fix-gate.mjs';
 import { atomicWrite, checked, directory, EXIT, identifier, locked, lstat, options, positive, repoSlug, requireThat, run, text } from './runtime.mjs';
@@ -17,7 +17,8 @@ const kinds = ['delivery_escalation', 'experiment_escalation', 'experiment_incon
 const classes = ['transient', 'systemic-pipeline', 'issue-local', 'rule-conflict', 'ambiguous', 'review-only'];
 const taskReasons = ['criteria-conflict', 'credential-enrollment', 'design', 'rule-change', ...OPERATOR_REASONS];
 const verdictKeys = ['classification', 'summary', 'root_cause', 'recurrence', 'owner_repo', 'cause_key', 'task_reason', 'ticket_title', 'ticket_body', 'confidence'];
-const optionalKeys = ['change', 'replay', 'fix_applied', 'fix_branch', 'verify_cmd'];
+const attemptKeys = ['change', 'replay'];
+const optionalKeys = ['fix_applied', 'fix_branch', 'verify_cmd'];
 const causeKey = /^[a-z0-9]+(?:[.:-][a-z0-9]+)*$/;
 const hash = value => createHash('sha256').update(value).digest('hex');
 const markerPrefix = '<!-- dag-rca-cause:';
@@ -32,14 +33,19 @@ const maybe = (action, fallback = undefined) => { try { return action(); } catch
 const safe = (value, limit) => typeof value === 'string' && value.length <= limit && !unsafeText(value);
 const excerpt = value => (value ?? '').split(/\r?\n/).map(line => line.trim()).filter(line => text(line) && safe(line, 400)).slice(-6).join('\n');
 
+const validTicketTitle = title => safe(title, 120) && !title.includes('\n');
+const validTicketBody = body => safe(body, ticketBodyLimit);
+const hasValidTicket = v => text(v.ticket_title) && validTicketTitle(v.ticket_title) &&
+  text(v.ticket_body) && validTicketBody(v.ticket_body) && !/<!--|```/.test(v.ticket_body) && !issueShapeErrors(v.ticket_body).length;
+
 export function parseVerdict(source) {
   // The contract is a flat object. Count literal top-level keys as well as
   // parsed ones so JSON.parse cannot silently accept duplicate keys.
   const v = maybe(() => JSON.parse(source));
   const keys = [...source.matchAll(/"(?:[^"\\]|\\.)*"\s*:?/gs)].filter(match => match[0].endsWith(':'));
   requireThat(v && typeof v === 'object' && !Array.isArray(v) && keys.length === Object.keys(v).length &&
-    verdictKeys.filter(key => !['owner_repo', 'cause_key'].includes(key)).every(key => Object.hasOwn(v, key)) && Object.keys(v).every(key => [...verdictKeys, ...optionalKeys].includes(key)) &&
-    ['change', 'replay'].every(key => v[key] === undefined || safe(v[key], 1200)) &&
+    verdictKeys.filter(key => !['owner_repo', 'cause_key'].includes(key)).every(key => Object.hasOwn(v, key)) &&
+    Object.keys(v).every(key => [...verdictKeys, ...attemptKeys, ...optionalKeys].includes(key)) &&
     (v.fix_applied === undefined || typeof v.fix_applied === 'boolean') &&
     (v.fix_branch == null || id(v.fix_branch)) &&
     (v.verify_cmd == null || (text(v.verify_cmd) && v.verify_cmd.length <= 4000)) &&
@@ -48,29 +54,44 @@ export function parseVerdict(source) {
     (v.owner_repo == null || (typeof v.owner_repo === 'string' && repoSlug.test(v.owner_repo))) &&
     (v.cause_key == null || (safe(v.cause_key, 120) && causeKey.test(v.cause_key))) &&
     (v.task_reason === null || taskReasons.includes(operatorReason(v.task_reason))) &&
-    safe(v.ticket_title, 120) && !v.ticket_title.includes('\n') && safe(v.ticket_body, ticketBodyLimit) &&
-    Number.isFinite(v.confidence) && v.confidence >= 0 && v.confidence <= 1 &&
-    (v.classification !== 'systemic-pipeline' || !v.owner_repo || !v.cause_key || v.fix_branch || v.fix_applied || (text(v.ticket_title) && text(v.ticket_body))),
+    validTicketTitle(v.ticket_title) && validTicketBody(v.ticket_body) &&
+    Number.isFinite(v.confidence) && v.confidence >= 0 && v.confidence <= 1,
   'Invalid RCA verdict contract', EXIT.malformed);
+  for (const key of attemptKeys) {
+    requireThat(text(v[key]) && safe(v[key], 1200),
+      `Invalid RCA verdict contract: ${key} must be a non-empty public-safe string of at most 1200 characters`, EXIT.malformed);
+  }
+  requireThat(v.classification !== 'systemic-pipeline' || (v.ticket_title === '' && v.ticket_body === '') || hasValidTicket(v),
+    'Invalid RCA verdict contract: provide both a non-empty ticket_title and a shape-valid ticket_body, or leave both empty', EXIT.malformed);
   return v;
 }
 
+const escalate = reason => ({ route: 'escalate_t3', reason });
+const failureLimit = 'Cause or issue reached the failure limit';
+
 export function routeVerdict(e, v) {
-  if (hasVerifiedOperatorEvidence(v?.task_reason, e.operatorEvidence)) return { route: 'escalate_t3', reason: operatorReason(v.task_reason) };
   if (e.issue?.state === 'CLOSED') return { route: 'noop', reason: 'Affected issue is no longer open' };
-  if (v?.classification === 'review-only') return { route: 'rereview_retained', reason: 'Review retained experiment evidence' };
-  if (v?.task_reason === 'criteria-conflict') return { route: 'issue_hygiene', reason: 'Adapt criteria without changing repository rules' };
-  if (v?.task_reason === 'credential-enrollment') {
-    return e.notice === 'notify' ? { route: 'escalate_t3', reason: 'Cause or issue reached the failure limit' } :
+  if (e.notice === 'already-notified') return escalate('Cause or issue already escalated; update the existing thread');
+  if (hasKitPrerequisiteEvidence(e.operatorEvidence ?? observedEvidence(e))) {
+    return escalate('Resolve the missing operator-staged workflow-kit prerequisites');
+  }
+  const reason = operatorReason(v?.task_reason);
+  if (OPERATOR_REASONS.includes(reason) || ['design', 'rule-change'].includes(reason)) return escalate(reason);
+  if (reason === 'credential-enrollment') {
+    return e.notice === 'notify' ? escalate(failureLimit) :
       { route: 'requeue', reason: 'Retry existing credential enrollment through the lane' };
   }
-  if (v?.fix_applied === true || (v?.classification === 'systemic-pipeline' && v.fix_branch)) {
+  if (v?.classification === 'review-only') return { route: 'rereview_retained', reason: 'Review retained experiment evidence' };
+  if (reason === 'criteria-conflict') return { route: 'issue_hygiene', reason: 'Adapt criteria without changing repository rules' };
+  if (!e.fixGateUnavailable && (v?.fix_applied === true || (v?.classification === 'systemic-pipeline' && v.fix_branch))) {
     return { route: 'fix_pr', reason: 'Independently review, land and replay the fix' };
   }
-  if (e.notice === 'notify') return { route: 'escalate_t3', reason: 'Cause or issue reached the failure limit' };
-  if (v?.classification === 'systemic-pipeline' && v.owner_repo && v.cause_key && !e.issue?.rootCause && e.hasIssue !== false) {
+  if (e.notice === 'notify') return escalate(failureLimit);
+  if (v?.classification === 'systemic-pipeline' && v.owner_repo && v.cause_key && hasValidTicket(v) && !e.issue?.rootCause && e.hasIssue !== false) {
     return { route: 'file_issue', reason: 'Recurring or systemic defect' };
   }
+  if (e.taskBlocked) return escalate('Resolve the task block before retrying');
+  if (v?.classification !== 'transient') return escalate(e.fixGateUnavailable ?? 'Resolve the unverified or unfixed failure before retrying');
   return { route: 'requeue', reason: 'Retry the incident through its lane' };
 }
 
@@ -84,17 +105,26 @@ function registration(dags, dag) {
   const files = ['yaml', 'yml'].map(ext => join(dags, `${dag}.${ext}`)).filter(path => lstat(path));
   requireThat(files.length === 1, 'DAG registration is missing or ambiguous');
   const registered = realpathSync(files[0]);
-  const factoryCanary = dag === 'dag-rca-canary' &&
-    registered === fileURLToPath(new URL('../../factory/dags/dag-rca-canary.yaml', import.meta.url));
-  requireThat((basename(dirname(registered)) === '.dagu' || factoryCanary) && lstat(registered)?.isFile(),
-    'Expected a registered lane-owned DAG or the factory RCA canary');
+  requireThat(lstat(registered)?.isFile(), 'Expected a registered DAG file');
   return registered;
 }
 function load(dags, dag, lane) {
   const registered = registration(dags, dag);
-  const laneDir = dirname(dag === 'dag-rca-canary' && basename(dirname(registered)) === 'dags' ?
-    registration(dags, 'a4s') : registered);
+  const factoryCanary = dag === 'dag-rca-canary' &&
+    registered === fileURLToPath(new URL('../../factory/dags/dag-rca-canary.yaml', import.meta.url));
+  const laneDir = dirname(factoryCanary ? registration(dags, 'a4s') : registered);
   const laneFile = join(laneDir, 'lane.env');
+  if (!factoryCanary && (basename(laneDir) !== '.dagu' || !lstat(laneFile))) {
+    requireThat(!lane || lane === dag, 'Unexpected lane for a DAG without lane.env');
+    const root = git(dirname(registered), ['rev-parse', '--show-toplevel']);
+    const remote = maybe(() => git(root, ['config', '--get', 'remote.origin.url']));
+    const github = /^(?:https?:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(remote ?? '')?.[1];
+    const base = maybe(() => git(root, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']))?.replace(/^refs\/remotes\/origin\//, '') ||
+      git(root, ['branch', '--show-current']) || 'main';
+    const repo = github ?? `local/${basename(root).replace(/[^\w.-]/g, '-')}-${hash(root).slice(0, 8)}`;
+    const state = join(dags, '.dag-rca', 'dags', dag);
+    return { config: { name: dag, root, repo, base }, state, experimentState: state };
+  }
   const raw = parseEnv(readFile(laneFile, 65536));
   requireThat(id(raw.LANE_NAME) && (!lane || lane === raw.LANE_NAME) && text(raw.REPO_ROOT) && isAbsolute(raw.REPO_ROOT) &&
     realpathSync(raw.REPO_ROOT) === dirname(laneDir) && text(raw.GH_REPO) && repoSlug.test(raw.GH_REPO), 'Registered lane identity does not match lane.env');
@@ -292,9 +322,10 @@ function collect(c) {
   const store = maybe(() => dagu(['config']).match(/^DAG runs:[ \t]+([^\r\n]+)\r?$/m)?.[1]);
   const handoff = maybe(() => getHandoff(c)) ?? (c.dag === 'dag-rca-canary' ?
     { stage: 'verify_notice_limit', detail: 'The scheduled RCA notice canary failed' } : undefined);
-  const logs = diagnostics(c.state, c.dag, c.runId, store, handoff?.stage, c.kind === 'delivery_escalation');
+  const handlerStage = !c.config.laneFile && handoff?.stage === 'failure';
+  const logs = diagnostics(c.state, c.dag, c.runId, store, handlerStage ? undefined : handoff?.stage, c.kind === 'delivery_escalation');
   const current = primary?.find(row => row.runId === c.runId) ?? logs.run;
-  const stage = logs.stage ?? 'unknown';
+  const stage = logs.stage ?? (handlerStage ? handoff.stage : 'unknown');
   const issue = maybe(() => readIssue(c));
   const enrich = (rows, state, dag) => rows.map(row => {
     const { stage, excerpts, gaps, rejected } = diagnostics(state, dag, row.runId, store);
@@ -303,7 +334,7 @@ function collect(c) {
   const compare = enrich((primary ?? []).filter(row => row.runId !== c.runId), c.state, c.dag);
   const siblings = {};
   const owningRepo = { name: c.config.name, repo: c.config.repo, root: c.config.root, base: c.config.base };
-  const registeredLanes = { [c.config.name]: { repo: c.config.repo, root: c.config.root } };
+  const registeredLanes = c.config.laneFile ? { [c.config.name]: { repo: c.config.repo, root: c.config.root } } : {};
   const repositoryBases = { [c.config.repo.toLowerCase()]: c.config.base };
   const historyGaps = [];
   if (!compare.length) historyGaps.push(`${c.dag}: ${primary ? 'no comparison runs' : 'history unavailable'}`);
@@ -315,11 +346,11 @@ function collect(c) {
     const sibling = maybe(() => load(c.dags, dag));
     if (!sibling) {
       if (maybe(() => registration(c.dags, dag))) {
-        historyGaps.push(`${dag}: lane configuration unavailable`);
+        historyGaps.push(`${dag}: repository configuration unavailable`);
       }
       continue;
     }
-    registeredLanes[sibling.config.name] = { repo: sibling.config.repo, root: sibling.config.root };
+    if (sibling.config.laneFile) registeredLanes[sibling.config.name] = { repo: sibling.config.repo, root: sibling.config.root };
     repositoryBases[sibling.config.repo.toLowerCase()] = sibling.config.base;
     const rows = maybe(() => history(dag, ['--limit', '20']));
     if (!rows?.length) historyGaps.push(`${dag}: ${rows ? 'no comparison runs' : 'history unavailable'}`);
@@ -349,7 +380,8 @@ function collect(c) {
   const knownCauses = records(c);
   const earlierAttempts = {
     issue: knownCauses.flatMap(cause => (cause.attempts ?? []).filter(attempt =>
-      (attempt.issueUrl?.toLowerCase() === c.url || (!attempt.issueUrl && attempt.issue === c.issue && attempt.dag === c.dag)) &&
+      (c.url ? attempt.issueUrl?.toLowerCase() === c.url || (!attempt.issueUrl && attempt.issue === c.issue && attempt.dag === c.dag) :
+        !attempt.issueUrl && !attempt.issue && attempt.dag === c.dag) &&
       attempt.incident !== incidentKey(c))),
     causes: knownCauses,
   };
@@ -559,8 +591,10 @@ function packet(c, e, v, reason) {
     `Recommended next action: ${reason}. Review the original run before retrying or changing Planning.\n${e?.detail ?? ''}`;
 }
 
-const incidentKey = c => `${c.dag}:${c.runId}`;
+const incidentKey = c => `${c.dag}:${c.runId}${c.config.laneFile ? '' : `:${c.kind}`}`;
 const jobPath = c => join(c.queue, `job-${hash(`${c.url}:${incidentKey(c)}`)}.json`);
+const intakeKey = c => hash(`${c.dag}:${c.runId}:${c.kind}`);
+const intakePath = c => join(c.queue, 'intake', `${intakeKey(c)}.json`);
 
 function advance(c, job, save, record, action = job.action) {
   const { evidence: e, verdict: v } = job;
@@ -604,6 +638,7 @@ function contextFor(dags, lane, dag, runId, issue, kind) {
   const experiment = dag === `${laneData.config.name}-experiment` || kind.startsWith('experiment_');
   return { ...laneData, dags, dag, runId, issue, kind, experiment, gate: gateDir(dags), queue: join(dags, '.dag-rca'),
     primaryState: laneData.state, state: experiment ? laneData.experimentState : laneData.state,
+    identity: [laneData.config.name, dag, runId, issue ?? '', kind].join(':'),
     url: issue ? `https://github.com/${laneData.config.repo.toLowerCase()}/issues/${issue}` : undefined };
 }
 
@@ -637,7 +672,7 @@ function records(c) {
 function causeIdentity(c, e, v) {
   const owner = v?.owner_repo?.toLowerCase() || c.config.repo.toLowerCase();
   const stage = String(e.stage ?? 'unknown').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'unknown';
-  const cause = v?.cause_key || `fallback-${c.issue || 'unknown'}-${stage}`;
+  const cause = v?.cause_key || `fallback-${c.issue || (c.config.laneFile ? 'unknown' : c.dag)}-${stage}`;
   return { owner, cause, key: hash(`${owner}:${cause}`) };
 }
 
@@ -667,19 +702,31 @@ function observedEvidence(e) {
   return [...(e.excerpts ?? []), e.detail].filter(text).join('\n');
 }
 
-function checkedAttempt(e, v, change, replay) {
+function checkedAttempt(e, v) {
   const evidence = observedEvidence(e);
   if (!v || !text(evidence)) return;
   const record = { cause: { evidence: `${v.root_cause}\n${evidence}` },
-    change, replay };
+    change: v.change, replay: v.replay };
   return validateAttemptRecord(record).valid ? record : undefined;
 }
 
-function decision(c, e, v, cause) {
-  const operatorEvidence = observedEvidence(e);
-  const notice = checkedAttempt(e, v, v?.change, v?.replay) &&
+function decision(c, e, v, cause, work) {
+  const notice = checkedAttempt(e, v) &&
     previewNotice(c.gate, gateEvent(c, cause, e, v)).action;
-  return routeVerdict({ ...e, hasIssue: !!c.issue, operatorEvidence, notice }, v);
+  const hasIssue = Boolean(c.config.laneFile && c.issue);
+  if (!hasIssue && notice === 'notify' && e.issue?.state !== 'CLOSED') return escalate(failureLimit);
+  const planned = routeVerdict({ ...e, hasIssue, notice, operatorEvidence: observedEvidence(e) }, v);
+  if (!hasIssue && ['issue_hygiene', 'rereview_retained'].includes(planned.route)) {
+    return escalate('No delivery lane issue for the requested recovery');
+  }
+  if (planned.route !== 'rereview_retained') return planned;
+
+  const candidate = maybe(() => retainedReport(c, work));
+  if (['PASS', 'FAIL'].includes(candidate?.outcome)) {
+    const { path, digest, outcome } = candidate;
+    return { ...planned, retainedInput: { path, digest, outcome } };
+  }
+  return escalate('No retained experiment candidate with a PASS or FAIL verdict');
 }
 
 function saveHistory(c, update) {
@@ -687,7 +734,7 @@ function saveHistory(c, update) {
   directory(dir, { create: true });
   const path = join(dir, `${c.runId}.json`);
   const history = readJson(path) ?? { runId: c.runId, incidents: {} };
-  const key = `${incidentKey(c)}:${c.kind}`;
+  const key = `${c.dag}:${c.runId}:${c.kind}`;
   history.incidents[key] = { lane: c.config.name, dag: c.dag, runId: c.runId, issue: c.issue, kind: c.kind,
     ...history.incidents[key], ...update };
   writeJson(path, history);
@@ -709,6 +756,13 @@ function reopen(c, record, attempt) {
 
 function recordFailure(c, job, record, attempt) {
   if (!validateAttemptRecord(attempt.check).valid) return;
+  const reason = attempt.fixFailure ?? job.reason;
+  const decisionPacket = () => packet(c, job.evidence, job.verdict, reason);
+  if (job.action === 'escalate_t3' || attempt.fixFailure) {
+    // The work directory can expire before a notice is reconciled.
+    try { atomicWrite(join(job.work, 'decision-packet.txt'), decisionPacket()); }
+    catch (error) { console.error(`dag-rca decision packet: ${error.message}`); }
+  }
   const event = gateEvent(c, job.cause, job.evidence, job.verdict);
   const admission = admit(c.gate, event, { recordOnly: true });
   if (admission.action === 'queue') {
@@ -725,7 +779,7 @@ function recordFailure(c, job, record, attempt) {
   const key = hash(`${job.cause.key}:${c.runId}`);
   const noticeState = { required: true, gate: c.gate, event, attempt: attempt.check,
     stateFile: join(c.queue, `t3-thread-cause-${key}`), untrackedStartFile: join(c.queue, `t3-untracked-cause-${key}`) };
-  requireThat(notifyRun(c, 'RCA decision required', `${packet(c, job.evidence, job.verdict, job.reason)}\n\n${attempts}`, true, noticeState),
+  requireThat(notifyRun(c, 'RCA decision required', `${decisionPacket()}\n\n${attempts}`, true, noticeState),
     'RCA notice could not be confirmed', EXIT.transient);
   record.notified = true;
   record.status = 'escalated';
@@ -965,13 +1019,26 @@ function processJob(c, job, { phase = 'action', nonBlocking = false } = {}) {
     writeJson(jobPath(c), job);
     withQueue(c.queue, () => saveHistory(c, { cause: job.cause, attempt, done: !!job.done }));
   };
-  if (job.action === 'enroll_credential') job.action = 'requeue'; // Resume jobs saved by the previous route.
   let recoveryAttempted = false;
   try {
-    reopen(c, record, attempt);
-    let done;
-    if (job.action === 'escalate_t3') done = true;
-    else if (job.action === 'fix_pr') {
+    if (['requeue', 'enroll_credential'].includes(job.action)) {
+      // A queued release can outlive the policy or notice state that admitted it.
+      const planned = decision(c, job.evidence, job.verdict, job.cause, job.work);
+      job.action = attempt.action = planned.route === 'requeue' ? 'requeue' : 'escalate_t3';
+      job.reason = planned.reason;
+    }
+    if (c.issue && c.config.laneFile) reopen(c, record, attempt);
+    let done, holdError;
+    if (job.action === 'escalate_t3') {
+      if (!job.escalationHoldDone && c.issue && c.config.laneFile) {
+        try {
+          const issue = readIssue(c);
+          if (issue.state === 'OPEN' && !blocked(issue)) patchLabel(c, 'add');
+          job.escalationHoldDone = true;
+        } catch (error) { holdError = error; }
+      }
+      done = true;
+    } else if (job.action === 'fix_pr') {
       if (phase !== 'verify' && !attempt.fixCommit && !attempt.fixFailure &&
         !approvedFix(c, job, record, attempt, save, { nonBlocking })) {
         job.done = false;
@@ -985,23 +1052,31 @@ function processJob(c, job, { phase = 'action', nonBlocking = false } = {}) {
           save();
         }
       }
-      if (attempt.fixFailure || attempt.verified) {
-        if (c.issue) directory(c.state, { create: true });
-        done = !c.issue || locked(c.state, () => advance(c, job, save, record, 'requeue'), true);
-        if (attempt.fixFailure) recordFailure(c, job, record, attempt);
+      if (attempt.fixFailure) {
+        recoveryAttempted = true;
+        recordFailure(c, job, record, attempt);
+        done = true;
+      } else if (attempt.verified) {
+        const delivery = c.issue && c.config.laneFile;
+        if (delivery) directory(c.state, { create: true });
+        done = !delivery || locked(c.state, () => advance(c, job, save, record, 'requeue'), true);
       }
     } else if (job.action === 'rereview_retained') {
       done = locked(c.state, () => publishRetained(c, job, attempt, save), true);
-    } else if (job.action === 'noop' || !c.issue) done = true;
+    } else if (job.action === 'noop' || !c.issue || !c.config.laneFile) done = true;
     else {
       directory(c.state, { create: true });
       done = locked(c.state, () => advance(c, job, save, record), true);
     }
     recoveryAttempted = true;
-    if (!attempt.verified && job.action !== 'fix_pr') {
+    if (!attempt.verified && job.action !== 'fix_pr' && !job.escalationRecorded) {
       save();
       recordFailure(c, job, record, attempt);
+      if (job.action === 'escalate_t3') job.escalationRecorded = true;
     }
+    // Keep the job pending if the label could not be applied, but still
+    // record the Decision Packet and deliver any admitted notice.
+    if (holdError) throw holdError;
     job.done = Boolean(done);
     delete attempt.error;
   } catch (error) {
@@ -1046,21 +1121,24 @@ function applyLocked(c, e, v, work, fallback, path) {
         const attempt = record.attempts.find(a => a.incident === incidentKey(c));
         if (pending.action === 'fix_pr' && (pending.fixPr || attempt?.fixPr)) return;
         if (!attempt?.verified) {
-          if (!attempt.fixCommit) {
-            pending.action = 'requeue';
-            writeJson(path, pending);
-          }
-          save();
+          requireThat(attempt, 'Missing RCA attempt for pending action');
           if (attempt.fixCommit) return recordFailure(c, pending, record, attempt);
+          pending.action = attempt.action = 'escalate_t3';
+          pending.reason = 'Recovery did not complete; verify the failure before retrying';
+          save();
+          writeJson(path, pending);
         }
       }
       return processJob(c, pending);
     }
     const { record, save } = causeState(c, cause);
-    const planned = decision(c, e, v, cause);
+    let planned = decision(c, e, v, cause, work);
     if (planned.route === 'noop') return;
-    const action = fallback && planned.route !== 'escalate_t3' ? 'requeue' : planned.route;
-    const check = checkedAttempt(e, v, v?.change, v?.replay);
+    if (fallback && !['escalate_t3', 'requeue'].includes(planned.route)) {
+      planned = escalate('Recovery did not complete; verify the failure before retrying');
+    }
+    const action = planned.route;
+    const check = checkedAttempt(e, v);
     if (!check) {
       withQueue(c.queue, () => saveHistory(c, { stage: e.stage, diagnosis: 'missing or invalid checked attempt' }));
       return recordDeferredIncident(c.gate, gateEvent(c, cause), 'missing or invalid checked attempt');
@@ -1075,7 +1153,8 @@ function applyLocked(c, e, v, work, fallback, path) {
         dag: c.dag, runId: c.runId, stage: e.stage, summary, action, check, fixPr: null, fixBranch: v?.fix_branch, verified: false, at: new Date().toISOString(), recurrence });
       save();
     }
-    const evidence = { stage: e.stage, releasable: e.releasable, current: e.current, handoffAt: e.handoffAt, detail: e.detail,
+    const evidence = { stage: e.stage, taskBlocked: e.taskBlocked, releasable: e.releasable,
+      current: e.current, handoffAt: e.handoffAt, detail: e.detail,
       historyCount: e.history?.length, siblingCount: Object.keys(e.siblings ?? {}).length,
       excerpts: e.excerpts, recurrence: e.recurrence, attempts: record.attempts.length - 1,
       missingIncident: e.missingIncident, incidentGaps: e.incidentGaps };
@@ -1083,6 +1162,57 @@ function applyLocked(c, e, v, work, fallback, path) {
       lane: c.config.name, dag: c.dag, runId: c.runId, issue: c.issue, kind: c.kind };
     writeJson(path, job);
     return processJob(c, job);
+  });
+}
+
+function writeHandoff(c, { stage, detail, releasable = false }, at = new Date().toISOString()) {
+  const dir = join(c.state, 'runs', c.runId);
+  directory(dir, { create: true });
+  writeJson(join(dir, `rca-${c.kind}.json`), { dag: c.dag, runId: c.runId, issue: c.issue,
+    stage, detail, releasable: releasable === true, at });
+}
+
+// Call under deferred.lock for intake and deferred retries.
+function enqueueAnalysis(c) {
+  requireThat(c.dag !== 'dag-rca', 'RCA must not enqueue itself');
+  const intakeId = `rca-${intakeKey(c).slice(0, 32)}`;
+  if (readJson(intakePath(c))?.enqueued) return;
+  try {
+    dagu(['enqueue', 'dag-rca', '--params',
+      `LANE=${c.config.name} DAG=${c.dag} RUN_ID=${c.runId} ISSUE=${c.issue ?? ''} KIND=${c.kind}`,
+      '--run-id', intakeId]);
+  } catch (error) {
+    // A lost enqueue response must not submit another run on the next sweep.
+    if (!maybe(() => history('dag-rca', ['--run-id', intakeId]))?.some(row => row.runId === intakeId)) throw error;
+  }
+  directory(dirname(intakePath(c)), { create: true });
+  writeJson(intakePath(c), { enqueued: true, runId: intakeId });
+}
+
+function notifySelfFailure(c, event, reason) {
+  const check = { cause: { evidence: reason }, change: 'Retained the failed RCA run without enqueuing another RCA run',
+    replay: `Dagu reported failure for dag-rca run ${c.runId}` };
+  const admission = admit(c.gate, event, { recordOnly: true });
+  if (admission.action === 'queue') return !['unreadable counter', 'invalid counter'].includes(admission.reason);
+  const key = hash(`${c.dag}:${c.runId}:${c.kind}`);
+  return notifyRun(c, 'RCA workflow failed', `Summary: ${reason}\nReview the retained dag-rca run before retrying.`, true, {
+    gate: c.gate, event, attempt: check, stateFile: join(c.queue, `t3-thread-self-${key}`),
+    untrackedStartFile: join(c.queue, `t3-untracked-self-${key}`),
+  });
+}
+
+function deferSelfFailure(dags, values) {
+  const { 'run-id': runId, kind = 'infrastructure', stage = 'failure' } = values;
+  requireThat(id(runId) && kind === 'infrastructure' && text(stage), 'Invalid RCA workflow failure');
+  directory(join(dags, '.dag-rca'), { create: true });
+  locked(join(dags, '.dag-rca', 'deferred.lock'), () => {
+    const reason = 'The dag-rca workflow failed';
+    const event = { dag: 'dag-rca', runId, retry: { kind, stage, detail: reason } };
+    // Persist before resolving the registration or delivering the notice.
+    recordDeferredIncident(gateDir(dags), event, reason);
+    const c = contextFor(dags, undefined, event.dag, runId, undefined, kind);
+    if (!getHandoff(c)) writeHandoff(c, event.retry);
+    notifySelfFailure(c, { ...event, repo: c.config.repo.toLowerCase(), cause: 'rca.workflow-failed' }, reason);
   });
 }
 
@@ -1112,29 +1242,31 @@ function reconcile(dags) {
     for (const name of lstat(deferred) ? readdirSync(deferred) : []) {
       if (!/^[a-f0-9-]+\.json$/.test(name)) continue;
       const path = join(deferred, name);
+      let dag;
       try {
         const { event, at, reason } = readJson(path);
+        dag = event?.dag;
         const retry = event?.retry;
-        if (!retry || !id(retry.lane) || !id(event.dag) || !id(event.runId) || !kinds.includes(retry.kind)) continue;
-        const c = contextFor(dags, retry.lane, event.dag, event.runId, event.issue ? String(event.issue) : undefined, retry.kind);
-        if (retry.writeHandoff && !getHandoff(c)) {
-          const dir = join(c.state, 'runs', c.runId);
-          directory(dir, { create: true });
-          writeJson(join(dir, `rca-${c.kind}.json`), { dag: c.dag, runId: c.runId, issue: c.issue,
-            stage: retry.stage, detail: retry.detail, releasable: retry.releasable, at });
+        if (!retry || (retry.lane && !id(retry.lane)) || !id(dag) || !id(event.runId) || !kinds.includes(retry.kind)) continue;
+        const issue = event.issue ? String(event.issue) : undefined;
+        if (issue && !positive.test(issue)) continue;
+        const c = contextFor(dags, retry.lane, dag, event.runId, issue, retry.kind);
+        if (dag === 'dag-rca') {
+          if (!getHandoff(c)) writeHandoff(c, retry, at);
+          if (notifySelfFailure(c, { ...event, repo: c.config.repo.toLowerCase(), cause: 'rca.workflow-failed' }, reason)) rmSync(path);
+          continue;
         }
+        if (retry.writeHandoff && !getHandoff(c)) writeHandoff(c, retry, at);
+        let enqueueError;
+        try { if (!retry.enqueued) enqueueAnalysis(c); }
+        catch (error) { enqueueError = error; }
         const noticed = !retry.writeHandoff || notifyRcaOutage(c, c.gate, event, reason);
-        if (!retry.enqueued) {
-          dagu(['enqueue', 'dag-rca', '--params',
-            `LANE=${c.config.name} DAG=${c.dag} RUN_ID=${c.runId} ISSUE=${c.issue ?? ''} KIND=${c.kind}`]);
-          if (!noticed) {
-            retry.enqueued = true;
-            writeJson(path, { event, at, reason });
-          }
-        }
+        if (enqueueError) throw enqueueError;
         if (noticed) rmSync(path);
       } catch (error) {
-        deferredFailures++;
+        // A failed retry of dispatch's own incident must not create another
+        // dispatch failure every sweep. Keep it durable and log the error.
+        if (dag !== 'dispatch' && dag !== 'dag-rca') deferredFailures++;
         console.error(`dag-rca deferred reconciliation (${name}): ${error.message}`);
       }
     }
@@ -1142,22 +1274,23 @@ function reconcile(dags) {
   requireThat(!deferredFailures, `Deferred RCA reconciliation failed for ${deferredFailures} incident(s)`, EXIT.transient);
 }
 
-function enqueueIncident(values) {
+function enqueueIncident(dags, values) {
   const { lane, dag, 'run-id': runId, issue, kind, stage } = values;
-  requireThat(text(lane) && id(dag) && id(runId) && positive.test(issue) && kinds.includes(kind) && text(stage),
-    'rca enqueue --lane FILE --dag DAG --run-id ID --issue NUM --kind KIND --stage STAGE [--releasable] [--detail TEXT]');
-  const config = loadLane(lane);
-  const experiment = dag === `${config.name}-experiment` || kind.startsWith('experiment_');
-  const dir = join(experiment ? config.experimentState : config.state, 'runs', runId);
-  directory(dir, { create: true });
-  writeJson(join(dir, `rca-${kind}.json`), { dag, runId, issue, stage, detail: values.detail,
-    releasable: values.releasable === true, at: new Date().toISOString() });
-  try {
-    dagu(['enqueue', 'dag-rca', '--params', `LANE=${config.name} DAG=${dag} RUN_ID=${runId} ISSUE=${issue} KIND=${kind}`]);
-  } catch (error) {
-    deferRcaOutage({ config, dag, runId, issue }, gateDir(), kind, values.detail, stage, values.releasable === true, error.message);
-    throw error;
-  }
+  requireThat(id(dag) && id(runId) && (!issue || positive.test(issue)) && kinds.includes(kind) && text(stage),
+    'rca enqueue [--lane FILE] --dag DAG --run-id ID [--issue NUM] --kind KIND --stage STAGE [--releasable] [--detail TEXT]');
+  requireThat(dag !== 'dag-rca', 'Use rca fallback for failures of dag-rca itself');
+  const c = contextFor(dags, undefined, dag, runId, issue || undefined, kind);
+  if (lane) requireThat(c.config.laneFile && realpathSync(lane) === realpathSync(c.config.laneFile), 'RCA lane does not match registration');
+  const intake = () => {
+    if (!getHandoff(c)) writeHandoff(c, values);
+    try {
+      enqueueAnalysis(c);
+    } catch (error) {
+      deferRcaOutage(c, c.gate, kind, values.detail, stage, values.releasable === true, error.message);
+    }
+  };
+  directory(c.queue, { create: true });
+  return locked(join(c.queue, 'deferred.lock'), intake);
 }
 
 export function rca(args) {
@@ -1169,8 +1302,9 @@ export function rca(args) {
   requireThat(!extra.length && ['enqueue', 'reconcile', 'checkout', 'collect', 'plan', 'requeue', 'file-issue', 'issue-hygiene',
     'enroll-credential', 'escalate-t3', 'fix-pr', 'verify', 'rereview-retained', 'fallback'].includes(cmd), 'rca COMMAND [--work DIR]');
   const dags = process.env.DAGU_DAGS_DIR || join(process.env.DAGU_HOME || join(process.env.HOME ?? '', '.dagu'), 'dags');
-  if (cmd === 'enqueue') return void enqueueIncident(values);
+  if (cmd === 'enqueue') return void enqueueIncident(dags, values);
   if (cmd === 'reconcile') return reconcile(dags);
+  if (cmd === 'fallback' && values.dag === 'dag-rca') deferSelfFailure(dags, values);
   const work = resolve(values.work ?? '.');
   const evidence = join(work, 'evidence.json');
   const plan = join(work, 'plan.json');
@@ -1181,28 +1315,30 @@ export function rca(args) {
     if (cmd === 'plan') return emit({ route: 'noop' });
     if (cmd === 'fallback') return;
   }
-  const valid = id(lane) && id(dag) && id(runId) && (!issue || positive.test(issue)) && kinds.includes(kind);
+  const valid = (!lane || id(lane)) && id(dag) && id(runId) && (!issue || positive.test(issue)) && kinds.includes(kind);
   if (cmd === 'fallback' && !valid) {
     return void recordDeferredIncident(gateDir(dags), { lane, dag, runId, issue, kind }, 'invalid RCA incident parameters');
   }
   requireThat(valid, 'Invalid RCA lane, DAG, run, issue, or kind');
-  const identity = [lane, dag, runId, issue, kind].join(':');
   let c;
   try {
-    c = { ...contextFor(dags, lane, dag, runId, issue || undefined, kind), identity };
+    c = contextFor(dags, lane, dag, runId, issue || undefined, kind);
   } catch (error) {
     if (cmd !== 'fallback') throw error;
     return void recordDeferredIncident(gateDir(dags),
       { dag, runId, issue: issue ? Number(issue) : undefined, retry: { lane, kind } }, error.message);
   }
+  const { identity } = c;
   if (cmd === 'collect') {
     directory(work, { create: true });
     const e = collect(c);
     const pending = maybe(() => readJson(jobPath(c)));
     if (e.issue?.state !== 'CLOSED' && !pending?.verdict && !resolveFixGate(e.owningRepo)) {
-      e.gateUnavailable = missingFixGate(e.owningRepo.repo);
-      atomicWrite(join(work, 'decision-packet.txt'), packet(c, e, undefined, e.gateUnavailable));
-      console.error(e.gateUnavailable);
+      const reason = missingFixGate(e.owningRepo.repo);
+      if (c.config.laneFile && c.issue) e.gateUnavailable = reason;
+      else e.fixGateUnavailable = reason;
+      atomicWrite(join(work, 'decision-packet.txt'), packet(c, e, undefined, reason));
+      console.error(reason);
     }
     e.analyze = e.issue?.state !== 'CLOSED' && !pending?.verdict && !e.gateUnavailable;
     writeEvidence(evidence, e);
@@ -1212,24 +1348,32 @@ export function rca(args) {
   }
   const e = maybe(() => readEvidence(evidence));
   const saved = maybe(() => readJson(plan));
+  // The DAG supplies its stdout log; standalone CLI callers can supply a work file.
+  const verdictFile = process.env.RCA_VERDICT_FILE ?? join(work, 'verdict.json');
   if (cmd === 'fallback') {
     const handoff = maybe(() => getHandoff(c));
     const incident = e?.identity === identity ? e : { stage: handoff?.stage ?? 'unknown', detail: excerpt(handoff?.detail), releasable: handoff?.releasable };
     if (incident.gateUnavailable || (saved?.identity === identity && saved.gateUnavailable)) return;
     const verdict = saved?.identity === identity ? saved.verdict : e?.identity === identity ?
-      maybe(() => parseVerdict(readFile(join(work, 'verdict.json'), 16384))) : undefined;
+      maybe(() => parseVerdict(readFile(verdictFile, 16384))) : undefined;
     return void apply(c, incident, verdict, work, true);
   }
   requireThat(e?.identity === identity, 'RCA evidence is missing or belongs to another event');
   if (cmd === 'plan') {
     const pending = maybe(() => readJson(jobPath(c)));
-    const verdict = pending?.verdict ?? (e.analyze === false ? undefined : maybe(() => parseVerdict(readFile(join(work, 'verdict.json'), 16384))));
+    let verdict = pending?.verdict;
+    if (verdict == null && e.analyze !== false) {
+      // An unavailable verdict can be deferred; a readable invalid verdict must report its contract error.
+      const source = maybe(() => readFile(verdictFile, 16384));
+      if (source !== undefined) verdict = parseVerdict(source);
+    }
     const cause = pending?.cause ?? causeIdentity(c, e, verdict);
-    requireThat(pending || e.gateUnavailable || e.issue?.state === 'CLOSED' || checkedAttempt(e, verdict, verdict?.change, verdict?.replay),
+    requireThat(pending || e.gateUnavailable || e.issue?.state === 'CLOSED' || checkedAttempt(e, verdict),
       'Missing or invalid checked RCA attempt', EXIT.malformed);
     const noGate = reason => ({ route: 'noop', reason, gateUnavailable: reason });
-    const result = { identity, verdict, ...(e.gateUnavailable ? noGate(e.gateUnavailable) : pending?.done ? { route: 'noop' } :
-      pending ? { route: pending.action === 'enroll_credential' ? 'requeue' : pending.action, reason: pending.reason } : decision(c, e, verdict, cause)) };
+    const { retainedInput, ...result } = { identity, verdict, retainedInput: undefined,
+      ...(e.gateUnavailable ? noGate(e.gateUnavailable) : pending?.done ? { route: 'noop' } :
+      pending ? { route: pending.action === 'enroll_credential' ? 'requeue' : pending.action, reason: pending.reason } : decision(c, e, verdict, cause, work)) };
     if (result.route === 'fix_pr') {
       const fix = readJson(join(work, 'checkout.json'));
       requireThat(fix?.path === join(work, 'checkout') && fix.repo === cause.owner && oid.test(fix.baseCommit), 'Missing isolated fix checkout');
@@ -1240,8 +1384,15 @@ export function rca(args) {
           const reason = missingFixGate(fix.repo);
           atomicWrite(join(work, 'decision-packet.txt'), packet(c, e, verdict, reason));
           console.error(reason);
-          writeJson(plan, { ...result, ...noGate(reason) });
-          return emit({ route: 'noop' });
+          if (c.config.laneFile && c.issue) {
+            writeJson(plan, { ...result, ...noGate(reason) });
+            return emit({ route: 'noop' });
+          }
+          e.fixGateUnavailable = reason;
+          writeEvidence(evidence, e);
+          const reviewed = decision(c, e, verdict, cause, work);
+          writeJson(plan, { ...result, ...reviewed });
+          return emit({ route: reviewed.route });
         }
         const branch = git(fix.path, ['branch', '--show-current']);
         requireThat(head !== fix.baseCommit && id(branch) && branch.startsWith('rca-'), 'Expected a committed fix on an RCA branch');
@@ -1253,7 +1404,7 @@ export function rca(args) {
     }
     writeJson(plan, result);
     if (result.route === 'rereview_retained') {
-      const { path, digest, outcome } = retainedReport(c, work);
+      const { path, digest, outcome } = retainedInput ?? retainedReport(c, work);
       writeJson(join(work, 'retained-input.json'), { path, digest, outcome });
     }
     return emit({ route: result.route });

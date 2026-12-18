@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWrite, directory, EXIT, finalLine, identifier, KitError, lstat, pin, requireThat, run } from './runtime.mjs';
 import { context, emit, oid, readFile, readJson, rolePrompt, writeJson } from './lane.mjs';
-import { git, gitRun, hook, withRun } from './delivery.mjs';
+import { git, gitRun, hook, requireReservedUpgrade, withRun } from './delivery.mjs';
 import { recordHarnessBlock } from './harness-report.mjs';
 import { ciDeadline, land } from './pr-ci.mjs';
 import { deliveryRoutes } from './routing.mjs';
@@ -31,15 +31,19 @@ export function gateDiff(names) {
 export function candidateGate(c, a, call, append) {
   const codeFailed = a.diff.touches_code && call('gate-code', 'gate.log').status !== 0;
   let daguFailed = false;
-  if (a.diff.touches_dagu || a.kit?.source) {
+  if (a.diff.touches_dagu || a.kit?.source || c.upgrade) {
     // The executable and lane configuration stay frozen, but the trusted
     // candidate pin follows the exact base used to compute the diff.
-    const lane = git(c.path, ['--no-replace-objects', 'show', `${a.base}:.dagu/lane.env`]);
-    const pins = lane.split('\n').filter(line => line.startsWith('KIT_VERSION='));
-    const version = pins[0]?.slice('KIT_VERSION='.length);
-    requireThat(pins.length === 1 && version && pin.test(version), 'Invalid KIT_VERSION in validated base', EXIT.unavailable);
+    let version = c.upgrade?.version;
+    if (!c.upgrade) {
+      const lane = git(c.path, ['--no-replace-objects', 'show', `${a.base}:.dagu/lane.env`]);
+      const pins = lane.split('\n').filter(line => line.startsWith('KIT_VERSION='));
+      version = pins[0]?.slice('KIT_VERSION='.length);
+      requireThat(pins.length === 1 && version && pin.test(version), 'Invalid KIT_VERSION in validated base', EXIT.unavailable);
+    }
     const args = [cli, 'dagu-gate', '--repo', c.path, '--version', version];
-    if (a.kit?.vendor) args.push('--verify-package', '--allow-kit-upgrade', '--base', a.base, '--lane-repo', c.config.repo);
+    if (a.kit?.vendor || c.upgrade) args.push('--verify-package', '--allow-kit-upgrade', '--base', a.base, '--lane-repo', c.config.repo);
+    if (c.upgrade) args.push('--release-source', c.upgrade.source, '--release-publication', c.upgrade.publication);
     const result = run(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     append('gate.log', Buffer.concat([result.stdout, result.stderr]));
     requireThat(result.status === 0 || result.status === EXIT.reject, 'Dagu gate could not run', result.status);
@@ -120,6 +124,7 @@ function advance(c, id) {
     return progress('experiment_checked', { passed: true, repair: false, qa_dir: qaDir });
   }
   if (c.step === 'begin') {
+    if (c.upgrade) requireReservedUpgrade(c);
     if (ledger.active === id) {
       requireThat(a?.phase === 'begun' && !ledger.result, 'Attempt has already advanced');
       return emit(a.begin);
@@ -136,7 +141,24 @@ function advance(c, id) {
     if (implement) {
       const issue = readFile(join(c.runState, 'issue.json'));
       const prior = ledger.diagnostics ? `\nPrevious rejection\n${ledger.diagnostics}\n` : '';
-      const brief = `${c.config.repo}#${c.issue} against origin/${c.config.base}.\n\n${issue}\nImplementation attempt ${ledger.count + 1} of ${c.config.max}. Commit the candidate in this checkout.\n${prior}`;
+      let release = '';
+      if (c.upgrade) {
+        const command = lstat(join(c.path, '.dagu/vendor/workflow-kit')) ? 'update' : 'install';
+        const args = [cli, 'vendor', command, '--target', c.path, '--state', join(c.runState, 'kit-release'),
+          '--source', c.upgrade.source, '--publication', c.upgrade.publication, '--lane-repo', c.config.repo];
+        // The worker, not the model, reads the initial bundle and stages the
+        // candidate. A patch conflict is repairable in the lane, not an outage.
+        let staging = '';
+        if (ledger.count === 0) {
+          const result = run(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+          append('gate.log', Buffer.concat([result.stdout, result.stderr]));
+          requireThat(result.status === 0 || result.status === EXIT.reject,
+            'Could not stage the authorized kit release; check worker bundle access and lane inputs (see gate.log)', EXIT.unavailable);
+          staging = `Initial worker staging: ${(result.status === 0 ? result.stdout : result.stderr).toString('utf8').trim()}\n`;
+        }
+        release = `\nVerified worker release: ${c.upgrade.version}. Review and commit the staged update. If lane patches need repair, use the same installer after editing the lane patches; do not fetch private sources or substitute another pin.\n${staging}${[process.execPath, ...args].map(value => "'" + value.replaceAll("'", "'\\''") + "'").join(' ')}\n`;
+      }
+      const brief = `${c.config.repo}#${c.issue} against origin/${c.config.base}.\n\n${issue}${release}\nImplementation attempt ${ledger.count + 1} of ${c.config.max}. Commit the candidate in this checkout.\n${prior}`;
       begin.implementation_dir = stageHandoff(c, prepared.base_commit, join(c.sessions, 'implement'), 'impl', 'Read implementation.md and commit your candidate. Report unavailable prerequisites with a structured BLOCKED verdict.', { 'implementation.md': brief });
     }
     a = { phase: 'begun', begin };
@@ -213,6 +235,7 @@ function advance(c, id) {
     }
     case 'gate': {
       requirePhase(a, 'installed');
+      if (c.upgrade) requireReservedUpgrade(c);
       const gates = candidateGate(c, a, call, append);
       if (gates) return reject('gate', `${gates} rejected the candidate.`, read('gate.log'));
       if (!unchanged(c, a)) return reject('gate', 'Gate changed the validated checkout.', read('gate.log'));

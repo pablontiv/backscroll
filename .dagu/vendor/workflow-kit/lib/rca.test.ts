@@ -5,10 +5,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { commentOnce, gh, issueClose, issueView, notifyRun } from './delivery.mjs';
-import { rca } from './rca.mjs';
+import { parseVerdict, rca, routeVerdict } from './rca.mjs';
 import { chooseIssue } from './select.mjs';
 import { issueHygiene } from './issue-hygiene.mjs';
-import { admit, gateDir, previewNotice } from './rca-gate.mjs';
+import { admit, gateDir, previewNotice, recordDeferredIncident } from './rca-gate.mjs';
 
 const { create, hygieneGh, enqueue } = vi.hoisted(() => ({ create: vi.fn(), hygieneGh: vi.fn(), enqueue: vi.fn() }));
 vi.mock('./runtime.mjs', async importOriginal => {
@@ -138,11 +138,29 @@ esac
   });
 });
 
+const factoryDags = fileURLToPath(new URL('../../factory/dags/', import.meta.url));
+const deferredDir = () => join(gateDir(dags), 'deferred');
+const handoffPath = (dag: string, run: string) => join(dags, '.dag-rca', 'dags', dag, 'runs', run, `rca-${kind}.json`);
+const readPath = (path: string) => JSON.parse(readFileSync(path, 'utf8'));
+const enqueueArgs = (dag: string, run: string, stage = 'failure') =>
+  ['enqueue', '--dag', dag, '--run-id', run, '--kind', kind, '--stage', stage];
+
+function nonLane(dag: string) {
+  const checkout = join(root, dag);
+  file(join(checkout, 'sync', `${dag}.yml`), 'steps: []\n');
+  execFileSync('git', ['init', '-q', '-b', 'trunk', checkout]);
+  execFileSync('git', ['-C', checkout, 'remote', 'add', 'origin', `git@github.com:owner/${dag}.git`]);
+  symlinkSync(join(checkout, 'sync', `${dag}.yml`), join(dags, `${dag}.yml`));
+  return checkout;
+}
+
 function verdict(overrides: Record<string, unknown> = {}) {
-  file(join(work, 'verdict.json'), JSON.stringify({ classification: 'transient', summary: 'Connection failed',
+  const source = JSON.stringify({ classification: 'transient', summary: 'Connection failed',
     root_cause: 'Gateway rejected the connection', change: 'Queried the gateway for the failed connection',
     replay: 'The gateway returned the same connection error', recurrence: false, owner_repo: null, cause_key: null,
-    task_reason: null, ticket_title: '', ticket_body: '', confidence: 0.9, ...overrides }));
+    task_reason: null, ticket_title: '', ticket_body: '', confidence: 0.9, ...overrides });
+  file(join(work, 'verdict.json'), source);
+  return source;
 }
 
 function failureWithLogs() {
@@ -157,6 +175,152 @@ function failureWithLogs() {
     { step: { name: 'land' }, status: 3, error: 'upstream aborted' }], 'a_20261212_140115_265Z_777777');
   snapshot(runDir(), 'incident', [{ step: { name: 'reserve' }, status: 2 }]);
 }
+
+describe('RCA without a delivery lane or issue', () => {
+  it('collects an external registered DAG with no fix gate and escalates three checked attempts', () => {
+    const dag = 'external-sync';
+    const checkout = nonLane(dag);
+    vi.stubEnv('DAG', dag);
+    vi.stubEnv('LANE', '');
+    vi.stubEnv('ISSUE', '');
+    enqueue.mockReturnValue('');
+    const stderr = join(root, 'sync.err');
+    file(stderr, 'Gateway rejected the connection\n');
+    for (const [i, run] of ['first', 'second', 'third'].entries()) {
+      vi.stubEnv('RUN_ID', run);
+      rca([...enqueueArgs(dag, run), '--issue', '']);
+      expect(readPath(handoffPath(dag, run))).toMatchObject({ dag, runId: run, stage: 'failure' });
+      snapshot(join(store, dag, 'dag-runs/2026/12/12', `dag-run_20261212_140014Z_${run}`), run,
+        [{ step: { id: 'sync' }, status: 2, stderr }]);
+      command('collect');
+      expect(read('evidence.json')).toMatchObject({ analyze: true, stage: 'sync', excerpts: ['Gateway rejected the connection'],
+        owningRepo: { repo: 'owner/external-sync', root: checkout, base: 'trunk' }, missingIncident: [],
+        fixGateUnavailable: expect.stringContaining('No resolvable delivery gate') });
+      verdict({ fix_applied: true }); // No fix may proceed without a gate, even if the verdict claims one.
+      command('plan');
+      const route = i === 2 ? 'escalate-t3' : 'requeue';
+      expect(read('plan.json').route).toBe(route.replaceAll('-', '_'));
+      command(route);
+    }
+    expect(enqueue.mock.calls.map(([, args]) => args.slice(2))).toEqual(['first', 'second', 'third'].map(run =>
+      ['enqueue', 'dag-rca', '--params', `LANE=${dag} DAG=${dag} RUN_ID=${run} ISSUE= KIND=${kind}`,
+        '--run-id', expect.stringMatching(/^rca-[a-f0-9]{32}$/)]));
+    expect(issueView).not.toHaveBeenCalled();
+    expect(causeRecords()[0]).toMatchObject({ status: 'escalated', attempts: Array.from({ length: 3 }, () => ({
+      issue: null, stage: 'sync', check: { cause: { evidence: expect.stringContaining('Gateway rejected') },
+        change: expect.any(String), replay: expect.any(String) },
+    })) });
+    expect(notifyRun).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ issue: undefined }),
+      'RCA decision required', expect.stringContaining('Attempt 3:'), true, expect.objectContaining({
+        event: expect.objectContaining({ issue: undefined, runId: 'third' }),
+      }));
+  });
+
+  it('recognizes a queued run after an ambiguous enqueue response', () => {
+    nonLane('dispatch');
+    enqueue.mockImplementationOnce((_bin, args) => {
+      const queuedId = args.at(-1);
+      file(join(root, 'dagu'), `#!/bin/sh
+[ "$3:$4" = history:dag-rca ] || exit 99
+printf '%s\\n' '[{"dagRunId":"${queuedId}","statusLabel":"queued"}]'
+`, 0o755);
+      throw new Error('enqueue response lost');
+    });
+    rca(enqueueArgs('dispatch', 'lost-response'));
+    rca(enqueueArgs('dispatch', 'lost-response'));
+    expect(enqueue).toHaveBeenCalledOnce();
+    expect(() => readdirSync(deferredDir())).toThrow(/ENOENT/);
+  });
+
+  it('keeps RCA self-failures notice-only and retries a pending notice without enqueuing any DAG', () => {
+    nonLane('dag-rca');
+    for (const key of ['LANE', 'DAG', 'RUN_ID', 'ISSUE', 'KIND']) vi.stubEnv(key, '');
+    enqueue.mockReturnValue('');
+    const deliver = vi.fn();
+    vi.mocked(notifyRun).mockImplementationOnce(() => false).mockImplementation((_c, _kind, _message, _rca, options) => {
+      admit(gateDir(dags), options?.event, { deliver });
+      return true;
+    });
+    for (const run of ['rca-first', 'rca-second', 'rca-third']) {
+      rca(['fallback', ...enqueueArgs('dag-rca', run).slice(1)]);
+      expect(readPath(handoffPath('dag-rca', run))).toMatchObject({ dag: 'dag-rca', runId: run });
+    }
+    expect(readdirSync(deferredDir())).toHaveLength(3);
+    expect(notifyRun).toHaveBeenCalledOnce();
+    expect(deliver).not.toHaveBeenCalled();
+    command('reconcile');
+    command('reconcile');
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(readdirSync(deferredDir())).toEqual([]);
+    expect(() => rca(enqueueArgs('dag-rca', 'rca-third'))).toThrow('Use rca fallback');
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+});
+
+describe.skipIf(spawnSync('dagu', ['version']).status !== 0)('factory failure handlers with real Spec 101 execution', () => {
+  const factory = (dag: string) => symlinkSync(join(factoryDags, `${dag}.yaml`), join(dags, `${dag}.yaml`));
+  const stub = (exit: number) => file(join(root, 'dagu'), `#!/bin/sh
+[ "$3:$4" = enqueue:dag-rca ] || exit 99
+printf '%s\\n' "$6" >> "${join(root, 'submit.log')}"
+exit ${exit}
+`, 0o755);
+  function spec(dag: string, name: string, real: string) {
+    const suite = join(dags, `${dag}.test.yaml`);
+    const source = readFileSync(join(factoryDags, `${dag}.test.yaml`), 'utf8').replaceAll('/tmp/fixture-dags', dags);
+    file(suite, `real: [${real}]\n${source}`);
+    const result = spawnSync('dagu', ['test', '--run', name, suite], { cwd: dags, encoding: 'utf8', env: {
+      ...process.env, DAGU_HOME: join(root, 'dagu-home'), DAGU_DAGS_DIR: dags,
+    } });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+  }
+
+  it('retains a dispatch handoff across enqueue outages and only submits it once when reconciliation recovers', () => {
+    factory('dispatch');
+    factory('dag-rca');
+    stub(1);
+    spec('dispatch', '^failed discovery', 'handler_on.failure');
+    const [entry] = readdirSync(deferredDir());
+    const { event, reason } = readPath(join(deferredDir(), entry));
+    expect(event).toMatchObject({ dag: 'dispatch', retry: { kind, stage: 'failure' } });
+    expect(event).not.toHaveProperty('issue');
+    expect(readPath(handoffPath('dispatch', event.runId))).toMatchObject({ stage: 'failure' });
+    spec('dispatch', '^dispatch reconciles RCA', 'rca_reconcile');
+    expect(readdirSync(deferredDir())).toEqual([entry]);
+    stub(0);
+    spec('dispatch', '^dispatch reconciles RCA', 'rca_reconcile');
+    expect(readdirSync(deferredDir())).toEqual([]);
+    recordDeferredIncident(gateDir(dags), event, reason); // Replay the same handoff, not a new incident.
+    spec('dispatch', '^dispatch reconciles RCA', 'rca_reconcile');
+    expect(readdirSync(deferredDir())).toEqual([]);
+    expect(readFileSync(join(root, 'submit.log'), 'utf8').trim().split('\n')).toEqual(Array.from({ length: 3 }, () =>
+      `LANE=dispatch DAG=dispatch RUN_ID=${event.runId} ISSUE= KIND=infrastructure`));
+  });
+
+  it('drains a real RCA workflow failure via dispatch without either one being enqueued', () => {
+    factory('dag-rca');
+    factory('dispatch');
+    stub(0);
+    spec('dag-rca', '^RCA workflow failure', 'handler_on.failure');
+    const [entry] = readdirSync(deferredDir());
+    const { event } = readPath(join(deferredDir(), entry));
+    expect(event).toMatchObject({ dag: 'dag-rca', retry: { kind } });
+    expect(readPath(handoffPath('dag-rca', event.runId))).toMatchObject({ stage: 'failure' });
+    spec('dispatch', '^dispatch reconciles RCA', 'rca_reconcile');
+    expect(readdirSync(deferredDir())).toEqual([]);
+    expect(() => readFileSync(join(root, 'submit.log'))).toThrow(/ENOENT/);
+  });
+
+  it('enqueues issue-hygiene from its real failure handler without an issue', () => {
+    factory('issue-hygiene');
+    factory('dag-rca');
+    stub(0);
+    spec('issue-hygiene', '^planner failure', 'handler_on.failure');
+    const [run] = readdirSync(dirname(dirname(handoffPath('issue-hygiene', 'unused'))));
+    expect(readPath(handoffPath('issue-hygiene', run))).toMatchObject({ dag: 'issue-hygiene', runId: run, stage: 'failure' });
+    expect(readFileSync(join(root, 'submit.log'), 'utf8').trim()).toBe(
+      `LANE=issue-hygiene DAG=issue-hygiene RUN_ID=${run} ISSUE= KIND=infrastructure`);
+  });
+});
 
 describe('RCA collection from Dagu 2.28', () => {
   it('uses the latest recorded attempt and resolves a multiline stage map against numeric node statuses', () => {
@@ -338,7 +502,7 @@ function github() {
       issueDependenciesSummary: { blockedBy: issue.blockers.filter(url => issues.get(url)?.state === 'OPEN').length },
     }]),
   } } }], issue.url.split('/').slice(3, 5).join('/'), 'delivery', String(issue.number));
-  return { first, second, third, issues, label, selectable, loseCreate: () => { lostCreate = true; }, loseRelease: () => { lostRelease = true; } };
+  return { first, second, third, add, issues, label, selectable, loseCreate: () => { lostCreate = true; }, loseRelease: () => { lostRelease = true; } };
 }
 
 function detected(lane = 'example', issue = '42', run = 'incident', overrides: Record<string, unknown> = {}, releasable = false) {
@@ -360,6 +524,48 @@ function fileCause(lane?: string, issue?: string) {
   expect(read('plan.json').route).toBe('file_issue');
   command('file-issue');
 }
+
+describe('RCA verdict contract', () => {
+  it.each([['035FPxOu', false], ['035FQ6vH', undefined]])('does not retry headroom#584 (%s) based on an unverified upstream fix claim', (run, fix_applied) => {
+    detected('example', '584', run, { issue: { state: 'OPEN', rootCause: false } });
+    const source = verdict({ classification: 'systemic-pipeline', owner_repo: 'pablontiv/a4s',
+      cause_key: 'workflow-kit.attempt:stale-pin-after-rebase', summary: 'The rebased candidate failed revalidation',
+      root_cause: 'Revalidation used the old workflow-kit pin. A4S PR #2092 fixed it and Headroom #613 adopted the fix.',
+      change: 'Compared the retained revalidation failure with the merged fix',
+      replay: 'The upstream check accepted the pin from the validated base commit',
+      recurrence: true, ticket_title: '', ticket_body: '', fix_applied });
+    const parsed = parseVerdict(source);
+    expect(routeVerdict(read('evidence.json'), parsed).route).toBe('escalate_t3');
+    command('plan');
+    expect(read('plan.json')).toMatchObject({ route: 'escalate_t3', verdict: parsed });
+  });
+
+  it.each([
+    { ticket_title: '' }, { ticket_body: '' }, { ticket_body: ' ' }, { ticket_body: 'Missing issue sections' },
+  ])('rejects incomplete or malformed systemic tickets: %j', overrides => {
+    detected();
+    const source = verdict({ ...ticket, ...overrides });
+    const error = 'Invalid RCA verdict contract: provide both a non-empty ticket_title and a shape-valid ticket_body';
+    expect(() => parseVerdict(source)).toThrow(error);
+    expect(() => command('plan')).toThrow(error);
+  });
+
+  it.each(['change', 'replay'])('requires a non-empty %s in both the parser and planner', field => {
+    detected();
+    for (const value of [undefined, '', ' ', 1]) {
+      const source = verdict({ [field]: value });
+      const error = `Invalid RCA verdict contract: ${field} must be a non-empty public-safe string`;
+      expect(() => parseVerdict(source)).toThrow(error);
+      expect(() => command('plan')).toThrow(error);
+    }
+  });
+
+  it('surfaces the parse error for readable but invalid JSON', () => {
+    detected();
+    file(join(work, 'verdict.json'), '{');
+    expect(() => command('plan')).toThrow(/^Invalid RCA verdict contract$/);
+  });
+});
 
 describe('autonomous RCA actions', () => {
   it('requeues a shared outage, preserves the normal queue policy, and escalates at the cap', () => {
@@ -525,18 +731,42 @@ describe('autonomous RCA actions', () => {
 
   it.each([
     ['criteria-conflict', 'issue_hygiene'], ['credential-enrollment', 'requeue'],
-    ['new-permission', 'requeue'], ['spending', 'requeue'],
-    ['physical-action', 'requeue'], ['unconfirmed-hardware-cleanup', 'requeue'],
-    ['design', 'requeue'], ['rule-change', 'requeue'],
+    ['new-permission', 'escalate_t3'], ['spending', 'escalate_t3'],
+    ['physical-action', 'escalate_t3'], ['unconfirmed-hardware-cleanup', 'escalate_t3'],
+    ['design', 'escalate_t3'], ['rule-change', 'escalate_t3'],
+    [null, 'escalate_t3'],
   ])('analyzes a task block and routes %s to %s', (task_reason, route) => {
     failureWithLogs();
     file(join(state, 'runs/incident/harness-block.json'), JSON.stringify({ kind: 'task' }));
     command('collect');
     expect(read('evidence.json').taskBlocked).toBe(true);
-    verdict({ classification: 'rule-conflict', task_reason });
+    verdict({ classification: task_reason ? 'rule-conflict' : 'transient', task_reason });
     command('plan');
     expect(read('plan.json').route).toBe(route);
+  });
 
+  it.each([
+    ['Add the full workflow-kit publication commit to #296 and stage its verified bundle and authorization for the delivery worker.', 'new-permission'],
+    ['Configure an absolute KIT_UPGRADE_DIR in the worker.', null],
+    ['Specify one full Workflow-kit publication commit in the issue.', null],
+    ['Stage a readable worker authorization for this repository and issue.', 'credential-enrollment'],
+  ])('preserves the Backscroll #296 hold (3RkgrmgM / 035GV0mMxAv7sETvRRf7Sr): %s', (detail, task_reason) => {
+    const hub = github();
+    const affected = hub.add('https://github.com/owner/example/issues/296');
+    hub.label(affected, 'labeled');
+    const run = '3RkgrmgM';
+    detected('example', '296', run, { taskBlocked: true, detail }, true);
+    verdict({ classification: 'systemic-pipeline', task_reason, fix_applied: false });
+    command('plan');
+    expect(read('plan.json').route).toBe('escalate_t3');
+    command('escalate-t3');
+    command('fallback');
+    sweep();
+    expect(affected.events.map(event => event.event)).toEqual(['labeled']);
+    expect(hub.selectable(affected)).toBeUndefined();
+    expect(notifyRun).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ issue: '296' }),
+      'RCA decision required', expect.stringContaining(detail), true, expect.anything());
+    expect(readFileSync(join(work, 'decision-packet.txt'), 'utf8')).toContain('operator-staged workflow-kit prerequisites');
   });
 });
 
@@ -547,6 +777,96 @@ function causeRecords() {
 }
 
 describe('durable cause recovery', () => {
+  it.each(['unheld', 'held', 'closed', 'write failed', 'response lost'])('reconciles a T3 escalation for an infrastructure issue (%s)', status => {
+    const hub = github();
+    if (status === 'held') hub.label(hub.first, 'labeled', 'operator');
+    for (const runId of ['first', 'second']) admit(gateDir(dags), { repo: 'owner/example', issue: 42, runId });
+    detected();
+    verdict();
+    command('plan');
+    expect(read('plan.json').route).toBe('escalate_t3');
+    // The issue can close between planning the escalation and applying it.
+    if (status === 'closed') hub.first.state = 'CLOSED';
+    const failed = status === 'write failed' || status === 'response lost';
+    if (failed) {
+      const ghImpl = vi.mocked(gh).getMockImplementation()!;
+      vi.mocked(gh).mockImplementationOnce((...args) => {
+        if (status === 'response lost') ghImpl(...args);
+        throw Error('Unconfirmed label write');
+      });
+      expect(() => command('escalate-t3')).toThrow('Unconfirmed label write');
+    } else command('escalate-t3');
+    const packet = readFileSync(join(work, 'decision-packet.txt'), 'utf8');
+    expect(packet).toContain('Cause or issue reached the failure limit');
+    expect(notifyRun).toHaveBeenCalledOnce();
+    if (status === 'write failed') expect(hub.selectable(hub.first)).toBe(42);
+    sweep();
+    expect(notifyRun).toHaveBeenCalledOnce();
+    expect(readFileSync(join(work, 'decision-packet.txt'), 'utf8')).toBe(packet);
+    if (status === 'closed') {
+      expect(hub.first.state).toBe('CLOSED');
+      expect(hub.first.events).toEqual([]);
+    } else {
+      expect(hub.first.events.map(event => [event.event, event.actor.login])).toEqual([
+        ['labeled', status === 'held' ? 'operator' : 'automation'],
+      ]);
+      expect(hub.selectable(hub.first)).toBeUndefined();
+      hub.label(hub.first, 'unlabeled', 'operator');
+      sweep();
+      expect(hub.selectable(hub.first)).toBe(42);
+    }
+    expect(gh).toHaveBeenCalledTimes(status === 'write failed' ? 2 : ['closed', 'held'].includes(status) ? 0 : 1);
+  });
+
+  it.each(['cause', 'issue'])('preserves the Homeserver #800 hold (9EZC6Cso / 035GVXnpFpoN01lvcTGgDb) after a %s notice', dimension => {
+    const hub = github();
+    const affected = hub.add('https://github.com/owner/example/issues/800');
+    const cause = 'kit.worker-inputs';
+    const existingThread = 'homeserver-800-thread';
+    const dir = gateDir(dags);
+    const axis = dimension === 'cause' ? { cause } : { issue: 800 };
+    for (const runId of ['first', 'second', '2VwDdSLt']) {
+      admit(dir, { repo: 'owner/example', runId, ...axis }, { deliver: () => existingThread });
+    }
+    const update = vi.fn();
+    vi.mocked(notifyRun).mockImplementation((_c, _kind, _message, _rca, { event }) => {
+      expect(admit(dir, event, { deliver: update }).action).toBe('already-notified');
+      return true;
+    });
+    hub.label(affected, 'labeled');
+    detected('example', '800', '9EZC6Cso', { taskBlocked: true }, true);
+    // Even a nominally retryable verdict must not release a post-notice hold.
+    verdict({ cause_key: cause, task_reason: 'credential-enrollment', fix_applied: false });
+    command('plan');
+    expect(read('plan.json').route).toBe('escalate_t3');
+    command('escalate-t3');
+    command('fallback');
+    sweep();
+    expect(update).toHaveBeenCalledExactlyOnceWith('already-notified', existingThread);
+    expect(affected.events.map(event => event.event)).toEqual(['labeled']);
+    expect(hub.selectable(affected)).toBeUndefined();
+  });
+
+  it('does not resume a pending requeue after another run opens the issue notice', () => {
+    const hub = github();
+    hub.label(hub.first, 'labeled');
+    detected('example', '42', 'incident', {}, true);
+    verdict();
+    command('plan');
+    expect(read('plan.json').route).toBe('requeue');
+    vi.mocked(issueView).mockImplementationOnce(() => { throw Error('GitHub unavailable'); });
+    command('requeue');
+    expect(hub.selectable(hub.first)).toBeUndefined();
+
+    for (const runId of ['second', 'third']) {
+      admit(gateDir(dags), { repo: 'owner/example', issue: 42, runId }, { deliver: () => 'existing-thread' });
+    }
+    sweep();
+    expect(causeRecords()[0].attempts[0].action).toBe('escalate_t3');
+    expect(hub.first.events.map(event => event.event)).toEqual(['labeled']);
+    expect(notifyRun).toHaveBeenCalledOnce();
+  });
+
   it('uses the same T3 tracking files when a third-attempt notice loses its response', () => {
     const sent = new Map<string, string>();
     vi.mocked(notifyRun).mockImplementation((_, _kind, message, _rca, options) => {
@@ -591,25 +911,29 @@ describe('durable cause recovery', () => {
     expect(notifyRun).toHaveBeenCalledOnce();
   });
 
-  it('opens an RCA thread only on the third credential-enrollment failure', () => {
-    github();
+  it('requeues existing credential enrollment below the limit and retains the third hold', () => {
+    const hub = github();
     for (const [index, run] of ['first', 'second', 'third'].entries()) {
-      detected('example', '42', run, { excerpts: ['The existing credential is not enrolled; HTTP 403'] });
+      hub.label(hub.first, 'labeled');
+      detected('example', '42', run, { taskBlocked: true, excerpts: ['The existing credential is not enrolled; HTTP 403'] }, true);
       verdict({ classification: 'rule-conflict', task_reason: 'credential-enrollment' });
       command('plan');
       const third = index === 2;
       expect(read('plan.json').route).toBe(third ? 'escalate_t3' : 'requeue');
       command(third ? 'escalate-t3' : 'requeue');
+      expect(hub.selectable(hub.first)).toBe(third ? undefined : 42);
       expect(notifyRun).toHaveBeenCalledTimes(third ? 1 : 0);
     }
   });
 
-  it.each([['change', undefined], ['replay', ' ']])('defers an attempt with missing or empty %s', (field, value) => {
+  it.each(['missing', 'unreadable', 'invalid'])('defers an attempt with a %s verdict artifact', status => {
     const hub = github();
     hub.label(hub.first, 'labeled');
     detected('example', '42', 'incident', {}, true);
-    verdict({ [field]: value });
-    expect(() => command('plan')).toThrow('Missing or invalid checked RCA attempt');
+    if (status === 'unreadable') mkdirSync(join(work, 'verdict.json'));
+    // Like homeserver#739 (035FO7SR), the readable verdict claims a fix but omits both checked-attempt fields.
+    if (status === 'invalid') verdict({ classification: 'systemic-pipeline', fix_applied: true, change: undefined, replay: undefined });
+    expect(() => command('plan')).toThrow(status === 'invalid' ? 'Invalid RCA verdict contract: change' : 'Missing or invalid checked RCA attempt');
     command('fallback');
     expect(causeRecords()).toEqual([]);
     expect(hub.selectable(hub.first)).toBeUndefined();
@@ -621,13 +945,16 @@ describe('durable cause recovery', () => {
     });
   });
 
-  it.each(['issue-local', 'ambiguous'])('requeues a low-confidence %s verdict without a thread', classification => {
-    detected();
+  it.each(['issue-local', 'ambiguous'])('retains a low-confidence %s verdict without opening a thread early', classification => {
+    const hub = github();
+    hub.label(hub.first, 'labeled');
+    detected('example', '42', 'incident', {}, true);
     verdict({ classification, confidence: 0.1 });
     command('plan');
-    expect(read('plan.json').route).toBe('requeue');
-    command('requeue');
-    expect(causeRecords()[0]).toMatchObject({ cause: 'fallback-42-implement', attempts: [{ action: 'requeue' }] });
+    expect(read('plan.json').route).toBe('escalate_t3');
+    command('fallback');
+    expect(causeRecords()[0]).toMatchObject({ cause: 'fallback-42-implement', attempts: [{ action: 'escalate_t3' }] });
+    expect(hub.selectable(hub.first)).toBeUndefined();
     expect(notifyRun).not.toHaveBeenCalled();
   });
 });
@@ -648,13 +975,94 @@ function experimentLane(issue: string, run: string, kind: string) {
 }
 
 describe('retained experiment RCA', () => {
-  it.each([['737', 'experiment_escalation', 'FAIL'], ['738', 'experiment_inconclusive', 'PASS']])(
-    're-reviews DHCP fixture issue %s from %s using retained evidence and publishes %s',
-    (issue, kind, outcome) => {
+  it.each([false, true])('hands off criteria hygiene from an experiment (legacy pending request: %s)', legacyPending => {
+    const run = 'experiment-criteria';
+    const kind = 'experiment_escalation';
+    detected('example', '42', run, { identity: `example:example-experiment:${run}:42:${kind}`, taskBlocked: true }, true);
+    const { experimentState } = experimentLane('42', run, kind);
+    const relative = 'rca/hygiene/42.json';
+    const legacyPath = join(experimentState, relative);
+    const legacy = JSON.stringify({ id: `hygiene-rca-${'0'.repeat(32)}`, reason: 'Earlier experiment' });
+    if (legacyPending) file(legacyPath, legacy);
+
+    const hub = github();
+    hub.label(hub.first, 'labeled');
+    hub.first.body = '## Goal\n\nVerify the experiment.\n\n## Acceptance criteria\n\n- [ ] Commit a shell test. Expected: The check passes.';
+    verdict({ classification: 'rule-conflict', task_reason: 'criteria-conflict' });
+    command('plan');
+    enqueue.mockReturnValue('');
+    command('issue-hygiene');
+    expect(enqueue).toHaveBeenCalledOnce();
+    const args = enqueue.mock.calls[0][1];
+    const id = args[args.indexOf('--run-id') + 1];
+    vi.stubEnv('HYGIENE_RCA_REQUEST', id);
+    vi.stubEnv('HYGIENE_ISSUE', '42');
+    vi.stubEnv('HYGIENE_LANE', 'example');
+    hygieneGh.mockImplementation((_, args, _code, options) => {
+      if (args[0] === 'api') return JSON.stringify([[{ number: 42, state: 'open', title: hub.first.title,
+        body: hub.first.body, updated_at: '2026-12-12T14:01:00Z', user: { login: 'operator', type: 'User' } }]]);
+      expect(args.slice(0, 2)).toEqual(['issue', 'edit']);
+      hub.first.body = String(options.input);
+      return '';
+    });
+    issueHygiene(['collect', '--work', work]);
+    expect(read('snapshot.json')).toMatchObject({ rcaRequest: { id }, issues: [{ number: 42 }] });
+    const path = join(state, relative);
+    const request = JSON.parse(readFileSync(path, 'utf8'));
+    expect(request).toMatchObject({ id });
+    expect(request).not.toHaveProperty('result');
+    const adapted = hub.first.body.replace('Commit a shell test', 'Run a disposable shell check outside the repository');
+    file(join(work, 'plan.json'), JSON.stringify([{ number: 42, action: 'edit', body: adapted }]));
+    issueHygiene(['apply', '--work', work]);
+    expect(hub.first.body).toBe(adapted);
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ ...request, result: 'edit' });
+    if (legacyPending) expect(readFileSync(legacyPath, 'utf8')).toBe(legacy);
+  });
+
+  it('does not requeue the inconclusive retained report from homeserver-experiment#749 (035FT9OX)', () => {
+    const issue = '749';
+    const kind = 'experiment_inconclusive';
+    const runs = ['035FT9OX', 'second', 'third'];
+    const { experimentState, dag } = experimentLane(issue, runs[0], kind);
+    const affected = { number: Number(issue), url: `https://github.com/owner/example/issues/${issue}`,
+      state: 'OPEN', title: 'Test Android on the Pixel', body: '', labels: [] };
+    vi.mocked(issueView).mockReturnValue(affected);
+    const inconclusive = 'VERDICT: INCONCLUSIVE\nSummary: Retained measurements cannot establish a result.\n\nThe capture lacks the required measurements.\n';
+
+    for (const [index, run] of runs.entries()) {
+      const third = index === 2;
+      detected('example', issue, run, { identity: `example:${dag}:${run}:${issue}:${kind}`,
+        stage: 'review_report', detail: 'Retained measurements cannot establish a result' });
+      vi.stubEnv('DAG', dag);
+      vi.stubEnv('KIND', kind);
+      // A draft takes precedence even when the original report has a binary verdict.
+      file(join(experimentState, 'runs', run, 'report.md'), third ? inconclusive.replace('INCONCLUSIVE', 'PASS') : inconclusive);
+      if (third) file(join(work, 'retained-report.md'), inconclusive);
+      verdict({ classification: 'review-only' });
+      command('plan');
+      expect(read('plan.json').route).toBe('escalate_t3');
+      expect(() => read('retained-input.json')).toThrow(/ENOENT/);
+      command('escalate-t3');
+      command('plan');
+      expect(read('plan.json').route).toBe('noop');
+      expect(notifyRun).toHaveBeenCalledTimes(third ? 1 : 0);
+    }
+    expect(causeRecords()[0].attempts.map(attempt => attempt.action)).toEqual(Array(3).fill('escalate_t3'));
+    expect(commentOnce).not.toHaveBeenCalled();
+    expect(issueClose).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['737', 'experiment_escalation', 'FAIL', false], ['737', 'experiment_escalation', 'FAIL', true],
+    ['738', 'experiment_inconclusive', 'PASS', false], ['738', 'experiment_inconclusive', 'PASS', true],
+  ])(
+    're-reviews DHCP fixture issue %s from %s and publishes %s (corrected draft: %s)',
+    (issue, kind, outcome, corrected) => {
       const run = 'dhcp-rejected';
       const { laneFile, experimentState, runDir, dag } = experimentLane(issue, run, kind);
-      const retained = 'VERDICT: INCONCLUSIVE\nSummary: DHCP evidence needs a fresh review.\n\nThe retained capture contains the response.\n';
-      const draft = retained.replace('INCONCLUSIVE', outcome);
+      const report = `VERDICT: ${outcome}\nSummary: DHCP evidence needs a fresh review.\n\nThe retained capture contains the response.\n`;
+      const retained = corrected ? report.replace(outcome, 'INCONCLUSIVE') : report;
       file(join(runDir, 'report.md'), retained);
       file(join(runDir, 'experiment.json'), '{"phase":"rejected"}');
       file(join(runDir, 'offline.log'), 'The DHCP criterion can be evaluated from the retained capture.');
@@ -666,7 +1074,8 @@ describe('retained experiment RCA', () => {
       rca(['enqueue', '--lane', laneFile, '--run-id', run, '--dag', dag, '--issue', issue, '--kind', kind,
         '--stage', 'review_report', '--detail', 'DHCP review rejected', '--releasable']);
       expect(enqueue).toHaveBeenCalledWith(expect.anything(), ['--context', 'local', 'enqueue', 'dag-rca', '--params',
-        `LANE=example DAG=${dag} RUN_ID=${run} ISSUE=${issue} KIND=${kind}`], expect.anything(), expect.anything());
+        `LANE=example DAG=${dag} RUN_ID=${run} ISSUE=${issue} KIND=${kind}`, '--run-id', expect.stringMatching(/^rca-/)],
+      expect.anything(), expect.anything());
       const url = `https://github.com/owner/example/issues/${issue}`;
       const affected = { number: Number(issue), url, state: 'OPEN', title: 'Test DHCP', body: '', labels: [{ name: 'blocked' }] };
       vi.mocked(issueView).mockReturnValue(affected);
@@ -687,13 +1096,15 @@ describe('retained experiment RCA', () => {
           .map(path => expect.objectContaining({ path: join(runDir, path) })),
       ) });
       expect(read('evidence.json').logFiles).toContainEqual(expect.objectContaining({ path: join(experimentState, 'pi', run, 'reviewer') }));
-      file(join(work, 'retained-report.md'), draft);
+      if (corrected) file(join(work, 'retained-report.md'), report);
       verdict({ classification: 'review-only' });
       command('plan');
       expect(read('plan.json').route).toBe('rereview_retained');
-      file(join(work, 'retained-review.txt'), `REPORT SHA256: ${read('retained-input.json').digest}\nAPPROVE ${outcome}\n`);
+      const input = read('retained-input.json');
+      expect(input).toMatchObject({ outcome, path: corrected ? join(work, 'retained-report.md') : join(runDir, 'report.md') });
+      file(join(work, 'retained-review.txt'), `REPORT SHA256: ${input.digest}\nAPPROVE ${outcome}\n`);
       command('rereview-retained');
-      expect(commentOnce).toHaveBeenCalledWith(expect.anything(), 'experiment', expect.stringContaining(draft));
+      expect(commentOnce).toHaveBeenCalledWith(expect.anything(), 'experiment', expect.stringContaining(report));
       expect(issueClose).toHaveBeenCalledOnce();
       expect(affected.labels).toEqual([]);
       expect(causeRecords()[0].attempts[0]).toMatchObject({ action: 'rereview_retained', verified: true });
@@ -844,11 +1255,11 @@ describe('isolated fix replay', () => {
       sweep();
     }
     expect(job()).toMatchObject({ action: 'fix_pr', fixPr: pr, done: true });
-    expect(hub.first.labels).toEqual([]);
     if (failure) {
       expect(causeRecords()[0]).toMatchObject({ status: 'escalated', attempts: [{}, {},
         { verified: false, fixFailure: failure, check: { replay: expect.stringContaining(failure) } }] });
-      expect(hub.selectable(hub.first)).toBe(42);
+      expect(hub.first.labels).toEqual([{ name: 'blocked' }]);
+      expect(hub.selectable(hub.first)).toBeUndefined();
       expect(notifyRun).toHaveBeenCalledOnce();
       expect(vi.mocked(notifyRun).mock.calls[0][2]).toContain('Attempt 3: example run incident, issue 42, stage implement');
       const prActions = vi.mocked(gh).mock.calls.filter(([, args]) => args[0] === 'pr' && ['checks', 'merge'].includes(args[1]));
@@ -859,6 +1270,8 @@ describe('isolated fix replay', () => {
       expect(notifyRun).toHaveBeenCalledOnce();
       return;
     }
+    expect(hub.first.labels).toEqual([]);
+    expect(hub.selectable(hub.first)).toBe(42);
     if (interruption === 'pending') {
       const calls = vi.mocked(gh).mock.calls.filter(([, args]) => args[0] === 'pr').map(([, args]) => args).slice(-3);
       expect(calls.map(args => args[1])).toEqual(['view', 'merge', 'view']);
@@ -876,14 +1289,14 @@ describe('isolated fix replay', () => {
     detected('example', '42', 'returned');
     verdict({ classification: 'ambiguous', owner_repo: 'owner/example', cause_key: 'fixture.marker' });
     command('plan');
-    command('requeue');
+    command('escalate-t3');
     expect(causeRecords()[0]).toMatchObject({ status: 'reopened', attempts: [{ verified: true }, { recurrence: true, verified: false }] });
     expect(notifyRun).not.toHaveBeenCalled();
 
     detected('example', '42', 'returned-again');
     verdict({ classification: 'ambiguous', owner_repo: 'owner/example', cause_key: 'fixture.marker' });
     command('plan');
-    command('requeue');
+    command('escalate-t3');
     expect(notifyRun).not.toHaveBeenCalled();
     expect(causeRecords()[0]).toMatchObject({ status: 'reopened', attempts: [{}, {}, {}] });
   });

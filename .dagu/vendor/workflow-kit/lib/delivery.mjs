@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, lstat, positive, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
 import { context, emit, json, oid, readFile, readJson, writeJson } from './lane.mjs';
 import { findIssue } from './select.mjs';
+import { upgradeLabel } from './kit-admission.mjs';
 import { coolingDown, recordInfrastructure } from './infra-cooldown.mjs';
 import { requestIssueHygiene } from './issue-hygiene.mjs';
 import { postLandHostSetup, postLandHostSetupHeading } from './issue-shape.mjs';
@@ -22,7 +23,7 @@ const issueUrl = c => `https://github.com/${c.config.repo}/issues/${c.issue}`;
 export function selectRun(c) {
   if (c.experiment && c.config.experimentLiveHost && !c.issue) return emit({ number: 0 });
   const number = findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue,
-    c.config.infraCooldown ? c.state : undefined, c.experiment ? undefined : () => requestIssueHygiene(c.config));
+    c.config.infraCooldown ? c.state : undefined, c.experiment ? undefined : () => requestIssueHygiene(c.config), upgradeDir(c));
   emit(number === undefined ? { number: 0 } : { number });
 }
 
@@ -37,10 +38,25 @@ function owned(c, issue) {
   return { issue, path, branch, checkout: c.config.checkout };
 }
 
+const upgradeDir = c => c.config.env.KIT_UPGRADE_DIR ?? process.env.KIT_UPGRADE_DIR;
+const sameUpgrade = (a, b) => a?.source === b?.source && a?.publication === b?.publication && a?.version === b?.version;
+
+function eligibleUpgrade(c) {
+  let upgrade;
+  requireThat(findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue,
+    undefined, undefined, upgradeDir(c), release => { upgrade = release; }) === Number(c.issue),
+  'Issue is no longer eligible; see selector hold diagnostics', EXIT.transient);
+  return upgrade;
+}
+
+export function requireReservedUpgrade(c) {
+  requireThat(sameUpgrade(c.upgrade, eligibleUpgrade(c)),
+    'Kit upgrade authorization changed; start a fresh run for the new publication', EXIT.transient);
+}
+
 export function reserve(c) {
   const r = owned(c, c.issue);
-  requireThat(findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue) === Number(c.issue),
-    'Issue is no longer eligible', EXIT.transient);
+  const upgrade = eligibleUpgrade(c);
   directory(c.state, { create: true });
   locked(c.state, () => {
     requireThat(c.experiment || !c.config.infraCooldown || !coolingDown(c.state, r.issue),
@@ -54,10 +70,11 @@ export function reserve(c) {
     requireThat(!lstat(lease) || readFile(lease, 1024).trim() === c.runId, 'Issue is reserved by another run', EXIT.transient);
     const existing = readJson(c.reservation);
     requireThat(!lstat(join(c.runState, 'cleaned.json')), 'Use a fresh root run ID after cleanup');
-    if (existing) requireThat(sameReservation(existing, r), 'Run already owns a different checkout');
+    if (existing) requireThat(sameReservation(existing, r) && sameUpgrade(existing.upgrade, upgrade),
+      'Run already owns a different checkout or kit publication');
     else {
       requireThat(!lstat(r.path) && !lstat(join(c.runState, 'checkout-started')), 'Reserved checkout path already exists', EXIT.unavailable);
-      writeJson(c.reservation, r);
+      writeJson(c.reservation, { ...r, upgrade });
     }
     atomicWrite(lease, `${c.runId}\n`);
   }, true);
@@ -76,7 +93,7 @@ export function reservation(c, optional = false) {
   const expected = owned(c, saved.issue);
   requireThat(sameReservation(saved, expected), 'Invalid checkout reservation');
   directory(dirname(expected.path));
-  return expected;
+  return { ...expected, upgrade: saved.upgrade };
 }
 
 export function gitEnv() {
@@ -239,7 +256,8 @@ export function prepareRun(c) {
     typeof snapshot.title === 'string' && typeof snapshot.body === 'string' && Array.isArray(snapshot.comments) &&
     Array.isArray(snapshot.labels) && snapshot.labels.every(label => text(label?.name)) &&
     !snapshot.labels.some(({ name }) => name === 'blocked' || name === 'deferred') &&
-    snapshot.labels.some(({ name }) => name === 'experiment') === c.experiment;
+    snapshot.labels.some(({ name }) => name === 'experiment') === c.experiment &&
+    snapshot.labels.some(({ name }) => name === upgradeLabel) === Boolean(c.upgrade);
   requireThat(eligible, 'Issue changed or selected snapshot is malformed', EXIT.transient);
   writeJson(join(c.runState, 'issue.json'), snapshot);
   writeJson(prepared, result);
@@ -282,7 +300,8 @@ export function notifyRun(c, kind, message, rca = false, options = {}) {
   let { required = false, stateFile, untrackedStartFile } = options;
   const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
   const issue = c.issue || 'unknown';
-  const args = ['notify', '--required', '--project', c.config.root, '--title', `${c.config.name} ${kind} (#${issue})`];
+  const title = `${c.config.name} ${kind}${c.issue ? ` (#${c.issue})` : ''}`;
+  const args = ['notify', '--required', '--project', c.config.root, '--title', title];
   if (rca && c.state) {
     const runDir = join(c.state, 'runs', c.runId);
     stateFile ??= c.issue ? join(c.state, `t3-thread-issue-${c.issue}`) : join(runDir, `t3-thread-${c.dag}`);
@@ -300,7 +319,7 @@ export function notifyRun(c, kind, message, rca = false, options = {}) {
     'attempt-record': attempt && JSON.stringify(attempt), 'retry-incident': event?.retry && JSON.stringify(event.retry) })) {
     if (value) args.push(`--${flag}`, value);
   }
-  const input = rca ? `[dag-rca]\ndag: ${c.dag}\nrepo: ${c.config.repo}\nrun_id: ${c.runId}\nissue: ${issue}\n${message}\nApply dag-rca. Link any root-cause issue as a native Blocked by dependency.\n` : message;
+  const input = rca ? `[dag-rca]\ndag: ${c.dag}\nrepo: ${c.config.repo}\nrun_id: ${c.runId}\nissue: ${c.issue ?? ''}\n${message}\nApply dag-rca.${c.issue ? ' Link any root-cause issue as a native Blocked by dependency.' : ''}\n` : message;
   let status;
   let failure;
   try {
@@ -350,7 +369,9 @@ export function deferRcaOutage(c, gate, kind, detail, stage, releasable, failure
 export function notifyRcaOutage(c, gate, event, failure) {
   const attempt = { cause: { evidence: failure }, change: 'Attempted RCA enqueue and retained the handoff for reconciliation',
     replay: `RCA intake failed for ${c.dag} run ${c.runId}: ${failure}` };
-  if (!validateAttemptRecord(attempt).valid || admit(gate, event, { recordOnly: true }).action === 'queue') return true;
+  if (!validateAttemptRecord(attempt).valid) return false;
+  const admission = admit(gate, event, { recordOnly: true });
+  if (admission.action === 'queue') return !['unreadable counter', 'invalid counter'].includes(admission.reason);
   const key = createHash('sha256').update(`${event.repo}:${event.cause}:${event.runId}`).digest('hex');
   return notifyRun(c, 'RCA intake unavailable',
     `Summary: ${failure}\nThe original incident was saved for reconciliation.\n${event.retry.detail ?? ''}`, true, {
