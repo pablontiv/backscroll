@@ -84,7 +84,13 @@ proof=$(cd "$(dirname "$0")/.." && pwd)
 echo "$*" >> "$proof/gh-calls"
 case "$1:$2" in
   issue:view)
-    printf '{"number":%s,"title":"Fixture","body":"","state":"OPEN","url":"https://github.com/fixture/lane/issues/%s","labels":[]}\n' "$3" "$3"
+    labels='[]'
+    if [[ -f "$proof/blocked-$3" ]]; then labels='[{"name":"blocked"}]'; fi
+    printf '{"number":%s,"title":"Fixture","body":"","state":"OPEN","url":"https://github.com/fixture/lane/issues/%s","labels":%s}\n' "$3" "$3" "$labels"
+    ;;
+  issue:edit)
+    [[ "$3" =~ ^https://github.com/fixture/lane/issues/([0-9]+)$ && "$4" == --add-label=blocked ]]
+    touch "$proof/blocked-\${BASH_REMATCH[1]}"
     ;;
   pr:list) echo '[]' ;;
   pr:create) cat > /dev/null; echo https://github.com/fixture/lane/pull/1 ;;
@@ -202,6 +208,7 @@ const git = (cwd, ...args) => execFileSync('git', args, {cwd, encoding:'utf8'}).
 const checkout = join(work, 'checkout');
 if (fs.existsSync(join(work, 'qa-input.txt'))) {
   const head = git(checkout, 'rev-parse', 'HEAD');
+  assert.equal(JSON.parse(read('plan.json')).verdict.cause_key, config.key);
   assert.ok(read('qa-input.txt').includes('Commit: ' + head));
   assert.ok(read('qa-input.txt').includes('+++ b/' + config.file));
   assert.equal(fs.readFileSync(join(checkout, config.file), 'utf8'), config.good);
@@ -228,6 +235,11 @@ if (fs.existsSync(join(work, 'qa-input.txt'))) {
   fs.writeFileSync(join(checkout, config.file), config.good);
   git(checkout, 'add', config.file);
   git(checkout, '-c', 'user.name=Fixture', '-c', 'user.email=rca@example.test', 'commit', '-m', 'Repair diagnosed defect');
+  assert.ok(process.argv.some(arg => arg.includes('Never create or modify verdict.json. Return the verdict only as your final')));
+  // Reproduce the old artifact collision: Dagu's redirected stdout overwrote
+  // only the prefix of this longer agent-written file.
+  fs.writeFileSync(join(work, 'verdict.json'), JSON.stringify({draft: 'x'.repeat(4096)}));
+  console.error('Synthetic analyze diagnostic (stderr only)');
   console.log(JSON.stringify({...config.verdict, classification:'systemic-pipeline',
     root_cause:config.symptom, cause_key:config.key, fix_applied:true, fix_branch:'rca-repair',
     change:'Committed a repair to ' + config.file, replay:'The original run recorded: ' + config.symptom,
@@ -266,7 +278,8 @@ test.runIf(hasDagu).each(defects)('the real RCA DAG repairs $name with base, fix
     ok(returned.command('collect'));
     expect(json(join(returned.work, 'evidence.json')).knownCauses[0].status).toBe('fixed');
     returned.diagnose({ cause_key: defect.key, root_cause: defect.symptom });
-    expect(returned.apply()).toBe('requeue');
+    expect(returned.apply()).toBe('escalate_t3');
+    expect(existsSync(join(root, `blocked-${defect.issue}`))).toBe(true);
     expect(causes()[0]).toMatchObject({ status: 'reopened', attempts: [{ verified: true }, { recurrence: true }] });
     expect(json(join(queue, 'gate/counters.json'))[`cause:fixture/lane:${defect.key}`])
       .toMatchObject({ allRuns: ['broken', 'returned'], cycleRuns: ['returned'], notified: false });
@@ -361,13 +374,14 @@ test('three cause names on one issue open one thread and a later run updates tha
   for (const [index, name] of ['first', 'second', 'third', 'fourth'].entries()) {
     const item = incident(name);
     ok(item.command('collect'));
-    item.diagnose({ cause_key: name });
-    expect(item.apply()).toBe(index === 2 ? 'escalate_t3' : 'requeue');
+    item.diagnose({ classification: 'transient', cause_key: name });
+    expect(item.apply()).toBe(index >= 2 ? 'escalate_t3' : 'requeue');
     expect(notices().filter(call => call.startsWith('thread start'))).toHaveLength(index < 2 ? 0 : 1);
     ok(item.command('fallback'));
   }
   expect(notices()).toHaveLength(2);
   expect(notices()[1]).toBe('thread send proof-thread -');
+  expect(read(join(root, 'gh-calls')).match(/--add-label=blocked/g)).toEqual(['--add-label=blocked']);
 });
 
 test.each([
@@ -381,7 +395,8 @@ test.each([
   const first = incident('label');
   ok(first.command('collect'));
   first.diagnose({ task_reason: reason, root_cause: evidence });
-  expect(first.apply()).toBe('requeue');
+  expect(first.apply()).toBe('escalate_t3');
+  expect(read(join(first.work, 'decision-packet.txt'))).toContain('Decision Packet');
   expect(notices()).toEqual([]);
   const second = incident('verified', '42', evidence);
   ok(second.command('collect'));
@@ -412,7 +427,7 @@ test('a failed factory canary is a registered RCA origin without an issue', () =
     repository: 'fixture/a4s', stage: 'verify_notice_limit', detail: 'The scheduled RCA notice canary failed',
   });
   item.diagnose({ owner_repo: 'fixture/a4s', cause_key: 'canary.notice-limit' });
-  expect(item.apply()).toBe('requeue');
+  expect(item.apply()).toBe('escalate_t3');
   expect(notices()).toEqual([]);
 });
 

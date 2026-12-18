@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { parseEnv } from 'node:util';
 import { gitRun } from './delivery.mjs';
+import { publicationRelease } from './kit-admission.mjs';
+import { oid } from './lane.mjs';
 import { auditLaneNotices } from './notice-audit.mjs';
 import { directory, EXIT, KitError, lstat, options, pin, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
 
@@ -11,10 +13,11 @@ const vendor = '.dagu/vendor/workflow-kit';
 const a4sRepo = 'pablontiv/a4s';
 const a4sMain = 'refs/remotes/origin/main';
 
-function packageGit(root) {
+export function packageGit(root, index = undefined) {
   return (args, input = undefined) => run('git', ['-c', 'core.fsmonitor=false', '-C', root, ...args], {
     input, stdio: ['pipe', 'pipe', 'pipe'],
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' },
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
+      ...(index ? { GIT_INDEX_FILE: index } : {}) },
   });
 }
 
@@ -104,30 +107,34 @@ function checkCandidate(root, expected, env) {
 
 // The delivery engine supplies the lane identity from its frozen config. For
 // direct invocations, recognize the canonical A4S origin (HTTPS or SSH).
-function isA4sLane(root, laneRepo) {
+export function isA4sLane(root, laneRepo = undefined) {
   if (laneRepo !== undefined) return laneRepo.toLowerCase() === a4sRepo;
   const origin = packageGit(root)(['config', '--local', '--get', 'remote.origin.url']);
   return origin.status === 0 && /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)pablontiv\/a4s(?:\.git)?\/?$/i.test(origin.stdout.toString('utf8').trim());
 }
 
-function pinnedPackageMismatch(root, base, laneRepo) {
+function pinnedPackageMismatch(root, base, laneRepo, source, publication) {
   const pins = readFileSync(join(root, '.dagu/lane.env'), 'utf8').split('\n').filter(line => line.startsWith('KIT_VERSION='));
   const candidate = pins.length === 1 ? pins[0].slice('KIT_VERSION='.length) : '';
   if (!pin.test(candidate)) return 'Invalid KIT_VERSION in .dagu/lane.env';
   const sha = candidate.slice('a4s@'.length);
-  if (isA4sLane(root, laneRepo)) {
+  const a4s = isA4sLane(root, laneRepo);
+  if (a4s && !source) {
     return comparePackage(root, packageGit(root), sha, base, `the base ${base}`, false);
   }
   const scratch = mkdtempSync(join(tmpdir(), 'workflow-kit-package-'));
   try {
     const git = packageGit(scratch);
     requireThat(git(['init', '--bare', '--object-format=sha1']).status === 0, 'Could not initialize temporary A4S repository', EXIT.unavailable);
-    // Fetch only the canonical main ref, not the candidate's pin or lane origin.
-    // Use the worker's Git credentials for the private upstream repository.
-    // Detached auto-maintenance can keep writing after fetch exits and race cleanup.
-    const fetch = gitRun(scratch, ['fetch', '--no-tags', '--no-auto-maintenance', `https://github.com/${a4sRepo}.git`, `refs/heads/main:${a4sMain}`], { stdio: ['ignore', 'pipe', 'pipe'] });
-    requireThat(fetch.status === 0, `Could not fetch A4S main: ${fetch.stderr.toString('utf8').trim()}`, EXIT.unavailable);
-    return comparePackage(root, git, sha, a4sMain, 'A4S main', true);
+    // Only trusted inputs choose the source/ref; never fetch the candidate pin.
+    // Use a scratch object store because applying lane patches can write blobs.
+    const ref = source ? 'refs/workflow-kit/approved-publication' : a4sMain;
+    const fetch = gitRun(scratch, ['fetch', '--no-tags', '--no-auto-maintenance', '--', source ?? `https://github.com/${a4sRepo}.git`,
+      `${publication ?? 'refs/heads/main'}:${ref}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+    requireThat(fetch.status === 0, source ? 'Could not read the approved staged workflow-kit publication' :
+      `Could not fetch A4S main: ${fetch.stderr.toString('utf8').trim()}`, EXIT.unavailable);
+    if (source && publicationRelease(scratch, publication).sha !== sha) return 'Candidate pin differs from the approved staged release';
+    return comparePackage(root, git, sha, ref, source ? 'the approved staged publication' : 'A4S main', !a4s);
   } finally {
     try { rmSync(scratch, { recursive: true, force: true }); }
     catch (error) {
@@ -173,9 +180,9 @@ function comparePackage(root, git, sha, ref, refLabel, applyLanePatches) {
   return '';
 }
 
-function patchExpectedPackage(root, git, expected) {
+export function patchExpectedPackage(root, git, expected) {
   const dir = join(root, '.dagu/vendor');
-  const patches = readdirSync(dir).filter(name => /^workflow-kit-.*\.patch$/.test(name)).sort();
+  const patches = (lstat(dir) ? readdirSync(dir) : []).filter(name => /^workflow-kit-.*\.patch$/.test(name)).sort();
   if (!patches.length) return '';
   // Apply in the scratch index, not in either checkout. The gate verifies
   // the generated VERSION and SHA256SUMS separately from the runtime files.
@@ -200,17 +207,23 @@ function patchExpectedPackage(root, git, expected) {
 
 export function daguGate(args) {
   const { values } = options(args, { repo: { type: 'string' }, version: { type: 'string' }, base: { type: 'string' }, 'lane-repo': { type: 'string' },
-    'verify-package': { type: 'boolean' }, 'allow-kit-upgrade': { type: 'boolean' } });
+    'verify-package': { type: 'boolean' }, 'allow-kit-upgrade': { type: 'boolean' },
+    'release-source': { type: 'string' }, 'release-publication': { type: 'string' } });
   const root = resolve(values.repo ?? process.cwd());
   const version = values.version ?? process.env.A4S_WORKFLOW_KIT_VERSION;
   requireThat(typeof version === 'string' && pin.test(version), 'dagu-gate [--repo DIR] --version a4s@SHA (or A4S_WORKFLOW_KIT_VERSION) [--verify-package --base REF [--lane-repo OWNER/REPO]]');
   requireThat(!values['allow-kit-upgrade'] || values['verify-package'], '--allow-kit-upgrade requires --verify-package');
   requireThat(!values['verify-package'] || text(values.base), '--verify-package requires --base');
+  const source = values['release-source'];
+  const publication = values['release-publication'];
+  requireThat(source === undefined && publication === undefined ||
+    source && isAbsolute(source) && publication && oid.test(publication) && values['verify-package'],
+  'Staged release verification requires an absolute --release-source, full --release-publication and --verify-package');
   directory(root);
   try {
-    withTemporaryDaguHome(env => checkCandidate(root, values['allow-kit-upgrade'] ? '' : version, env));
+    withTemporaryDaguHome(env => checkCandidate(root, values['allow-kit-upgrade'] && !source ? '' : version, env));
     if (values['verify-package']) {
-      const mismatch = pinnedPackageMismatch(root, /** @type {string} */ (values.base), values['lane-repo']);
+      const mismatch = pinnedPackageMismatch(root, /** @type {string} */ (values.base), values['lane-repo'], source, publication);
       if (mismatch) throw new KitError(EXIT.reject, mismatch);
     }
   } catch (error) {

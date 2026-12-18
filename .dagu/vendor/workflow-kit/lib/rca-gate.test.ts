@@ -121,6 +121,12 @@ test.each([
   expect(admit(dir, incident('b', { operatorReason, operatorEvidence })).action).toBe('already-notified');
 });
 
+test('kit prerequisites need observed failures, not merely a mention of the inputs', () => {
+  const dir = fresh();
+  expect(admit(dir, incident('first', { operatorEvidence: 'Verified KIT_UPGRADE_DIR, publication commit and worker grant; gateway timed out' })).action).toBe('queue');
+  expect(admit(dir, incident('second', { operatorEvidence: 'The worker grant is missing' })).action).toBe('notify');
+});
+
 test('exports the four supported operator reasons', () => {
   expect(OPERATOR_REASONS).toEqual(['new-permission', 'spending', 'physical-action', 'unconfirmed-live-cleanup']);
 });

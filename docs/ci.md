@@ -96,6 +96,12 @@ Run `bash .dagu/gate.sh verify` to check the [workflow-kit pin](../.dagu/lane.en
 
 The `queue-policy` job pins Node 22 and runs `bash .dagu/tests/queue-policy.test.sh`, which also runs in the lane's Dagu gate. The [vendored eligibility suite](../.dagu/vendor/a4s/README.md) mocks GitHub and checks issue selection and lifecycle. It invokes [`.dagu/queue-conformance-lifecycle.sh`](../.dagu/queue-conformance-lifecycle.sh) to seed a temporary reservation and attempt ledger, adapt the mock comment response with `jq`, and call the same `delivery escalate` and `delivery close` commands used by the DAG. The test also checks that `next-issue.sh --policy-version` prints `1` with a Node-only PATH. The vendored `auditLaneNotices` check fails the job if it finds a direct notice that could bypass the RCA gate.
 
+### Workflow-kit pin upgrades
+
+The worker must admit the `kit-upgrade` issue against the operator-staged `KIT_UPGRADE_DIR` before fetching the release or opening an attempt. The grant must match the issue's full publication commit and the verified release source pin. From a checkout with the upgrade-aware kit, use the admitted local source and publication with `node .dagu/vendor/workflow-kit/cli.mjs vendor update --target REPO --state RUN_DIR --source A4S_BARE_REPO --publication SHA`. Keep `RUN_DIR` outside the checkout and reuse it for retries so they use the original publication. The running workflow keeps its frozen kit.
+
+Validate the update and rollback in disposable checkouts. For archive fixtures that check exact permissions, use `git -c tar.umask=0022 archive` and extract with `tar -xp`; a restrictive fixture umask otherwise masks the released modes. Run the gate from the fixture repository root, not the parent scratch directory. For admission fixtures, a well-formed grant with the wrong source pin reaches release verification and produces the re-stage/source-pin hold. A malformed grant or mismatched publication produces the authorization hold instead.
+
 The delivery run evaluates the reviewed PR head with workflow-kit's protected-branch checks and the lane's extra required `candidate` check. If `main` moves, the child attempt revalidates against the new base before a guarded squash merge. The root closes the issue after the kit records the confirmed commit.
 
 ## Test execution design

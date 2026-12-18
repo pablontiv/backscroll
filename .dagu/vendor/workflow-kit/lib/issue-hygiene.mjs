@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { issueShapeErrors } from './issue-shape.mjs';
+import { issueBodyLimit, issueShapeErrors } from './issue-shape.mjs';
 import { emit, json, loadLane, readFile, readJson, writeJson } from './lane.mjs';
 import { checked, directory, EXIT, identifier, locked, lstat, options, requireThat, text } from './runtime.mjs';
 
@@ -68,7 +68,8 @@ function keys(obj, ...expected) {
   return obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length === expected.length &&
     expected.every(key => Object.hasOwn(obj, key));
 }
-const rcaRequestPath = (config, number) => join(config.state, 'rca', 'hygiene', `${number}.json`);
+// Targeted hygiene uses the lane's primary state, not the incident's retention root.
+const rcaRequestPath = (primaryState, number) => join(primaryState, 'rca', 'hygiene', `${number}.json`);
 
 function parsePlan(snapshot, input) {
   let plan;
@@ -80,6 +81,10 @@ function parsePlan(snapshot, input) {
     requireThat(numbers.delete(entry?.number), 'Unexpected or repeated issue number in plan', 1);
     if (snapshot.rcaRequest) requireThat(['keep', 'edit'].includes(entry.action), 'RCA hygiene must preserve the original issue', 1);
     const base = ['number', 'action'];
+    if (entry.action === 'edit' && keys(entry, ...base, 'body') && typeof entry.body === 'string') {
+      requireThat(entry.body.length <= issueBodyLimit,
+        `Invalid edit for #${entry.number}: body has ${entry.body.length} characters; maximum is ${issueBodyLimit}`, 1);
+    }
     const valid = entry.action === 'keep' ? keys(entry, ...base) :
       entry.action === 'edit' ? keys(entry, ...base, 'body') && body(entry.body) :
       entry.action === 'close' ? keys(entry, ...base, 'comment') && text(entry.comment) && entry.comment.length <= 2500 :
@@ -161,12 +166,18 @@ function applyOne(config, entry, metadata, record, save) {
   }
 }
 
-function apply(config, work) {
+function validatedPlan(work, repo) {
   const snapshot = readJson(join(work, 'snapshot.json'));
-  requireThat(snapshot?.repo === config.repo && Array.isArray(snapshot.issues), 'Missing or mismatched snapshot', 1);
+  requireThat(Array.isArray(snapshot?.issues) && (repo === undefined || snapshot.repo === repo),
+    'Missing or mismatched snapshot', 1);
   let plan;
   try { plan = parsePlan(snapshot, readFile(join(work, 'plan.json'))); }
   catch (error) { requireThat(false, error.message, 1); }
+  return { snapshot, plan };
+}
+
+function apply(config, work) {
+  const { snapshot, plan } = validatedPlan(work, config.repo);
   if (!plan.length) return;
   directory(stateDir(config), { create: true });
   directory(config.experimentState, { create: true });
@@ -178,7 +189,7 @@ function apply(config, work) {
     const pending = plan.filter(entry => {
       const issue = current.get(entry.number);
       const previous = receipt(config, entry.number);
-      const request = snapshot.rcaRequest && readJson(rcaRequestPath(config, entry.number));
+      const request = snapshot.rcaRequest && readJson(rcaRequestPath(config.state, entry.number));
       return issue && revision(issue) === revision(saved.get(entry.number)) && !reserved(config, entry.number) &&
         (snapshot.rcaRequest ? request?.id === snapshot.rcaRequest.id && !request.result && previous?.status !== 'applying'
           : !recorded(previous, issue));
@@ -203,7 +214,7 @@ function apply(config, work) {
       if (changed) applyOne(config, entry, metadata, record, save);
       record.status = changed ? 'done' : 'kept';
       save();
-      if (snapshot.rcaRequest) writeJson(rcaRequestPath(config, entry.number), {
+      if (snapshot.rcaRequest) writeJson(rcaRequestPath(config.state, entry.number), {
         ...snapshot.rcaRequest, result: changed ? 'edit' : 'keep',
       });
     }
@@ -245,7 +256,7 @@ export function requestIssueHygiene(config) {
 // A targeted handoff can reach a well-shaped issue that the normal census
 // would not select. Run identity is durable even if enqueue loses its response.
 export function requestRcaHygiene(c, reason) {
-  const path = rcaRequestPath(c, c.issue);
+  const path = rcaRequestPath(c.primaryState, c.issue);
   const id = `hygiene-rca-${digest([c.dag, c.runId, c.url]).slice(0, 32)}`;
   const prior = readJson(path);
   if (prior?.id === id) {
@@ -269,7 +280,13 @@ export function requestRcaHygiene(c, reason) {
 
 export function issueHygiene(args) {
   const { values, positionals: [step, ...extra] } = options(args, { lane: { type: 'string' }, work: { type: 'string' } }, true);
-  requireThat(!extra.length && ['collect', 'apply', 'enqueue'].includes(step), 'issue-hygiene collect|apply|enqueue [--lane FILE] [--work DIR]');
+  requireThat(!extra.length && ['collect', 'validate-plan', 'apply', 'enqueue'].includes(step),
+    'issue-hygiene collect|validate-plan|apply|enqueue [--lane FILE] [--work DIR]');
+  if (step === 'validate-plan') {
+    requireThat(text(values.work), 'Missing run artifact directory');
+    validatedPlan(resolve(values.work));
+    return;
+  }
   const lane = process.env.HYGIENE_LANE;
   let file = values.lane;
   if (!file) {
@@ -294,7 +311,7 @@ export function issueHygiene(args) {
   if (id) {
     const number = process.env.HYGIENE_ISSUE;
     requireThat(/^hygiene-rca-[a-f0-9]{32}$/.test(id) && /^[1-9]\d*$/.test(number), 'Invalid RCA hygiene identity');
-    rcaRequest = readJson(rcaRequestPath(config, number));
+    rcaRequest = readJson(rcaRequestPath(config.state, number));
     requireThat(rcaRequest?.id === id, 'Missing or mismatched RCA hygiene request');
     const issue = census(config).find(issue => String(issue.number) === number);
     issues = issue && !reserved(config, number) && !rcaRequest.result ? [{ ...issue, errors: issueShapeErrors(issue.body) }] : [];
