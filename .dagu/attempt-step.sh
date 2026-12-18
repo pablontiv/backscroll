@@ -19,13 +19,13 @@ if [[ -n ${ROOT_ARTIFACTS:-} ]]; then
     begin) logs=(gate.log diff.md qa.log ci.log experiment.log) ;;
     inspect) logs=(gate.log diff.md) ;;
     install|gate) logs=(gate.log) ;;
-    experiment|experiment-retry) logs=(experiment.sh experiment.log) ;;
+    experiment|experiment-retry) logs=(experiment.sh experiment.log experiment-evidence.json) ;;
     verify-qa) logs=(qa.log) ;;
     deliver) logs=(ci.log) ;;
   esac
   dir="${DAGU_DIR%/*}/attempts/$ATTEMPT_ID"
   mkdir -p -- "$ROOT_ARTIFACTS"
-  if [[ $1 == begin ]]; then rm -f -- "$ROOT_ARTIFACTS/experiment.sh"; fi
+  if [[ $1 == begin ]]; then rm -f -- "$ROOT_ARTIFACTS"/{experiment.sh,experiment-evidence.json}; fi
   for log in "${logs[@]}"; do
     if [[ $log == experiment.sh && ! -f $dir/$log ]]; then rm -f -- "$ROOT_ARTIFACTS/$log"; fi
     if [[ -f $dir/$log ]]; then cp --remove-destination -- "$dir/$log" "$ROOT_ARTIFACTS/$log"; fi

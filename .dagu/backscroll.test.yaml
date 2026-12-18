@@ -37,7 +37,7 @@ cases:
           called_with:
             with:
               dag: backscroll-attempt
-              params: {WORKTREE: /tmp/backscroll-test, SESSIONS: /tmp/backscroll-sessions, MAX_ATTEMPTS: "3", EXPERIMENT_IDLE_SECONDS: "120"}
+              params: {WORKTREE: /tmp/backscroll-test, SESSIONS: /tmp/backscroll-sessions, MAX_ATTEMPTS: "3"}
         repeat_cap: skipped
         escalate: skipped
         land:
