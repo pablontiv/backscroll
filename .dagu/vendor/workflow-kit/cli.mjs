@@ -9,6 +9,7 @@ import { harnessReport } from './lib/harness-report.mjs';
 import { experimentReport } from './lib/experiment-report.mjs';
 import { daguGate } from './lib/dagu-gate.mjs';
 import { vendor } from './lib/vendor.mjs';
+import { setup } from './lib/setup.mjs';
 
 import { delivery } from './lib/delivery.mjs';
 import { attempt } from './lib/attempt.mjs';
@@ -18,7 +19,7 @@ import { rca } from './lib/rca.mjs';
 import { issueHygiene } from './lib/issue-hygiene.mjs';
 import { route } from './lib/routing.mjs';
 
-const commands = new Map(Object.entries({ select, notify, route, prune, freeze, delivery, attempt, experiment, rca, vendor,
+const commands = new Map(Object.entries({ select, notify, route, prune, freeze, delivery, attempt, experiment, rca, vendor, setup,
   'issue-hygiene': issueHygiene, 'pr-ci': prCi,
   'agent-telemetry': agentTelemetry, 'harness-report': harnessReport, 'experiment-report': experimentReport, 'dagu-gate': daguGate }));
 main(() => {

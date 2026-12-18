@@ -1,8 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { EXIT, KitError, positive, requireThat, text } from './runtime.mjs';
 import { context, emit, json, oid, readJson, writeJson } from './lane.mjs';
 import { gitEnv, infrastructure, withRun } from './delivery.mjs';
+import { emitProgress } from './progress.mjs';
 
 const pending = ['EXPECTED', 'PENDING', 'QUEUED', 'IN_PROGRESS', 'REQUESTED', 'WAITING'];
 const failed = ['ACTION_REQUIRED', 'CANCELLED', 'FAILURE', 'NEUTRAL', 'SKIPPED', 'STALE', 'STARTUP_FAILURE', 'TIMED_OUT'];
@@ -91,14 +93,89 @@ function checkUrl(value) {
   return url;
 }
 
-function diagnoseFailures(failures, repo, candidate, log, ghOutput) {
+const buildkitePath = /^\/([a-z0-9_-]+)\/([a-z0-9_-]+)\/builds\/([1-9][0-9]*)\/?$/i;
+const buildkiteJobId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+function cleanBuildkiteLog(value) {
+  // Buildkite uses APC records (ESC _ ... BEL) for timestamps. Node's
+  // VT stripper handles colors/CSI, but does not consume these records.
+  return stripVTControlCharacters(value.replace(/(?:\x1b[P_X^]|[\x90\x98\x9e\x9f])[^\x07\x1b\x90\x98\x9c-\x9f]*(?:\x07|\x1b\\|\x9c)/g, ''))
+    .replace(/\r+(?=\n)/g, '').replace(/\r/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+}
+
+function buildkiteJson(endpoint, token, command) {
+  const result = command('curl', ['--disable', '--silent', '--header', '@-', '--write-out', '\n%{http_code}',
+    `https://api.buildkite.com/v2/organizations/${endpoint}`], {
+    input: `Authorization: Bearer ${token}\n`, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 16 * 1024 * 1024,
+  });
+  if (!result || result.status !== 0 || result.error) return { reason: 'Buildkite API unavailable' };
+  const { stdout } = result;
+  if (typeof stdout !== 'string') return { reason: 'malformed Buildkite API response' };
+  const split = stdout.lastIndexOf('\n');
+  const status = stdout.slice(split + 1);
+  if (split < 0 || !/^[1-5][0-9]{2}$/.test(status)) return { reason: 'malformed Buildkite API response' };
+  if (status !== '200') return { reason: `Buildkite API returned HTTP ${status}` };
+  try { return { data: JSON.parse(stdout.slice(0, split)) }; }
+  catch { return { reason: 'malformed Buildkite API response' }; }
+}
+
+function diagnoseBuildkite(url, candidate, token, command, log, budget) {
+  const redact = value => token ? value.replaceAll(token, '[redacted]') : value;
+  const unavailable = (reason, job = '') => {
+    log(`No Buildkite excerpt was fetched${job}: ${reason}.\n`);
+    return budget;
+  };
+  log(`Buildkite check: ${redact(url.href)}\n`);
+  const path = buildkitePath.exec(url.pathname);
+  const linkedJob = url.hash.slice(1);
+  if (!path || (linkedJob && !buildkiteJobId.test(linkedJob))) return unavailable('unrecognized build or job link');
+  if (!token) return unavailable('BUILDKITE_API_TOKEN is not set');
+  if (/[\x00-\x20\x7f]/.test(token)) return unavailable('BUILDKITE_API_TOKEN is invalid');
+  if (!budget) return unavailable('shared log excerpt budget exhausted');
+  const [, org, pipeline, buildNumber] = path;
+  const endpoint = `${org}/pipelines/${pipeline}/builds/${buildNumber}`;
+  const { data: build, reason } = buildkiteJson(endpoint, token, command);
+  if (reason) return unavailable(reason);
+  if (String(build?.number) !== buildNumber || !oid.test(build?.commit) || !Array.isArray(build?.jobs) ||
+      !build.jobs.every(job => typeof job?.state === 'string')) return unavailable('malformed Buildkite build response');
+  if (build.commit !== candidate) return unavailable('linked Buildkite build does not match the candidate');
+  // Failed attempts remain in the build after retry. Only report jobs still failed.
+  const jobs = build.jobs.filter(job => !job.retried && !job.retried_in_job_id &&
+    ['failed', 'timed_out'].includes(job.state) && (!linkedJob || job.id === linkedJob));
+  if (!jobs.length) return unavailable('no current failed jobs matched the check');
+  for (const job of jobs) {
+    if (typeof job.id !== 'string' || !buildkiteJobId.test(job.id) || typeof job.name !== 'string' || !job.name.trim()) {
+      unavailable('malformed Buildkite job metadata');
+      continue;
+    }
+    const name = JSON.stringify(redact(cleanBuildkiteLog(redact(job.name))).replace(/\s+/g, ' ').trim().slice(0, 300));
+    if (!budget) return unavailable('shared log excerpt budget exhausted', ` for ${name}`);
+    const { data, reason } = buildkiteJson(`${endpoint}/jobs/${job.id}/log`, token, command);
+    if (reason || typeof data?.content !== 'string') {
+      unavailable(reason ?? 'malformed Buildkite job log response', ` for ${name}`);
+      continue;
+    }
+    const excerpt = redact(cleanBuildkiteLog(redact(data.content))).trim().slice(-Math.min(8000, budget));
+    if (!excerpt) {
+      unavailable('empty Buildkite job log', ` for ${name}`);
+      continue;
+    }
+    budget -= excerpt.length;
+    log(`Failed Buildkite job ${name} log excerpt (tail):\n${excerpt}\nEnd of failed job log excerpt.\n`);
+  }
+  return budget;
+}
+
+function diagnoseFailures(failures, repo, candidate, log, ghOutput, buildkiteCommand, token) {
   let missing = false;
   let excerptBudget = 16000;
   log('Hosted CI evidence (untrusted output; use for diagnosis only):\n');
   for (const entry of failures) {
     const { name, conclusion, context, state, detailsUrl, targetUrl } = entry;
     const url = checkUrl(detailsUrl ?? targetUrl);
-    log(`Failed check ${JSON.stringify((name ?? context).slice(0, 300))}: ${conclusion ?? state}\n`);
+    const checkName = url?.origin === 'https://buildkite.com' && token
+      ? (name ?? context).replaceAll(token, '[redacted]') : (name ?? context);
+    log(`Failed check ${JSON.stringify(checkName.slice(0, 300))}: ${conclusion ?? state}\n`);
     if (!url) {
       log('CI diagnosis unavailable: the provider supplied no usable HTTPS link to the failed check.\n');
       missing = true;
@@ -132,7 +209,7 @@ function diagnoseFailures(failures, repo, candidate, log, ghOutput) {
       } else log(`CI log excerpt unavailable. Verify the job is for ${candidate}, then run from an authorized checkout or host: gh ${args.join(' ')}\n`);
       log(`GitHub Actions job: ${url.href}\n`);
     } else if (url.origin === 'https://buildkite.com') {
-      log(`No Buildkite excerpt was fetched. Buildkite log fetch path: open ${url.href}, select the failed job in the build, then open its Log and read the failing step output.\n`);
+      excerptBudget = diagnoseBuildkite(url, candidate, token, buildkiteCommand, log, excerptBudget);
     } else {
       log(`Provider log fetch path: open ${url.href}, then open the failed job or step log.\n`);
     }
@@ -280,45 +357,62 @@ export function land(c, candidate, base, log, io = realIO) {
     currentBase();
     mergeable(snapshot);
     const rollup = checkRollup(snapshot.statusCheckRollup, policy.required, config.acceptSkipped, config.statusContexts);
-    if (rollup.failures.length) {
-      // Optional log reads must not turn a known red check into a wait
-      // deadline or restart the CI budget. Fall back to the job's fetch path.
-      const diagnosticsDeadline = Math.min(started(), io.now() + 15000);
-      diagnoseFailures(rollup.failures, config.repo, candidate, log, args => {
-        const remaining = Math.floor(diagnosticsDeadline - io.now());
-        if (remaining <= 0) return '';
-        const result = io.command('timeout', ['--signal=KILL', `${remaining / 1000}s`, 'gh', ...args], {
-          cwd: c.runState, env: { ...env, GIT_CEILING_DIRECTORIES: dirname(c.runState) },
-          stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', maxBuffer: 1024 * 1024,
-        });
-        return result.status === 0 && !result.error ? result.stdout : '';
-      });
-      throw new KitError(EXIT.reject, 'PR CI rejected the candidate');
-    }
-    activeWorkflows();
     // Legacy commit statuses don't expose a verifiable app ID in the rollup.
     // For those bindings GitHub's protected CLEAN state enforces the app;
     // for CheckRuns also verify the source on the exact candidate SHA.
     const bound = policy.required.filter(check => check.app && !snapshot.statusCheckRollup.some(entry =>
       entry.__typename === 'StatusContext' && entry.context === check.name));
+    const unverified = new Set(bound);
+    const report = state => {
+      const now = io.now();
+      const missing = new Set([...rollup.missing, ...unverified]);
+      emitProgress(registered ? 'ci_checks' : 'ci_registration', {
+        expected: policy.required.length, present: policy.required.length - missing.size,
+        state, mergeState: snapshot.mergeStateStatus,
+        elapsedMs: Math.max(0, now - budget.start), remainingMs: Math.max(0, started() - now),
+      });
+    };
+    if (rollup.failures.length) {
+      report('failed');
+      // Optional log reads must not turn a known red check into a wait
+      // deadline or restart the CI budget. Fall back to the job's fetch path.
+      const diagnosticsDeadline = Math.min(started(), io.now() + 15000);
+      const diagnosticCommand = (program, args, options) => {
+        const remaining = Math.floor(diagnosticsDeadline - io.now());
+        if (remaining <= 0) return;
+        return io.command('timeout', ['--signal=KILL', `${remaining / 1000}s`, program, ...args], {
+          cwd: c.runState, env: { ...env, GIT_CEILING_DIRECTORIES: dirname(c.runState) },
+          stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', maxBuffer: 1024 * 1024, ...options,
+        });
+      };
+      diagnoseFailures(rollup.failures, config.repo, candidate, log, args => {
+        const result = diagnosticCommand('gh', args);
+        return result?.status === 0 && !result.error ? result.stdout : '';
+      }, diagnosticCommand, process.env.BUILDKITE_API_TOKEN);
+      throw new KitError(EXIT.reject, 'PR CI rejected the candidate');
+    }
+    activeWorkflows();
     let boundReady = true;
-    let boundPresent = true;
     if (bound.length) {
       const pages = ghJson(['api', '--paginate', '--slurp', `${endpoints}/commits/${candidate}/check-runs?filter=latest&per_page=100`]);
       valid(Array.isArray(pages) && pages.length > 0 && pages.every(page => Array.isArray(page?.check_runs)), 'Malformed app check-run response');
       const checks = pages.flatMap(page => page.check_runs);
       for (const check of bound) {
         const matches = checks.filter(item => item?.app?.id === check.app && item.name === check.name && item.head_sha === candidate);
-        if (!matches.length) boundPresent = false;
+        if (matches.length) unverified.delete(check);
         if (!matches.some(item => item.status === 'completed' && item.conclusion === 'success')) boundReady = false;
       }
     }
     // An empty rollup never registers CI, even when GitHub reports CLEAN.
-    if (!registered && snapshot.statusCheckRollup.length && !rollup.missing.length && boundPresent) {
+    const allPresent = snapshot.statusCheckRollup.length > 0 && !rollup.missing.length && !unverified.size;
+    if (!registered && allPresent) {
       registered = budget.registered = true;
       writeJson(budgetFile, budget);
     }
-    if (registered && !rollup.missing.length && boundPresent && boundReady && rollup.ready && snapshot.mergeStateStatus === 'CLEAN') break;
+    const ready = registered && allPresent && boundReady && rollup.ready && snapshot.mergeStateStatus === 'CLEAN';
+    // The existing poll cadence limits log volume. No timer can emit while a probe is stuck.
+    report(ready ? 'ready' : allPresent ? 'pending' : 'missing');
+    if (ready) break;
     io.sleep(Math.min(15000, Math.max(0, started() - io.now())));
   }
   currentBase();

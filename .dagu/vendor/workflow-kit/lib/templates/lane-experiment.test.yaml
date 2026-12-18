@@ -1,0 +1,199 @@
+default_mock: {}
+
+cases:
+  - name: idle without an eligible experiment
+    mocks:
+      select_issue:
+        outputs: {number: 0}
+    expect:
+      status: succeeded
+      steps:
+        prune_state:
+          status: succeeded
+          called_with:
+            run: {contains: 'cli.mjs" experiment prune'}
+        reserve: skipped
+        freeze_dagu: skipped
+        prepare_worktree: skipped
+        render_issue: skipped
+        run_experiment: skipped
+        check_report: skipped
+        review_report: skipped
+        publish_verdict: skipped
+        escalate: skipped
+        notify_pass: skipped
+        handler_on.exit: succeeded
+
+  - name: PASS publishes and notifies after independent review
+    params: {ISSUE: '1766'}
+    env: {DAGU_DIR: /tmp/fixture/dagu}
+    mocks: &pass
+      select_issue:
+        outputs: {number: 1766}
+      prepare_worktree:
+        outputs: {path: /tmp}
+      render_issue:
+        outputs:
+          runner_dir: /tmp/__LANE__-experiment-test/runner
+          review_dir: /tmp
+          reviewer_session: /tmp/__LANE__-experiment-test/reviewer
+          runner_model: test-runner
+          reviewer_model: test-reviewer
+      check_report:
+        outputs: {status: ready}
+      decide:
+        outputs: {verdict: PASS}
+    expect:
+      status: succeeded
+      steps:
+        select_issue:
+          called_with:
+            env: {REQUESTED_ISSUE: '1766'}
+        reserve:
+          called_with:
+            run: {contains: 'cli.mjs" experiment reserve'}
+        freeze_dagu:
+          called_with:
+            run: {contains: 'cli.mjs" freeze'}
+        prepare_worktree:
+          called_with:
+            run: {contains: 'cli.mjs" experiment prepare'}
+        render_issue:
+          called_with:
+            run: {contains: 'cli.mjs" experiment render'}
+        run_experiment:
+          called_with:
+            env: {SANDBOX_MODE: none}
+            with:
+              no_extensions: true
+              extension: /tmp/fixture/dagu/vendor/workflow-kit/lib/bash-idle-watchdog.ts
+              no_mcp: true
+              no_skills: true
+        offline_checks:
+          called_with:
+            run: {contains: 'cli.mjs" experiment offline'}
+        review_report:
+          called_with:
+            env: {SANDBOX_MODE: none}
+            with: {tools: 'read,grep,find,ls', no_extensions: true, no_mcp: true, no_skills: true}
+        publish_verdict:
+          called_with:
+            run: {contains: 'cli.mjs" experiment publish'}
+        notify_pass: succeeded
+        escalate: skipped
+        handler_on.success:
+          called_with:
+            with: {dag: dispatch, params: {TRIGGER_DAG: __LANE__-experiment}}
+        handler_on.exit:
+          called_with:
+            run: {contains: 'root-handler.sh" cleanup'}
+
+  - name: an approved FAIL closes the experiment without a PASS notification
+    mocks:
+      <<: *pass
+      decide:
+        outputs: {verdict: FAIL}
+    expect:
+      status: succeeded
+      steps:
+        publish_verdict: succeeded
+        notify_pass: skipped
+        escalate: skipped
+        handler_on.exit: succeeded
+
+  - name: an approved INCONCLUSIVE escalates without publishing or notifying
+    mocks:
+      <<: *pass
+      decide:
+        outputs: {verdict: INCONCLUSIVE}
+    expect:
+      status: succeeded
+      steps:
+        publish_verdict: skipped
+        notify_pass: skipped
+        escalate: succeeded
+        handler_on.exit: succeeded
+
+  - name: a report rejected before review blocks without publishing
+    mocks:
+      <<: *pass
+      check_report:
+        outputs: {status: rejected}
+      decide:
+        outputs: {verdict: exhausted}
+    expect:
+      status: succeeded
+      steps:
+        offline_checks: skipped
+        review_report: skipped
+        decide: succeeded
+        publish_verdict: skipped
+        notify_pass: skipped
+        escalate:
+          status: succeeded
+          called_with:
+            run: {contains: 'cli.mjs" experiment escalate'}
+        handler_on.success: succeeded
+        handler_on.exit: succeeded
+
+  - name: independent rejection blocks without publishing
+    mocks:
+      <<: *pass
+      decide:
+        outputs: {verdict: exhausted}
+    expect:
+      status: succeeded
+      steps:
+        review_report: succeeded
+        publish_verdict: skipped
+        notify_pass: skipped
+        escalate: succeeded
+        handler_on.success: succeeded
+        handler_on.exit: succeeded
+
+  - name: snapshot failure prevents fetch and checkout
+    mocks:
+      <<: *pass
+      freeze_dagu:
+        results:
+          - exit_code: 1
+    expect:
+      status: failed
+      steps:
+        freeze_dagu: failed
+        prepare_worktree: aborted
+        handler_on.exit: succeeded
+
+  - name: a runner watchdog cut is infrastructure and does not block the issue
+    mocks:
+      <<: *pass
+      run_experiment:
+        results:
+          - exit_code: 70
+    expect:
+      status: failed
+      steps:
+        run_experiment: failed
+        publish_verdict: aborted
+        escalate: aborted
+        handler_on.failure:
+          status: succeeded
+          called_with:
+            run: {contains: 'root-handler.sh" infrastructure'}
+        handler_on.exit: succeeded
+
+  - name: runner infrastructure verdict fails before review and notifies RCA
+    mocks:
+      <<: *pass
+      check_report:
+        results:
+          - exit_code: 69
+    expect:
+      status: failed
+      steps:
+        check_report: failed
+        review_report: aborted
+        publish_verdict: aborted
+        escalate: aborted
+        handler_on.failure: succeeded
+        handler_on.exit: succeeded

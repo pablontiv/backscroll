@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
-export const EXIT = Object.freeze({ pass: 0, reject: 10, baseMoved: 11, usage: 64, malformed: 65, unavailable: 69, transient: 75, deadline: 124 });
+export const EXIT = Object.freeze({ pass: 0, reject: 10, baseMoved: 11, usage: 64, malformed: 65, unavailable: 69, bashIdle: 70, transient: 75, deadline: 124 });
 
 export class KitError extends Error {
   constructor(status, message) {

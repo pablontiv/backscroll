@@ -68,9 +68,9 @@ function preferred(routing, pool, override) {
   return { ...template, model };
 }
 
-/** @param {{parent?: string, implementers?: string[], transport?: 't3' | 'pi'}} [context] */
+/** @param {{parent?: string, implementers?: string[], transport?: 't3' | 'pi', instanceIds?: ReadonlySet<string>}} [context] */
 export function resolveRoute(routing, role, context = {}) {
-  const { parent, implementers = [], transport = 't3' } = context;
+  const { parent, implementers = [], transport = 't3', instanceIds } = context;
   const excluded = new Set([parent, ...implementers].map(routing.family).filter(Boolean));
   const pool = (own(routing.pools, role) ?? []).map(name => routing.targets[name]);
   const override = role === 'implementation' ? routing.env.IMPL_MODEL : role === 'qa' ? routing.env.QA_MODEL : undefined;
@@ -78,17 +78,28 @@ export function resolveRoute(routing, role, context = {}) {
   for (const target of pool) {
     const provider = routing.family(target.instanceId);
     const piProvider = routing.providers[provider].pi;
-    if (excluded.has(provider) || (transport === 'pi' && !piProvider)) continue;
+    if (excluded.has(provider) || (transport === 'pi' && !piProvider) ||
+        (instanceIds && !instanceIds.has(target.instanceId))) continue;
     return { ...target, provider, piModel: piProvider ? `${piProvider}/${target.model}` : undefined };
   }
   throw pause(`no eligible ${role} provider (${transport}; excludes ${[...excluded].join(', ') || 'none'})`);
+}
+
+// These are the models assigned to content authors, including anyone who
+// repaired the content. Aliases and different models do not confer independence.
+export function independentReviewRoute(routing, authorModels) {
+  const implementers = authorModels.map(model => {
+    if (typeof model !== 'string' || !/^[^/]+\/[^/]+$/.test(model)) throw pause('missing review author provider');
+    return model.split('/')[0];
+  });
+  return resolveRoute(routing, 'qa', { parent: routing.env.ROUTING_PARENT_PROVIDER, implementers, transport: 'pi' });
 }
 
 export function deliveryRoutes(config) {
   const routing = loadRouting(config.root, config.env);
   const parent = routing.env.ROUTING_PARENT_PROVIDER;
   const impl = resolveRoute(routing, 'implementation', { parent, transport: 'pi' });
-  const qa = resolveRoute(routing, 'qa', { parent, implementers: [impl.provider], transport: 'pi' });
+  const qa = independentReviewRoute(routing, [impl.piModel]);
   return { impl_model: impl.piModel, qa_model: qa.piModel };
 }
 

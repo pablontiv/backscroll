@@ -251,6 +251,8 @@ Pi runs directly on the worker with `SANDBOX_MODE=none`. `EXPERIMENT_LIVE_HOST=f
 
 The runner may query the local index read-only and writes its public-safe report outside the checkout. An untestable criterion (such as an unavailable second client) is `INCONCLUSIVE`. An independent reviewer must approve the exact report. The kit publishes approved `PASS` and `FAIL` reports as issue comments and closes the issue. Only `PASS` sends a completion notice. For approved `INCONCLUSIVE` and rejected reports, the kit holds the issue with the `blocked` label, posts a status comment, and routes the run to `dag-rca` without publishing the report. The experiment workflow never commits, opens a PR, or merges. After the stable checkout is updated, dispatch links and starts the DAG automatically; no manual registration is needed.
 
+Bash-enabled Pi roles explicitly load the frozen kit's watchdog (15 minutes without output updates). Only an `implement` cut (exit 70) spends one attempt and carries the reason into the next brief; the third cut exhausts the budget. A cut alone does not establish a candidate defect. Other Pi failures, including watchdog cuts outside `implement`, retain their infrastructure handling.
+
 Workflow-kit revalidates and reruns QA if the base moves, without charging another implementation attempt for revalidation. Its hybrid CI policy requires the protected `candidate` check and other required checks to succeed on the reviewed head. It accepts skipped or neutral CheckRuns outside the required set and requires every visible commit status to succeed. The kit confirms the squash merge before closing the issue. Exhaustion, task blocks, and infrastructure failures route to `dag-rca` through the kit.
 
 ## Config Resolution Order

@@ -40,9 +40,13 @@ export function runFixGate(gate, c, work, fix, head, branch) {
   const resultFile = join(work, 'gate-result.json');
   const result = { repo, base: baseCommit, head, gate: label, passed: false };
   writeJson(resultFile, result);
+  // This is an input to the RCA planner, not to the candidate's checks.
+  // Node omits undefined entries from the spawned environment.
+  const omitVerdict = { RCA_VERDICT_FILE: undefined };
+  const env = { ...process.env, ...omitVerdict };
   try {
     if (gate.script) {
-      const result = run('bash', [join(path, gate.script)], { cwd: path, stdio: ['ignore', 'pipe', 'pipe'] });
+      const result = run('bash', [join(path, gate.script)], { cwd: path, env, stdio: ['ignore', 'pipe', 'pipe'] });
       append('gate.log', Buffer.concat([result.stdout, result.stderr]));
       requireThat(result.status === 0, `Repository gate failed (${result.status}); see gate.log`, EXIT.reject);
     } else {
@@ -58,7 +62,7 @@ export function runFixGate(gate, c, work, fix, head, branch) {
         const result = hook(ctx, name, { phase, required: name === 'gate-code', env: {
           DAGU_DIR: frozen, ATTEMPT_ID: 'rca', ATTEMPT_DIR: work, ARTIFACTS: work,
           CANDIDATE: head, VALIDATED_BASE: baseCommit, TOUCHES_DAGU: String(a.diff.touches_dagu),
-          TOUCHES_CODE: String(a.diff.touches_code), HARNESS_ARTIFACT: '',
+          TOUCHES_CODE: String(a.diff.touches_code), HARNESS_ARTIFACT: '', ...omitVerdict,
         } });
         append('gate.log', `\n${name}: exit ${result.status}\n${result.log ?? ''}`);
         requireThat(result.status === 0 || result.status === EXIT.reject, `${name} hook failed; see gate.log`, result.status);
@@ -66,7 +70,7 @@ export function runFixGate(gate, c, work, fix, head, branch) {
         return result;
       };
       requireThat(call('install', 'gate.log').status === 0, 'Install hook rejected the fix; see gate.log', EXIT.reject);
-      const failed = candidateGate(ctx, a, call, append);
+      const failed = candidateGate(ctx, a, call, append, env);
       requireThat(!failed, `${failed} rejected the fix; see gate.log`, EXIT.reject);
     }
     checkHead();

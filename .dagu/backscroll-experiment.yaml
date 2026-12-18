@@ -92,6 +92,7 @@ steps:
       session_dir: ${render_issue.output.runner_dir}
       no_session: false
       no_extensions: true
+      extension: ${env.DAGU_DIR}/vendor/workflow-kit/lib/bash-idle-watchdog.ts
       no_mcp: true
       no_skills: true
     stdout: {artifact: runner.log}

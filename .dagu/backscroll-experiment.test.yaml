@@ -27,6 +27,7 @@ cases:
 
   - name: approved PASS publishes and notifies after independent review
     params: {ISSUE: '1'}
+    env: {DAGU_DIR: /tmp/backscroll-experiment-test/dagu}
     mocks: &ready
       select_issue:
         outputs: {number: 1}
@@ -64,6 +65,8 @@ cases:
                 Read /tmp/backscroll-experiment-test/runner/issue.json and run the experiment in this disposable checkout.
                 Write your publication-ready report to /tmp/backscroll-experiment-test/runner/report.md, not the checkout.
               session_dir: /tmp/backscroll-experiment-test/runner
+              no_extensions: true
+              extension: /tmp/backscroll-experiment-test/dagu/vendor/workflow-kit/lib/bash-idle-watchdog.ts
               no_mcp: true
         offline_checks:
           called_with:
@@ -74,6 +77,7 @@ cases:
               append_system_prompt: /tmp/backscroll-experiment-test/review/role.md
               session_dir: /tmp/backscroll-experiment-test/reviewer-session
               tools: 'read,grep,find,ls'
+              no_extensions: true
               no_mcp: true
         decide: succeeded
         publish_verdict:
@@ -152,11 +156,11 @@ cases:
         escalate: succeeded
         handler_on.exit: succeeded
 
-  - name: runner failure cleans up and does not publish or block the issue
+  - name: runner watchdog cut remains infrastructure and does not publish or block the issue
     mocks:
       <<: *ready
       run_experiment:
-        results: [{exit_code: 1}]
+        results: [{exit_code: 70}]
     expect:
       status: failed
       steps:

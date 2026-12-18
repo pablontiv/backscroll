@@ -7,7 +7,8 @@ import { atomicWrite, directory, EXIT, identifier, lstat, options, positive, rep
 
 export const oid = /^[0-9a-f]{40}$/;
 export const emit = value => { console.log(JSON.stringify(value)); };
-export function readFile(path, limit = 1024 * 1024) {
+export const readFile = (path, limit) => readBytes(path, limit).toString('utf8');
+export function readBytes(path, limit = 1024 * 1024) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
@@ -20,7 +21,7 @@ export function readFile(path, limit = 1024 * 1024) {
       size += n;
     }
     requireThat(size <= limit, 'File exceeds size limit', EXIT.unavailable);
-    return bytes.subarray(0, size).toString('utf8');
+    return bytes.subarray(0, size);
   } finally { closeSync(fd); }
 }
 export function json(value) {
@@ -35,6 +36,7 @@ const defaults = {
   EXTRA_REQUIRED_CHECKS: '', REQUIRED_STATUS_CONTEXTS: '', REQUIRED_WORKFLOWS: '', REQUIRE_STRICT_STATUS_CHECKS: 'false',
   ACCEPT_SKIPPED_NON_REQUIRED: 'false', EXPERIMENT_INLINE: 'false', INFRA_COOLDOWN: 'true',
   CHECKOUT_MODE: 'standalone', IMPL_MODEL: '', QA_MODEL: '', KIT_VERSION: '', EXPERIMENT_REPAIR: 'false', EXPERIMENT_LIVE_HOST: 'false',
+  EXPERIMENT_PROTOCOL: 'legacy', ACCEPTANCE_PLANNING: 'off', DELIVER_INTEGRATED: 'false',
 };
 export function loadLane(file, overrides = {}) {
   const laneFile = resolve(file);
@@ -56,6 +58,8 @@ export function loadLane(file, overrides = {}) {
   };
   const list = key => [...new Set(raw[key].split(/[,\n]/).map(item => item.trim()).filter(Boolean))];
   requireThat(['sbx', 'none'].includes(raw.SANDBOX_MODE), 'Invalid SANDBOX_MODE');
+  requireThat(['legacy', 'split-v1'].includes(raw.EXPERIMENT_PROTOCOL), 'Invalid EXPERIMENT_PROTOCOL');
+  requireThat(['off', 'hold-v1'].includes(raw.ACCEPTANCE_PLANNING), 'Invalid ACCEPTANCE_PLANNING');
   requireThat(raw.CHECKOUT_MODE === 'standalone' || (raw.CHECKOUT_MODE === 'worktree' && raw.SANDBOX_MODE === 'none'),
     'CHECKOUT_MODE=worktree requires SANDBOX_MODE=none');
   const prefix = raw.BRANCH_PREFIX ?? `${raw.LANE_NAME}/`;
@@ -75,7 +79,8 @@ export function loadLane(file, overrides = {}) {
     registrationMs, waitMs, extra: [...new Set([...list('EXTRA_REQUIRED_CHECKS'), ...list('REQUIRED_STATUS_CONTEXTS')])],
     statusContexts: list('REQUIRED_STATUS_CONTEXTS'), workflows: list('REQUIRED_WORKFLOWS'), requireStrict: bool('REQUIRE_STRICT_STATUS_CHECKS'),
     acceptSkipped: bool('ACCEPT_SKIPPED_NON_REQUIRED'), inline: bool('EXPERIMENT_INLINE'), repair: bool('EXPERIMENT_REPAIR'),
-    experimentLiveHost: bool('EXPERIMENT_LIVE_HOST'),
+    experimentLiveHost: bool('EXPERIMENT_LIVE_HOST'), experimentProtocol: raw.EXPERIMENT_PROTOCOL,
+    acceptancePlanning: raw.ACCEPTANCE_PLANNING === 'hold-v1', deliverIntegrated: bool('DELIVER_INTEGRATED'),
     infraCooldown: bool('INFRA_COOLDOWN'), reportLimit: reportLimit(raw.EXPERIMENT_REPORT_MAX_BYTES) };
 }
 
@@ -83,6 +88,7 @@ export function context(args, mode) {
   const { values, positionals } = options(args, {
     lane: { type: 'string' }, 'run-id': { type: 'string' }, issue: { type: 'string' }, dag: { type: 'string' },
     'attempt-id': { type: 'string' }, artifact: { type: 'string' }, 'base-commit': { type: 'string' },
+    'impl-exit-code': { type: 'string' },
     commit: { type: 'string' }, stage: { type: 'string' }, 'lane-path': { type: 'string' },
     'max-attempts': { type: 'string' }, 'inline-experiment': { type: 'string' },
   }, true);

@@ -3,10 +3,11 @@ import { realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { issueBodyLimit, issueShapeErrors } from './issue-shape.mjs';
+import { acceptancePlan } from './acceptance-plan.mjs';
 import { emit, json, loadLane, readFile, readJson, writeJson } from './lane.mjs';
 import { checked, directory, EXIT, identifier, locked, lstat, options, requireThat, text } from './runtime.mjs';
 
-const issueCreate = fileURLToPath(new URL('../../factory/src/issue-create.mjs', import.meta.url));
+const issueCreateSplit = fileURLToPath(new URL('../../factory/src/issue-create-split.mjs', import.meta.url));
 const issueUrl = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/[1-9]\d*$/;
 const priorities = ['Urgent', 'High', 'Medium', 'Low'];
 const ghEnv = { ...process.env, GH_PROMPT_DISABLED: '1' };
@@ -55,7 +56,7 @@ function candidates(config, rule, quiet = false) {
   const batch = [];
   let bytes = 0;
   for (const issue of census(config, quiet)) {
-    const errors = issueShapeErrors(issue.body);
+    const errors = [...issueShapeErrors(issue.body), ...acceptancePlan(issue.body).findings];
     if ((!rule && !errors.length) || reserved(config, issue.number) || recorded(receipt(config, issue.number), issue)) continue;
     bytes += Buffer.byteLength(issue.body);
     if (batch.length && (batch.length === 12 || bytes > 128 * 1024)) break;
@@ -143,11 +144,11 @@ function applyOne(config, entry, metadata, record, save) {
   } else if (entry.action === 'close') {
     gh(['issue', 'close', url, '--reason', 'not planned', `--comment=${entry.comment}`]);
   } else if (entry.action === 'split') {
-    const inheritedHold = metadata.labels.some(label => label.toLowerCase() === 'blocked');
-    const labels = inheritedHold ? metadata.labels : [...metadata.labels, 'blocked'];
+    const labels = metadata.labels.filter(label => label.toLowerCase() !== 'blocked');
+    const inheritedHold = labels.length !== metadata.labels.length;
     for (const part of entry.parts) {
       // Keep replacements non-selectable until all native links are transferred.
-      const created = checked(process.execPath, [issueCreate, '--repo', config.repo, `--title=${part.title}`, '--body-file=-',
+      const created = checked(process.execPath, [issueCreateSplit, '--repo', config.repo, `--title=${part.title}`, '--body-file=-',
         `--priority=${metadata.priority}`, ...labels.map(label => `--label=${label}`),
         ...metadata.blockedBy.map(ref => `--blocked-by=${ref}`)], EXIT.transient,
       { input: part.body, stdio: ['pipe', 'pipe', 'inherit'], env: ghEnv }).trim().toLowerCase();

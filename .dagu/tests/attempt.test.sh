@@ -9,7 +9,8 @@ repo="$scratch/repo"
 state="$scratch/state"
 lane="$scratch/lane"
 mkdir -p "$HOME" "$TMPDIR" "$lane" "$scratch/bin"
-cp -a -- "$source_lane"/{hooks,roles} "$lane/"
+cp -a -- "$source_lane"/{hooks,roles,attempt-step.sh} "$lane/"
+ln -s -- "$source_lane/vendor" "$lane/vendor"
 cat >"$lane/lane.env" <<LANE
 LANE_NAME=backscroll
 GH_REPO=pablontiv/backscroll
@@ -125,6 +126,57 @@ for attempt_id in first revalidation; do
   else
     attempt deliver | jq -e '.commit | length == 40'
     attempt finish | jq -e '.outcome == "pass" and .count == 1'
+  fi
+done
+delivery cleanup
+[[ ! -e $candidate && ! -e $state/reservations/16 ]]
+
+# Run the real child bookkeeping against a shared attempt ledger, simulating
+# only Pi's exit code. An interrupted implementation can leave partial work.
+run=watchdog
+candidate=$(delivery reserve --issue 16 | jq -er .path)
+delivery prepare --base-commit "$base" >/dev/null
+brief="$state/pi/$run/implement/implementation.md"
+printf 'partial work\n' >"$candidate/partial.txt"
+export DAGU_HOME="$scratch/dagu"
+awk 'found {print} /^---$/ {found=1}' "$source_lane/backscroll.yaml" >"$scratch/backscroll-attempt.yaml"
+for n in 1 2 3; do
+  outcome=retry
+  if [[ $n == 3 ]]; then outcome=exhausted; fi
+  cat >"$scratch/backscroll-attempt.test.yaml" <<SPEC
+default_mock: {}
+cases:
+  - name: watchdog cut $n ends the child with $outcome
+    params:
+      DAGU_DIR: '$lane'
+      WORKTREE: '$candidate'
+      RUN_ID: '$run'
+      MAX_ATTEMPTS: '3'
+      PATH: '$PATH'
+    real: [begin, verify_implementation, finish]
+    mocks:
+      implement: {exit_code: 70}
+    expect:
+      status: succeeded
+      steps:
+        implement: {status: succeeded, attempts: 1}
+        verify_implementation:
+          called_with:
+            env: {IMPL_EXIT_CODE: '70'}
+          outputs: {validate: 'false'}
+        inspect_diff: skipped
+        deliver: skipped
+        finish:
+          outputs: {outcome: $outcome, commit: ''}
+SPEC
+  dagu test "$scratch/backscroll-attempt.yaml"
+  jq -e --argjson count "$n" '.count == $count and .result.stage == "implement"' \
+    "$state/runs/$run/attempt-ledger.json"
+  grep -Fq "Implementation attempt $n of 3" "$brief"
+  if [[ $n != 1 ]]; then
+    grep -Fxq 'Previous rejection' "$brief"
+    grep -Fq 'The Bash inactivity watchdog interrupted implementation' "$brief"
+    grep -Fq 'the interruption alone does not establish a candidate defect' "$brief"
   fi
 done
 delivery cleanup

@@ -1,14 +1,13 @@
-import { createHash } from 'node:crypto';
 import { readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { atomicWrite, directory, EXIT, finalLine, KitError, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
-import { context, emit, readFile, readJson, writeJson } from './lane.mjs';
+import { atomicWrite, directory, EXIT, KitError, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
+import { context, emit, readBytes, readFile, readJson, writeJson } from './lane.mjs';
 import { cleanup, commentOnce, holdIssueForRca, hook, infrastructure, issueClose, notifyEscalation, notifyRun, prepareRun, pruneRun, reserve, selectRun, withRun } from './delivery.mjs';
 import { readBlock, stageHandoff } from './attempt.mjs';
 import { readReport, unsafeText } from './experiment-report.mjs';
 import { deliveryRoutes } from './routing.mjs';
+import { checkDecision, evidenceDigest, matchesEvidence } from './review.mjs';
 
-const hash = report => createHash('sha256').update(report).digest('hex');
 const reasons = new Map([
   ['VERDICT: FAIL evidence', 'Evidence or method does not address the success criterion.'],
   ['VERDICT: FAIL verdict', 'Observations do not support the verdict, or limitations are missing.'],
@@ -52,10 +51,12 @@ function advance(c) {
     requireThat(artifact, `${c.step} requires --artifact FILE`);
     return readFile(artifact);
   };
+  // readReport may append one final LF to a report at the input limit.
+  const stagedLimit = c.config.reportLimit + 1;
   const approved = () => {
-    const report = readFile(reportFile);
-    requireThat(hash(report) === state.digest, 'Authoritative report bytes changed', EXIT.unavailable);
-    return report;
+    const bytes = readBytes(reportFile, stagedLimit);
+    requireThat(matchesEvidence(bytes, state.digest), 'Authoritative report bytes changed', EXIT.unavailable);
+    return bytes.toString('utf8');
   };
   switch (c.step) {
     case 'render': {
@@ -68,9 +69,9 @@ function advance(c) {
       const snapshot = readFile(join(c.runState, 'issue.json'));
       const files = { 'issue.json': snapshot };
       stageHandoff(c, prepared.base_commit, runner, 'experiment-runner', 'Run the requested experiment only within lane authorization. Write report.md in the runner session, not the checkout. Start with VERDICT: PASS, FAIL, or INCONCLUSIVE; then Summary:, a blank line, and evidence. Include BINARY EVIDENCE: where the lane requests it.', files);
-      const seal = c.config.experimentLiveHost ? ' Include REPORT SHA256: <hex> before your final verdict.' : '';
+      const seal = c.config.experimentLiveHost ? ' Complete the lane-required live checks, including teardown verification, before approving; file review is not a substitute. Include REPORT SHA256: <hex> before your final verdict.' : '';
       stageHandoff(c, prepared.base_commit, review, 'experiment-reviewer', `Independently review the staged report and offline check status. Use flags.txt as a hint, not a verdict; check the whole report for unsafe public disclosure. Never run candidate files on the host. Give VERDICT: PASS, VERDICT: FAIL [evidence|verdict|privacy], or a structured BLOCKED verdict.${seal}`, files);
-      return transition('rendered', { models }, { runner_dir: runner, review_dir: review, reviewer_session: join(c.sessions, 'reviewer'),
+      return transition('rendered', { models, liveHost: c.config.experimentLiveHost }, { runner_dir: runner, review_dir: review, reviewer_session: join(c.sessions, 'reviewer'),
         runner_model: models.impl_model, reviewer_model: models.qa_model });
     }
     case 'check-report': {
@@ -87,7 +88,7 @@ function advance(c) {
       atomicWrite(reportFile, report);
       atomicWrite(join(review, 'report.md'), report);
       atomicWrite(join(review, 'flags.txt'), `${unsafeText(report) ?? 'none'}\n`);
-      return transition('staged', { digest: hash(report), verdict: report.split('\n')[0].slice('VERDICT: '.length) }, { status: 'ready' });
+      return transition('staged', { digest: evidenceDigest(report), verdict: report.split('\n')[0].slice('VERDICT: '.length) }, { status: 'ready' });
     }
     case 'offline': {
       phase('staged');
@@ -123,16 +124,15 @@ function advance(c) {
       const output = response();
       const block = readBlock(c, 'review_report', artifact);
       if (block) return reject(block.summary, block.step);
-      const verdict = finalLine(output);
-      if (verdict !== 'VERDICT: PASS' || (!c.config.experimentLiveHost && !/^VERDICT: PASS\n?$/.test(output))) {
-        return reject(verdict === 'VERDICT: PASS' ? 'Reviewer did not return a single approval line.' :
-          reasons.get(verdict) ?? 'Reviewer did not return an accepted verdict line.', 'independent review');
-      }
-      requireThat(hash(readFile(join(review, 'report.md'))) === state.digest, 'Staged report changed during review', EXIT.unavailable);
+      const live = state.liveHost || c.config.experimentLiveHost;
+      const { decision, problem } = checkDecision(output, { marker: 'VERDICT:', accepted: ['VERDICT: PASS'],
+        exact: !live, seal: live ? `REPORT SHA256: ${state.digest}` : undefined });
+      if (problem === 'seal') return reject('Manual live-host review did not seal the exact staged report bytes.', 'independent review');
+      if (problem) return reject(decision === 'VERDICT: PASS' ? 'Reviewer did not return a single approval line.' :
+        reasons.get(decision) ?? 'Reviewer did not return an accepted verdict line.', 'independent review');
+      requireThat(matchesEvidence(readBytes(join(review, 'report.md'), stagedLimit), state.digest),
+        'Staged report changed during review', EXIT.unavailable);
       approved();
-      if (c.config.experimentLiveHost && !output.split(/\r?\n/).includes(`REPORT SHA256: ${state.digest}`)) {
-        return reject('Manual live-host review did not seal the exact staged report bytes.', 'independent review');
-      }
       if (state.verdict === 'INCONCLUSIVE') {
         return transition('inconclusive', { reason: 'Approved INCONCLUSIVE experiment routed to RCA', step: 'inconclusive' },
           { verdict: 'INCONCLUSIVE' });
@@ -155,10 +155,9 @@ function advance(c) {
       phase('published');
       if (state.verdict !== 'PASS' || state.notified) return;
       const summary = approved().split('\n')[1];
-      if (notifyRun(c, 'experiment PASS', `Experiment verdict: PASS\n${summary}\nhttps://github.com/${c.config.repo}/issues/${c.issue}\nOperator decision: whether to file an implementation issue.\n`)) {
-        return transition('published', { notified: true }, { notified: true });
-      }
-      return;
+      notifyRun(c, 'experiment PASS', `Experiment verdict: PASS\n${summary}\nhttps://github.com/${c.config.repo}/issues/${c.issue}\nOperator decision: whether to file an implementation issue.\n`,
+        false, { purpose: 'experiment-decision', required: true });
+      return transition('published', { notified: true }, { notified: true });
     }
     case 'escalate': {
       phase('rejected', 'inconclusive');

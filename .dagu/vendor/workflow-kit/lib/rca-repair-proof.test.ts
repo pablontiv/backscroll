@@ -197,11 +197,11 @@ steps:
   const base = git(lane, 'rev-parse', 'HEAD');
   file(join(root, 'repair.json'), JSON.stringify({ ...defect, base, alwaysPass, verdict }));
   file(join(root, 'bin/pi'), `#!/usr/bin/env node
-const fs = require('node:fs');
-const {execFileSync} = require('node:child_process');
-const {join} = require('node:path');
-const assert = require('node:assert/strict');
-const config = JSON.parse(fs.readFileSync(join(__dirname, '../repair.json')));
+import fs from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {join} from 'node:path';
+import assert from 'node:assert/strict';
+const config = JSON.parse(fs.readFileSync(new URL('../repair.json', import.meta.url)));
 const work = process.cwd();
 const read = name => fs.readFileSync(join(work, name), 'utf8');
 const git = (cwd, ...args) => execFileSync('git', args, {cwd, encoding:'utf8'}).trim();

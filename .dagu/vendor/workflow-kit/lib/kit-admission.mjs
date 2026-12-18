@@ -1,9 +1,15 @@
+import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { directory, EXIT, pin, requireThat } from './runtime.mjs';
 import { oid, readFile } from './lane.mjs';
 import { git, prefix, verifyRelease } from './distribution.mjs';
 
 export const upgradeLabel = 'kit-upgrade';
+
+export function kitUpgradeDir(override = process.env.KIT_UPGRADE_DIR) {
+  const state = process.env.XDG_STATE_HOME;
+  return override || join(state && isAbsolute(state) ? state : join(homedir(), '.local/state'), 'a4s', 'kit-upgrades');
+}
 
 // The caller supplies a worker-owned staging directory, never a URL/path from
 // GitHub or a candidate. Read the actual payload as this worker on every check.
