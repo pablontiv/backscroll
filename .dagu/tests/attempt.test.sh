@@ -169,7 +169,7 @@ for run in fixed-fixture weaker-assertion candidate-defect; do
   git -C "$candidate" add .dagu/fixture
   git -C "$candidate" commit -qm candidate
   split_attempt begin | jq -e '.implement and .validate and .count == 0 and
-    .impl_model == "openai-codex/gpt-6.2-sol" and .qa_model == "anthropic/claude-opus-5-5"'
+    .impl_model == "anthropic/claude-opus-5-6" and .qa_model == "openai-codex/gpt-6.3-astra"'
   IMPL_EXIT_CODE=0 split_attempt verify-impl --artifact "$scratch/impl.log" | jq -e .validate
   split_attempt inspect | jq -e .valid
   split_attempt install | jq -e .passed
@@ -240,7 +240,8 @@ attempt_id=first
 delivery reserve --issue 16 >/dev/null
 delivery prepare --base-commit "$base" >/dev/null
 cp -a -- "$lane" "$state/runs/$run/dagu"
-printf 'ROUTING_PARENT_PROVIDER=claudeAgent\n' >>"$state/runs/$run/dagu/lane.env"
+jq '.pools.qa = ["claude-opus"]' "$lane/routing.json" >"$state/runs/$run/dagu/routing.json"
+printf 'ROUTING_CONFIG=%s\n' "$state/runs/$run/dagu/routing.json" >>"$state/runs/$run/dagu/lane.env"
 rc=0
 split_attempt begin >"$scratch/route.out" 2>"$scratch/route.err" || rc=$?
 [[ $rc == 69 && ! -s $scratch/route.out && ! -e $state/runs/$run/attempt-ledger.json ]]
@@ -316,7 +317,7 @@ STAGE
 cat >"$T3_BIN" <<'T3'
 #!/usr/bin/env bash
 set -eu
-[[ $1 == thread && $2 == start && $3 == --json && $6 == --provider && $7 == claudeAgent ]]
+[[ $1 == thread && $2 == start && $3 == --json && $6 == --provider && $7 == codex ]]
 printf 'start\n' >>"$NOTICE_FIXTURE/t3.calls"
 IFS= read -r message || [[ -n $message ]]
 [[ $message == 'Execute this handoff: '* ]]
