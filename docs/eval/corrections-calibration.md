@@ -1,33 +1,103 @@
 # F3 Correction Detection — Calibration Procedure
 
-> **Status:** MANDATORY before F3b. This document defines the 50-candidate hand-label procedure to measure detector precision and validate v1 thresholds.
+> **Status:** Detector, extractor, and F3b classification mechanics are shipped.
+> Real calibration remains a gate for operating the loop at scale. No prior
+> signed calibration report or human-labeled reference sample was available in
+> the checked-in materials reviewed for #310; this does not rule out an external artifact.
 
 ## Objective
 
-Before running the F3b agent-classification loop, we must establish baseline precision per detector on real correction windows from the indexed corpus. v1 confidences (lexicon 0.8, interrupt 0.5, denial 0.4, rephrase 0.6) are priors only — hand-labeled data tunes thresholds.
+Establish baseline precision per detector on real correction windows from an
+approved indexed corpus. v1 confidences (lexicon 0.8, interrupt 0.5, denial 0.4,
+rephrase 0.6) are heuristic scores, not measured probabilities.
+
+## Offline smoke test (no calibration)
+
+From the repository root, with Go dependencies already available:
+
+```bash
+CGO_ENABLED=0 GOPROXY=off go test ./cmd/backscroll -run '^TestCorrectionsCalibrationSynthetic$' -count=1
+```
+
+The test indexes the [synthetic Claude transcript](../../tests/fixtures/corrections-calibration/claude.jsonl)
+with the shipped preset under a temporary HOME, config and SQLite database.
+It invokes the actual extractor with `--database` pointing at that database,
+checks the blank-label worksheet (one row per detector) and expected quota
+shortfalls, opens exact indexed context, writes fixture-only labels through
+`annotate` using both UUID and path/ordinal, and verifies the remaining human
+`--pending` queue.
+The test uses `--min-confidence 0.4` for the queue to include all four scores.
+Neither the fixture nor `fixture-reviewed` is ground truth. No private data,
+production thresholds or production labels are involved.
+
+For a standalone offline probe, build the same extractor with:
+
+```bash
+CGO_ENABLED=0 GOPROXY=off go build -mod=readonly -o "$SCRATCH/calibration-extract" ./scripts/calibration-extract
+```
+
+Use an existing disposable `$SCRATCH` and always pass `--database` with the
+fixture index and `--output` with a scratch CSV path. Set `CGO_ENABLED=0`
+explicitly for the offline build: although SQLite is pure Go, the default Go
+build can select cgo for standard-library dependencies and fail when no C
+compiler is on `PATH`. A compiler lookup failure in that default build is a
+probe setup error, not evidence of extraction failure.
+
+This is the automated pipeline check to rerun when the old artifact is
+unavailable or the extractor changes. The detector tests in
+[`internal/corrections`](../../internal/corrections) separately exercise matching,
+chat-export suppression, the interrupt length guard and prose/tool filtering.
+Neither test suite measures precision, recall, or label quality.
+
+## Outstanding prerequisites
+
+- **Measurement:** Agree on the corpus, detector version, eligibility and
+  sampling plan before human review. Validate the worksheet first. The current
+  extractor has no origin filter, whereas the production review queue can use
+  `--origin human`; record the population explicitly and do not silently treat
+  historical/unknown origin as human. The next automated check for a real run
+  should report unique identities, detector counts, overlaps, origin eligibility
+  and shortfalls before handing the worksheet to a reviewer.
+- **Label provenance:** Keep the reviewed identities, detector evidence, reviewer
+  or reviewer ID, human vs. agent authorship, date, rubric and corpus/build version
+  in a private review artifact. The CSV starts with empty labels, and `annotate`
+  stores a free-form label keyed by canonical message coordinate and kind. An
+  upsert replaces the previous label; it is not a reviewer log or audit trail.
+- **Taxonomy:** Review real labeled examples under the approved rubric, agree on
+  label meanings and handling of ambiguous cases, then specify compatibility and
+  migration for a future `label_enum`. Detector names and synthetic labels are
+  not a taxonomy. No freeze or clustering follows from this smoke test.
 
 ## Procedure
 
 ### Phase 1: Candidate Extraction (automated)
 
-1. Bring the corpus current with a normal auto-syncing query:
-   ```bash
-   backscroll patterns --kind corrections --limit 1
-   ```
-   Use `backscroll rebuild` first only when FTS or derived data must be re-derived from the perennial database.
+1. For a separately authorized real run, use a prepared, fixed corpus snapshot.
+   Keep `context` on the same snapshot, with no live input mounts or ongoing
+   ingestion that could change the windows during review.
 
-2. Extract 50 candidates from the live DB (stratified by detector, capped per session):
+2. Assemble a worksheet using the read-only extractor. For example, start with
+   up to 13 rows per detector, at most 10 from each source path *per detector*:
    ```bash
-   go run scripts/calibration-extract/main.go \
+   go run ./scripts/calibration-extract \
+     --database "$SNAPSHOT_DB" \
      --total 50 \
-     --per-detector 12 \
+     --per-detector 13 \
      --per-session 10 \
      --output ~/calibration/corrections-labeling-$(date +%Y-%m-%d).csv
    ```
-   **CRITICAL**: The worksheet contains private session text. Write it **OUTSIDE the repository** (e.g., `~/calibration/` or `/tmp/`), never inside `docs/eval/`.
+   This is a deterministic quota sampler at a minimum score of 0.4, not a random
+   draw. Explicit `--per-detector` overrides the quota computed from `--total`;
+   the extractor does not enforce an overall total, redistribute shortfalls, or
+   deduplicate candidates that fire multiple detectors. A missing detector does
+   not get a stratum. Count and deduplicate exact identities, retain detector
+   membership, and document any shortfall or prespecified supplemental selection
+   before calling this a 50-candidate review. The CSV has one `detector` per row
+   and `confidence` is the candidate's maximum score, not that detector's score.
+   Keep the worksheet **outside the repository**; it contains private session text.
 
 3. For each candidate in the CSV:
-   - Note `uuid`, `source_path`, `ordinal`, `detectors`, and `max_confidence`.
+   - Note `uuid`, `source_path`, `ordinal`, `detector`, and `confidence`. For context commands, set `BACKSCROLL_DATABASE_PATH` to the same prepared snapshot and use isolated configuration without active ingestion.
    - Retrieve the exact window with `context`. Use the opaque UUID when present; otherwise use the exact `source_path` and `ordinal`.
    - For **lexicon**, request `--before 0 --after 0`. For **rephrase**, **interrupt**, and **denial**, start with `--before 5 --after 5`.
    ```bash
@@ -78,8 +148,12 @@ If a required message is missing, expand progressively up to `--before 50 --afte
 ### Phase 3: Analysis (automated + manual)
 
 6. After labeling, compute per-detector precision:
-   - Count: (detections where True Correction? = yes) / (total detections by that detector)
-   - Example: if 40 of 50 candidates fired "lexicon", and 36 were True Corrections, precision ≈ 0.90.
+   - Within each detector's sampled stratum, count each reviewed identity once:
+     true corrections / candidates with a yes-or-no judgment. Report the numerator,
+     denominator, insufficient-context exclusions and quota shortfalls separately.
+   - Example: 9 true corrections in 12 judged lexicon candidates gives 0.75
+     sample precision. Do not pool duplicates into an overall estimate or infer
+     recall from detector-positive samples.
 
 7. Document findings:
    - Per-detector precision (target ≥0.7 for v1; document if lower)
@@ -88,29 +162,27 @@ If a required message is missing, expand progressively up to `--before 50 --afte
 
 ### Phase 4: Threshold Freeze (manual decision)
 
-8. **Before F3b launch**, the team reviews the calibration report and approves:
+8. **Before running F3b at scale**, the team reviews the calibration report and approves:
    - Green-light thresholds (or proposes adjustments)
    - Accept documented false positives as v1 limitations
    - Lock detector version: `internal/corrections` detectors must NOT change until re-calibration
 
 ## Output Artifact
 
-File: `docs/eval/corrections-calibration-v1.md` (or `corrections-calibration-<date>.md`)
-
-Contents:
-- 50-candidate ground-truth table (source_path, ordinal, user_judgment, correction_type)
-- Per-detector precision table
-- Threshold recommendations
-- Known limitations and edge cases
-- Sign-off: date, labeler name, approve/reject F3b launch
+Keep the candidate-level human judgments, indexed context and identity mapping in
+an approved private location outside the repository. A public-safe summary (for
+example `docs/eval/corrections-calibration-v1.md`) may record the sampling scope
+and version, per-detector counts and precision, limitations, threshold
+recommendations and the review decision. Do not commit session text, private
+paths, or the identifying ground-truth table.
 
 ## Constraints
 
 - **Labeling must be done by a human** (the user, a domain expert, or domain-knowledgeable reviewer — not the LLM).
 - **One-time, pre-loop**: if detectors change significantly, re-run calibration on a fresh 50-candidate sample.
-- **Ground truth is authoritative**: the calibration table is committed to git for audit and future reference.
+- Preserve the private review artifact for authorized audit; fixture expectations and agent annotations are not human reference judgments.
 
 ## Timeline
 
 - Target: 2–3 hours for labeling + analysis
-- Blocker for F3b: must complete before agent loop runs
+- Complete real calibration and review before operating the classification loop at scale.

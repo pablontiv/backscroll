@@ -6,9 +6,12 @@ tipo: task
 
 **Outcome**: [Workspace bucketing por cwd](README.md)
 
-## Contexto
+> Registro histórico del diseño declarativo. Para la implementación actual y
+> sus tests offline, ver el [outcome](README.md).
 
-`cmd/backscroll/sync_helpers.go` llama `projects.Identify(ref, registry)` con `ref` = el path del archivo de sesión (de `reader.Discover`), no el cwd. `Identify`/`LoadLocalHint` (`internal/projects/projects.go`) están diseñados para un directorio de trabajo, así que nunca matchean los roots de `projects.toml` (paths de repo reales) ni los hints `.backscroll/project.toml`. Además `ParseDeclarative` (`internal/input_config/pipeline.go`) extrae role/uuid/timestamp/session_id pero NO `def.Map.Project` (aunque `MapConfig.Project` existe en `internal/input_config/types.go`), y `models.ParsedFile` no tiene campo para el cwd. Por eso toda sesión file-based resuelve a `unknown` y los buckets quedan vacíos.
+## Contexto original
+
+En el pipeline de entonces, `cmd/backscroll/sync_helpers.go` llama `projects.Identify(ref, registry)` con `ref` = el path del archivo de sesión (de `reader.Discover`), no el cwd. `Identify`/`LoadLocalHint` (`internal/projects/projects.go`) están diseñados para un directorio de trabajo, así que nunca matchean los roots de `projects.toml` (paths de repo reales) ni los hints `.backscroll/project.toml`. Además `ParseDeclarative` (`internal/input_config/pipeline.go`) extrae role/uuid/timestamp/session_id pero NO `def.Map.Project` (aunque `MapConfig.Project` existe en `internal/input_config/types.go`), y `models.ParsedFile` no tiene campo para el cwd. Por eso toda sesión file-based resuelve a `unknown` y los buckets quedan vacíos.
 
 ## Alcance
 

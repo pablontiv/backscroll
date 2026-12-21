@@ -20,6 +20,7 @@ func main() {
 	total := flag.Int("total", 50, "total samples to extract")
 	perDetector := flag.Int("per-detector", 0, "samples per detector (0 = auto-equal)")
 	perSession := flag.Int("per-session", 10, "max samples per session")
+	database := flag.String("database", "", "prepared Backscroll database to read (default: ~/.backscroll.db for the OS account)")
 	output := flag.String("output", "", "output CSV path (REQUIRED; must be outside repo)")
 	flag.Parse()
 
@@ -38,12 +39,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Open DB read-only
-	currentUser, err := user.Current()
-	if err != nil {
-		log.Fatalf("get current user: %v", err)
+	// Preserve the original default while allowing an explicit offline snapshot.
+	dbPath := *database
+	if dbPath == "" {
+		currentUser, err := user.Current()
+		if err != nil {
+			log.Fatalf("get current user: %v", err)
+		}
+		dbPath = filepath.Join(currentUser.HomeDir, ".backscroll.db")
 	}
-	dbPath := filepath.Join(currentUser.HomeDir, ".backscroll.db")
 	db, err := openInspectedCalibrationDatabase(context.Background(), dbPath)
 	if err != nil {
 		log.Fatalf("open database: %v", err)
