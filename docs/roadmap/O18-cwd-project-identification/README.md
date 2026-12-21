@@ -38,7 +38,8 @@ El test ingiere fixtures Claude con el preset del repo en una SQLite temporal y
 comprueba `project` y `project_evidence`: cwd registrado gana sobre el path de
 archivo registrado; un hint del cwd gana sobre el root del registro; cwd no
 registrado usa su basename; sin cwd, el path puede coincidir con el registro o
-terminar como basename saneado del archivo (incluida la extensión sin el punto). Para el ciclo de vida del dato ya indexado, ver
+terminar como basename saneado del archivo (incluida la extensión sin el punto).
+Para el ciclo de vida del dato ya indexado, ver
 `TestClaudeProjectProofSurvivesExpiredSourceRebuild`.
 
 El fallback no prueba cuál fue el workspace real. Si un input nunca expuso un

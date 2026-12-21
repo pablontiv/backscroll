@@ -8,17 +8,19 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/pablontiv/backscroll/internal/storage"
 )
 
 func TestCorrectionsCalibrationSynthetic(t *testing.T) {
-	// Build with the normal Go cache before isolating HOME for the commands.
+	// Reuse the Go cache before isolating HOME. Build without a C compiler:
+	// Go can otherwise select cgo for standard-library dependencies.
 	extractor := filepath.Join(t.TempDir(), "calibration-extract.exe")
 	build := exec.Command("go", "build", "-mod=readonly", "-buildvcs=false", "-o", extractor, "./scripts/calibration-extract")
 	build.Dir = "../.."
-	build.Env = append(os.Environ(), "GOPROXY=off")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build calibration extractor: %v\n%s", err, out)
 	}
@@ -57,8 +59,21 @@ func TestCorrectionsCalibrationSynthetic(t *testing.T) {
 	worksheet := filepath.Join(t.TempDir(), "synthetic.csv")
 	cmd := exec.Command(extractor, "--database", dbPath,
 		"--total", "8", "--per-detector", "2", "--per-session", "2", "--output", worksheet)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("extract worksheet: %v\n%s", err, out)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if out, err := cmd.Output(); err != nil {
+		t.Fatalf("extract worksheet: %v\n%s\n%s", err, out, &stderr)
+	}
+	wantShortfalls := []string{
+		"Requested 2 denial, found 1",
+		"Requested 2 interrupt, found 1",
+		"Requested 2 lexicon, found 1",
+		"Requested 2 rephrase, found 1",
+	}
+	shortfalls := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+	slices.Sort(shortfalls)
+	if !slices.Equal(shortfalls, wantShortfalls) {
+		t.Fatalf("extractor shortfalls = %q, want %q", shortfalls, wantShortfalls)
 	}
 	data, err := os.ReadFile(worksheet)
 	if err != nil {

@@ -16,18 +16,32 @@ rephrase 0.6) are heuristic scores, not measured probabilities.
 From the repository root, with Go dependencies already available:
 
 ```bash
-go test ./cmd/backscroll -run '^TestCorrectionsCalibrationSynthetic$' -count=1
+CGO_ENABLED=0 GOPROXY=off go test ./cmd/backscroll -run '^TestCorrectionsCalibrationSynthetic$' -count=1
 ```
 
 The test indexes the [synthetic Claude transcript](../../tests/fixtures/corrections-calibration/claude.jsonl)
 with the shipped preset under a temporary HOME, config and SQLite database.
 It invokes the actual extractor with `--database` pointing at that database,
-checks the blank-label worksheet (one row for each of the four detectors),
-opens exact indexed context, writes fixture-only labels through `annotate` using
-both UUID and path/ordinal, and verifies the remaining human `--pending` queue.
+checks the blank-label worksheet (one row per detector) and expected quota
+shortfalls, opens exact indexed context, writes fixture-only labels through
+`annotate` using both UUID and path/ordinal, and verifies the remaining human
+`--pending` queue.
 The test uses `--min-confidence 0.4` for the queue to include all four scores.
 Neither the fixture nor `fixture-reviewed` is ground truth. No private data,
 production thresholds or production labels are involved.
+
+For a standalone offline probe, build the same extractor with:
+
+```bash
+CGO_ENABLED=0 GOPROXY=off go build -mod=readonly -o "$SCRATCH/calibration-extract" ./scripts/calibration-extract
+```
+
+Use an existing disposable `$SCRATCH` and always pass `--database` with the
+fixture index and `--output` with a scratch CSV path. Set `CGO_ENABLED=0`
+explicitly for the offline build: although SQLite is pure Go, the default Go
+build can select cgo for standard-library dependencies and fail when no C
+compiler is on `PATH`. A compiler lookup failure in that default build is a
+probe setup error, not evidence of extraction failure.
 
 This is the automated pipeline check to rerun when the old artifact is
 unavailable or the extractor changes. The detector tests in
