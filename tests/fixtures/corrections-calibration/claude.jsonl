@@ -1,0 +1,9 @@
+{"type":"assistant","uuid":"fixture-assistant","cwd":"/synthetic/workspace","message":{"role":"assistant","content":"I updated the draft in the archive."}}
+{"type":"user","uuid":"fixture-lexicon","message":{"role":"user","content":"Wrong file. Update the published draft instead."}}
+{"type":"user","uuid":"fixture-interrupt","message":{"role":"user","content":"[Request interrupted by user] Start preparing the afternoon inventory list."}}
+{"type":"assistant","uuid":"fixture-denied","message":{"role":"assistant","content":"Permission denied when opening the shared inventory."}}
+{"type":"user","message":{"role":"user","content":"Use a local copy instead."}}
+{"type":"user","uuid":"fixture-request","message":{"role":"user","content":"Render inventory counts grouped by warehouse section."}}
+{"type":"assistant","uuid":"fixture-reply","message":{"role":"assistant","content":"I rendered a single total."}}
+{"type":"user","uuid":"fixture-rephrase","message":{"role":"user","content":"Render inventory counts grouped by warehouse section, excluding returns."}}
+{"type":"user","uuid":"fixture-neutral","message":{"role":"user","content":"Thanks for the update."}}

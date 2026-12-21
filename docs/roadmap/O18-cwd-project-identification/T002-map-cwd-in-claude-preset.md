@@ -8,9 +8,12 @@ tipo: task
 
 [[blocked_by:./T001-plumb-session-cwd-to-identify.md]]
 
-## Contexto
+> Registro histórico del diseño declarativo. El preset actual selecciona el
+> lector nativo de Claude, que extrae `cwd` directamente. Ver el [outcome](README.md).
 
-El preset Pi ya mapea `project = "$.cwd"`, pero el preset Claude shipped (`inputs/claude.inputs.toml`) no, así que las sesiones de Claude no aportan cwd al pipeline. Una vez que T001 hace que `ParseDeclarative` lea `Map.Project`, este mapeo empieza a tener efecto y las sesiones de Claude se agrupan por cwd igual que las de Pi.
+## Contexto original
+
+En el diseño de entonces, el preset Pi ya mapea `project = "$.cwd"`, pero el preset Claude shipped (`inputs/claude.inputs.toml`) no, así que las sesiones de Claude no aportan cwd al pipeline. Una vez que T001 hace que `ParseDeclarative` lea `Map.Project`, este mapeo empieza a tener efecto y las sesiones de Claude se agrupan por cwd igual que las de Pi.
 
 ## Alcance
 
