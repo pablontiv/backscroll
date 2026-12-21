@@ -241,7 +241,7 @@ delivery reserve --issue 16 >/dev/null
 delivery prepare --base-commit "$base" >/dev/null
 cp -a -- "$lane" "$state/runs/$run/dagu"
 jq '.pools.qa = ["claude-opus"]' "$lane/routing.json" >"$state/runs/$run/dagu/routing.json"
-printf 'ROUTING_CONFIG=%s\n' "$state/runs/$run/dagu/routing.json" >>"$state/runs/$run/dagu/lane.env"
+printf 'ROUTING_CONFIG=%s\nQA_MODEL=anthropic/claude-opus-5-6\n' "$state/runs/$run/dagu/routing.json" >>"$state/runs/$run/dagu/lane.env"
 rc=0
 split_attempt begin >"$scratch/route.out" 2>"$scratch/route.err" || rc=$?
 [[ $rc == 69 && ! -s $scratch/route.out && ! -e $state/runs/$run/attempt-ledger.json ]]
