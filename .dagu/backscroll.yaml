@@ -7,7 +7,7 @@ artifacts: {enabled: true}
 
 params:
   - ISSUE: ""
-  - MAX_ATTEMPTS: "3"
+  - MAX_ATTEMPTS: "2"
 
 env:
   - REPO_ROOT: /home/shared/harness/backscroll
@@ -163,7 +163,7 @@ params:
   - DAGU_DIR: ""
   - SESSIONS: ""
   - ROOT_ARTIFACTS: ""
-  - MAX_ATTEMPTS: "3"
+  - MAX_ATTEMPTS: "2"
   - PATH: ""
 
 env:
