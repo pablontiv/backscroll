@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { coolingDown } from './cooldown.mjs';
 import { checked, EXIT, options, positive, repoSlug, requireThat, text } from './runtime.mjs';
 import { issueShapeErrors } from './issue-shape.mjs';
 import { kitUpgradeDir, upgradeAdmission, upgradeLabel } from './kit-admission.mjs';
@@ -152,9 +154,10 @@ export function select(args) {
   const [issue] = positionals;
   requireThat((mode === 'delivery' || mode === 'experiment') && typeof repo === 'string' && repoSlug.test(repo) &&
     positionals.length <= 1 && (!issue || positive.test(issue)),
-  'select [--mode delivery|experiment] [--repo OWNER/REPO (or GH_REPO)] [ISSUE]');
-  // Accept --cooldown-state from older lane wrappers without reading it.
-  const selected = findIssue(repo, mode, issue || undefined);
+  'select [--mode delivery|experiment] [--repo OWNER/REPO (or GH_REPO)] [--cooldown-state DIR] [ISSUE]');
+  const state = mode === 'delivery' ? values['cooldown-state'] : undefined;
+  const selected = findIssue(repo, mode, issue || undefined, undefined, undefined, undefined, undefined,
+    state && coolingDown(resolve(state), issue));
   if (selected !== undefined) process.stdout.write(`${selected}\n`);
 }
 

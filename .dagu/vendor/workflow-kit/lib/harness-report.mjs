@@ -12,6 +12,16 @@ export function parseBlock(output) {
   return { kind: match[1], summary: match[2] };
 }
 
+// The implementer claims that the base already meets the issue. This only
+// requests an independent review; it never closes the issue by itself.
+export function parseDelivered(output) {
+  const verdict = finalLine(output);
+  if (!/^\s*VERDICT:\s*DELIVERED/i.test(verdict)) return;
+  const match = /^VERDICT: DELIVERED ([0-9a-f]{40}): (\S.*)$/u.exec(verdict);
+  if (!match || [...match[2]].length > 500 || unsafeText(match[2])) return { malformed: true };
+  return { commit: match[1], summary: match[2] };
+}
+
 export function recordHarnessBlock({ state, runState, runId, dag, issue, step, artifact }) {
   const fd = openSync(artifact, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   let block;

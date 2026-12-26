@@ -21,12 +21,14 @@ import { experiment } from './lib/experiment.mjs';
 import { rca } from './lib/rca.mjs';
 import { issueHygiene } from './lib/issue-hygiene.mjs';
 import { route } from './lib/routing.mjs';
+import { recover } from './lib/recover.mjs';
+import { stall } from './lib/stall.mjs';
 import { piScratch } from './lib/delivery-scratch.mjs';
 
 const commands = new Map(Object.entries({ select, notify, route, prune, freeze, delivery, attempt, experiment, rca, vendor, setup, render,
   'issue-hygiene': issueHygiene, 'pr-ci': prCi, 'kit-reconcile': kitReconcile,
   'agent-telemetry': agentTelemetry, 'harness-report': harnessReport, 'experiment-report': experimentReport, 'dagu-gate': daguGate,
-  'pi-scratch': piScratch, supervise }));
+  'pi-scratch': piScratch, supervise, recover, stall }));
 await main(() => {
   const [command, ...args] = process.argv.slice(2);
   const usage = `Usage: workflow-kit ${[...commands.keys()].join('|')} [ARGS]`;

@@ -2,6 +2,9 @@
 set -euo pipefail
 DIR="$(cd -- "${BASH_SOURCE[0]%/*}" && pwd)"
 export GH_REPO="${GH_REPO:-pablontiv/backscroll}"
+if [[ $# == 1 && $1 =~ ^--(policy|kit-upgrade|urgent-precedence)-version$ ]]; then
+  exec node "$DIR/vendor/workflow-kit/cli.mjs" select "$1"
+fi
 # The kit accepts an issue number as a positional argument.
 args=()
 while (( $# )); do
@@ -16,4 +19,5 @@ while (( $# )); do
   shift
 done
 set -- "${args[@]}"
-exec node "$DIR/vendor/workflow-kit/cli.mjs" select "$@"
+exec node "$DIR/vendor/workflow-kit/cli.mjs" select \
+  --cooldown-state "$(sed -n 's/^STATE_DIR=//p' "$DIR/lane.env")" "$@"

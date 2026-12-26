@@ -20,11 +20,21 @@ export const probeInstructions = [
 ].join(' ');
 const scriptLimit = 64 * 1024;
 const logLimit = 128 * 1024;
+// A script that reports a missing prerequisite can be its own cause: the
+// author gets one repair before the whole run is charged to infrastructure.
+const unavailable = [EXIT.unavailable, EXIT.transient, EXIT.deadline, 126, 127];
 const rounds = ['original', 'repair'];
 export const probeQaFiles = ['experiment-evidence.json', ...rounds.flatMap(name =>
   [`experiment-${name}.log`, ...scripts.map(script => `experiment-${name}-${script}`)])];
 const evidenceDir = dir => join(dir, 'experiment-evidence');
 export const reuseFile = 'reusable-probe.json';
+
+class UnavailableScript extends KitError {
+  constructor(status, message, target) {
+    super(status, message);
+    this.target = target;
+  }
+}
 
 function retainScript(source, round, name) {
   let bytes;
@@ -180,14 +190,18 @@ export function executeProbe({ c, dir, retry, author, issueDigest, repairEnabled
       const changed = scripts.filter(name => inputs[name].sha256 !== initial.scripts[name].sha256 || inputs[name].state !== initial.scripts[name].state);
       const allowed = originalResult.repairTarget === 'assertion' ? ['experiment.sh', 'fixture.sh']
         : originalResult.repairTarget === 'controls' ? ['controls.sh'] : ['fixture.sh'];
-      if (!changed.length || changed.some(name => !allowed.includes(name))) {
+      // An unchanged script just runs again: the prerequisite may be back.
+      if ((!changed.length && !originalResult.unavailable) || changed.some(name => !allowed.includes(name))) {
         result = badScript(originalResult.repairTarget, 'Repair made no authorized change or changed protected probe inputs; nothing was rerun.');
       }
     }
     if (!result) result = execute(inputs, snapshots);
   } catch (error) {
     const status = [EXIT.transient, EXIT.deadline].includes(error.status) ? error.status : EXIT.unavailable;
-    result = finish('infrastructure', 'Experiment could not complete; see private execution evidence.', status);
+    const target = !retry && repairEnabled && error instanceof UnavailableScript && error.target;
+    result = target
+      ? { ...finish('repair', error.message), repairTarget: target, unavailable: true }
+      : finish('infrastructure', 'Experiment could not complete; see private execution evidence.', status);
     if (fd !== undefined) writeFileSync(fd, `${error.message}\n`);
   } finally {
     if (fd !== undefined) closeSync(fd);
@@ -196,7 +210,7 @@ export function executeProbe({ c, dir, retry, author, issueDigest, repairEnabled
   return result;
 
   function execute(inputs, snapshots) {
-    function command(phase, program, args, cwd, env) {
+    function command(phase, program, args, cwd, env, target = undefined) {
       const record = { phase, exit: null };
       phases.push(record);
       // Persist the pending phase before launch; a killed worker must not
@@ -206,9 +220,7 @@ export function executeProbe({ c, dir, retry, author, issueDigest, repairEnabled
       const { status } = run(program, args, { cwd, env, stdio: ['ignore', fd, fd] });
       record.exit = status;
       writeJson(join(round, 'phases.json'), phases);
-      if ([EXIT.unavailable, EXIT.transient, EXIT.deadline, 126, 127].includes(status)) {
-        throw new KitError(status, `${phase} could not run (${status})`);
-      }
+      if (unavailable.includes(status)) throw new UnavailableScript(status, `${phase} could not run (${status})`, target);
       return status;
     }
     for (const [script, target] of [['experiment.sh', 'assertion'], ['fixture.sh', 'fixture'], ['controls.sh', 'controls']]) {
@@ -240,17 +252,17 @@ export function executeProbe({ c, dir, retry, author, issueDigest, repairEnabled
           mkdirSync(data);
           mkdirSync(subject);
           const prefix = control ? `control-${control}-` : '';
-          const shell = (phase, args, cwd, extra = {}) => command(`${prefix}${phase}`, 'bash', ['--noprofile', '--norc', ...args], cwd,
-            { ...env, EXPERIMENT_DIR: data, ...extra });
+          const shell = (phase, args, cwd, target, extra = {}) => command(`${prefix}${phase}`, 'bash', ['--noprofile', '--norc', ...args], cwd,
+            { ...env, EXPERIMENT_DIR: data, ...extra }, target);
           const fixture = join(workspace, 'fixture.sh');
           writeFileSync(fixture, snapshots['fixture.sh']);
-          if (shell('fixture', [fixture], data) !== 0) {
+          if (shell('fixture', [fixture], data, 'fixture') !== 0) {
             return { failure: badScript('fixture', 'Fixture setup failed before running the assertion.') };
           }
           if (control) {
             const setup = join(workspace, 'controls.sh');
             writeFileSync(setup, snapshots['controls.sh']);
-            if (shell('setup', [setup, control], subject, { CANDIDATE_DIR: subject }) !== 0) {
+            if (shell('setup', [setup, control], subject, 'controls', { CANDIDATE_DIR: subject }) !== 0) {
               return { failure: badScript('controls', `Could not prepare the ${control} control.`) };
             }
           } else {
@@ -259,7 +271,7 @@ export function executeProbe({ c, dir, retry, author, issueDigest, repairEnabled
           }
           const assertion = join(workspace, 'experiment.sh');
           writeFileSync(assertion, snapshots['experiment.sh']);
-          return { status: shell('assertion', [assertion], subject, { CANDIDATE_DIR: subject }) };
+          return { status: shell('assertion', [assertion], subject, 'assertion', { CANDIDATE_DIR: subject }) };
         } finally { rmSync(workspace, { recursive: true, force: true }); }
       });
     }

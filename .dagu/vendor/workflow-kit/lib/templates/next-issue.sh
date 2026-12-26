@@ -9,4 +9,5 @@ if [[ $# == 1 && ( $1 == --policy-version || $1 == --kit-upgrade-version || $1 =
 fi
 
 export GH_REPO="${GH_REPO:-__GH_REPO__}"
-exec node "$kit" select "$@"
+# The dispatcher and the run must skip the same cooling issues.
+exec node "$kit" select --cooldown-state "$DIR/state" "$@"

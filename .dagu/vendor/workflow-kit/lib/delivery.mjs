@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, lstat, positive, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
 import { context, emit, json, oid, readFile, readJson, writeJson } from './lane.mjs';
+import { coolingDown } from './cooldown.mjs';
 import { findIssue } from './select.mjs';
 import { kitUpgradeDir, upgradeLabel } from './kit-admission.mjs';
 import { bindVendorEngine, vendorEngineRelease, verifyVendorAdmission } from './vendor-engine.mjs';
@@ -25,7 +26,8 @@ const issueUrl = c => `https://github.com/${c.config.repo}/issues/${c.issue}`;
 export function selectRun(c) {
   if (c.experiment && c.config.experimentLiveHost && !c.issue) return emit({ number: 0 });
   const number = findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue,
-    c.experiment ? undefined : () => requestIssueHygiene(c.config), upgradeDir(c), upgrade => admitsEngine(c, upgrade));
+    c.experiment ? undefined : () => requestIssueHygiene(c.config), upgradeDir(c), upgrade => admitsEngine(c, upgrade),
+    undefined, c.experiment ? undefined : coolingDown(c.config.state, c.issue));
   emit(number === undefined ? { number: 0 } : { number });
 }
 
@@ -52,20 +54,6 @@ function admitsEngine(c, upgrade) {
   return true;
 }
 
-// The A4S service passes over issues that are cooling down. Rechecks must too,
-// or a skipped Urgent issue would reject every issue the service proposes.
-function coolingDown(c) {
-  let cooldowns;
-  return number => {
-    if (String(number) === c.issue) return false;
-    // Read only when another issue's cooldown matters. Unknown state is an
-    // infrastructure failure: neither issue can be judged from it.
-    try { cooldowns ??= readJson(join(c.config.state, 'service', 'cooldowns.json')) ?? {}; }
-    catch (error) { throw new KitError(EXIT.transient, `Could not read issue cooldowns: ${error.message}`); }
-    const until = cooldowns[number]?.until;
-    return Number.isSafeInteger(until) && until > Date.now();
-  };
-}
 const sameUpgrade = (a, b) => a?.source === b?.source && a?.publication === b?.publication && a?.version === b?.version;
 
 const cleanStopPath = c => join(c.runState, 'selection-stop.json');
@@ -91,7 +79,7 @@ function eligibleUpgrade(c, cleanStop = false) {
     }, () => {
       // A worker authorization/publication problem is not GitHub ineligibility.
       throw new KitError(EXIT.transient, 'Kit upgrade admission failed; see selector hold diagnostics');
-    }, coolingDown(c));
+    }, coolingDown(c.config.state, c.issue));
   if (selected !== Number(c.issue)) {
     if (cleanStop) stopIneligible(c);
     throw new KitError(EXIT.transient, ineligibleMessage);
@@ -541,7 +529,11 @@ export function delivery(args) {
       const issue = readJson(join(r.runState, 'issue.json'));
       const setup = postLandHostSetup(issue?.body ?? '');
       const pending = setup ? `\n\n## ${postLandHostSetupHeading}\n\nManual follow-up (not run by delivery):\n\n${setup}` : '';
-      commentOnce(r, 'delivered', `Delivered to ${r.config.base} at ${commit} via Dagu run ${r.runId}.${pending}`);
+      const verifiedAt = ledger.result.verified_at;
+      requireThat(verifiedAt === undefined || oid.test(verifiedAt), 'Invalid verified base');
+      commentOnce(r, 'delivered', verifiedAt
+        ? `Already delivered to ${r.config.base} at ${commit}. Independent QA confirmed the acceptance criteria on ${verifiedAt} (Dagu run ${r.runId}); no new change was needed.${pending}`
+        : `Delivered to ${r.config.base} at ${commit} via Dagu run ${r.runId}.${pending}`);
       issueClose(r);
     });
     case 'escalate': return withRun(c, r => {

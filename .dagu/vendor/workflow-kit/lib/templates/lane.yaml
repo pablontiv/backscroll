@@ -7,7 +7,10 @@ artifacts: {enabled: true}
 
 params:
   - ISSUE: ""
-  - MAX_ATTEMPTS: "3"
+  # Implementation budget, cumulative per issue: Delivery, then L1, then L2.
+  - MAX_ATTEMPTS: "2"
+  - L1_MAX: "4"
+  - L2_MAX: "6"
 
 env:
   - REPO_ROOT: __REPO_ROOT__
@@ -59,8 +62,13 @@ steps:
     # Fetch, checkout, and issue snapshot.
     run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" delivery prepare --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
 
-  - id: implement
+  - id: resume_budget
     depends: [prepare_worktree]
+    preconditions: *selected
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" recover resume
+
+  - id: implement
+    depends: [resume_budget]
     preconditions: *selected
     output: IMPLEMENT_RUN
     action: dag.run
@@ -93,23 +101,94 @@ steps:
       printf '%s\n' 'Delivery still needs another attempt after reaching the repeat limit.' >&2
       exit 75
 
-  - id: escalate
+  # L1: find the cause, then return to the same Delivery loop.
+  - id: l1
     depends: [attempt_repeat_limit]
+    continue_on: {skipped: true}
     preconditions:
       - condition: ${implement.outputs.outcome}
         expected: 're:^(exhausted|blocked)$'
-    retry_policy: *network_retry
-    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" delivery escalate --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
+    action: dag.run
+    with:
+      dag: __LANE__-recover
+      params:
+        LEVEL: l1
+        MODEL: openai-codex/gpt-6.3-astra
+        WORKTREE: ${reserve.output.path}
+        RUN_ID: ${context.run.id}
+        DAGU_DIR: ${env.DAGU_DIR}
+        SESSIONS: ${reserve.output.sessions}
+        ROOT_ARTIFACTS: ${context.paths.artifacts_dir}
+        MAX_ATTEMPTS: ${params.L1_MAX}
+        PATH: ${env.PATH}
+
+  # L2: a stronger model proves a fix by experiment, then returns to Delivery.
+  - id: l2
+    depends: [l1]
+    continue_on: {skipped: true}
+    preconditions:
+      - condition: ${l1.outputs.next}
+        expected: l2
+    action: dag.run
+    with:
+      dag: __LANE__-recover
+      params:
+        LEVEL: l2
+        MODEL: anthropic/claude-fable-5-2
+        WORKTREE: ${reserve.output.path}
+        RUN_ID: ${context.run.id}
+        DAGU_DIR: ${env.DAGU_DIR}
+        SESSIONS: ${reserve.output.sessions}
+        ROOT_ARTIFACTS: ${context.paths.artifacts_dir}
+        MAX_ATTEMPTS: ${params.L2_MAX}
+        PATH: ${env.PATH}
+
+  - id: settle
+    depends: [l2]
+    continue_on: {skipped: true}
+    preconditions: *selected
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" recover settle
+    output:
+      next: {from: stdout, decode: json, select: .next}
+      commit: {from: stdout, decode: json, select: .commit}
 
   - id: land
-    depends: [attempt_repeat_limit]
+    depends: [settle]
+    continue_on: {skipped: true}
     preconditions:
-      - condition: ${implement.outputs.outcome}
+      - condition: ${settle.output.next}
         expected: pass
     retry_policy: *network_retry
     env:
-      - LANDED_COMMIT: ${implement.outputs.commit}
+      - LANDED_COMMIT: ${settle.output.commit}
     run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" delivery close --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR" --commit "$LANDED_COMMIT"
+
+  # Someone or something else must finish first: pause this issue, tell nobody.
+  - id: wait
+    depends: [settle]
+    preconditions:
+      - condition: ${settle.output.next}
+        expected: wait
+    continue_on: {skipped: true}
+    retry_policy: *network_retry
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" recover wait
+
+  # L3: the only step that can reach Pones.
+  - id: l3
+    depends: [settle]
+    preconditions:
+      - condition: ${settle.output.next}
+        expected: l3
+    continue_on: {skipped: true}
+    retry_policy: *network_retry
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" recover l3
+
+  - id: clear_stall
+    depends: [land, wait, l3]
+    preconditions: *selected
+    env:
+      - SELECTED_ISSUE: ${select_issue.output.number}
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" stall clear
 
 handler_on:
   success:
@@ -121,8 +200,7 @@ handler_on:
 
   failure:
     id: report_failure
-    retry_policy: *network_retry
-    # Dagu 2.28 runs lifecycle handlers once. The child retries its normal step.
+    # Dagu runs lifecycle handlers once. The child retries its normal steps.
     action: dag.run
     with:
       dag: __LANE__-report-failure
@@ -137,7 +215,9 @@ handler_on:
           prune_state:${prune_state.exit_code} select_issue:${select_issue.exit_code} reserve:${reserve.exit_code}
           freeze_dagu:${freeze_dagu.exit_code} prepare_worktree:${prepare_worktree.exit_code}
           implement:${implement.exit_code} attempt_repeat_limit:${attempt_repeat_limit.exit_code}
-          escalate:${escalate.exit_code} land:${land.exit_code}
+          land:${land.exit_code}
+          resume_budget:${resume_budget.exit_code} l1:${l1.exit_code} l2:${l2.exit_code} settle:${settle.exit_code}
+          wait:${wait.exit_code} l3:${l3.exit_code} clear_stall:${clear_stall.exit_code}
 
   exit:
     id: remove_worktree
@@ -394,6 +474,10 @@ type: graph
 labels: [__LANE__]
 hist_retention_runs: 50
 shell: bash
+artifacts: {enabled: true}
+harness:
+  provider: pi
+  exclude_tools: codemode
 
 params:
   - BOOTSTRAP: ""
@@ -404,10 +488,192 @@ params:
   - PATH: ""
   - FAILED_STEPS: ""
 
-env:
-  - ENGINE: delivery
+steps:
+  - id: record
+    retry_policy: {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30}
+    run: |
+      # The vendored kit can be what is broken; the host copy still counts.
+      kit="$BOOTSTRAP/vendor/workflow-kit/cli.mjs"
+      bash "$BOOTSTRAP/gate.sh" verify >&2 || kit=/home/shared/harness/a4s/packages/workflow-kit/cli.mjs
+      exec node "$kit" stall failed
+    output:
+      level: {from: stdout, decode: json, select: .level}
+      dir: {from: stdout, decode: json, select: .dir}
+      kit: {from: stdout, decode: json, select: .kit}
+      bin: {from: stdout, decode: json, select: .bin}
+
+  - id: l1
+    depends: [record]
+    preconditions:
+      - condition: ${record.output.level}
+        expected: l1
+    action: harness.run
+    working_dir: ${params.BOOTSTRAP}/..
+    # Without an answer, the next level takes over.
+    continue_on: {skipped: true, failure: true, mark_success: true}
+    env:
+      - PATH: ${record.output.bin}:${params.PATH}
+      - SANDBOX_MODE: none
+    with:
+      prompt: Read ${record.output.dir}/l1/case.md and follow your role brief. End with one ROUTE line.
+      model: openai-codex/gpt-6.3-astra
+      thinking: medium
+      tools: read,grep,find,ls,bash
+      append_system_prompt: ${record.output.dir}/l1/role.md
+      session_dir: ${record.output.dir}/l1
+      no_session: false
+    stdout: {artifact: l1.log}
+
+  - id: route_l1
+    depends: [l1]
+    env:
+      - LEVEL: l1
+      - NEXT: ${record.output.level}
+      - ANSWER: ${context.paths.artifacts_dir}/l1.log
+      - KIT: ${record.output.kit}
+    run: |
+      if [[ $NEXT == "$LEVEL" ]]; then exec node "$KIT" stall route; fi
+      printf '{"next":"%s"}\n' "$NEXT"
+    output:
+      next: {from: stdout, decode: json, select: .next}
+
+  - id: l2
+    depends: [route_l1]
+    preconditions:
+      - condition: ${route_l1.output.next}
+        expected: l2
+    action: harness.run
+    working_dir: ${params.BOOTSTRAP}/..
+    # Without an answer, the next level takes over.
+    continue_on: {skipped: true, failure: true, mark_success: true}
+    env:
+      - PATH: ${record.output.bin}:${params.PATH}
+      - SANDBOX_MODE: none
+    with:
+      prompt: Read ${record.output.dir}/l2/case.md and follow your role brief. End with one ROUTE line.
+      model: anthropic/claude-fable-5-2
+      thinking: medium
+      tools: read,grep,find,ls,bash
+      append_system_prompt: ${record.output.dir}/l2/role.md
+      session_dir: ${record.output.dir}/l2
+      no_session: false
+    stdout: {artifact: l2.log}
+
+  - id: route_l2
+    depends: [l2]
+    env:
+      - LEVEL: l2
+      - NEXT: ${route_l1.output.next}
+      - ANSWER: ${context.paths.artifacts_dir}/l2.log
+      - KIT: ${record.output.kit}
+    run: |
+      if [[ $NEXT == "$LEVEL" ]]; then exec node "$KIT" stall route; fi
+      printf '{"next":"%s"}\n' "$NEXT"
+    output:
+      next: {from: stdout, decode: json, select: .next}
+
+  - id: l3
+    depends: [route_l2]
+    preconditions:
+      - condition: ${route_l2.output.next}
+        expected: l3
+    retry_policy: {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [75]}
+    env:
+      - KIT: ${record.output.kit}
+    run: node "$KIT" stall l3
+---
+name: __LANE__-recover
+type: graph
+labels: [__LANE__]
+hist_retention_runs: 50
+shell: bash
+artifacts: {enabled: true}
+harness:
+  provider: pi
+  exclude_tools: codemode
+
+params:
+  - LEVEL: ""
+  - MODEL: ""
+  - WORKTREE: ""
+  - RUN_ID: ""
+  - DAGU_DIR: ""
+  - SESSIONS: ""
+  - ROOT_ARTIFACTS: ""
+  - MAX_ATTEMPTS: ""
+  - PATH: ""
 
 steps:
-  - id: notify
+  - id: stage
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" recover stage
+    output:
+      investigate: {from: stdout, decode: json, select: .investigate}
+
+  - id: investigate
+    depends: [stage]
+    continue_on: {skipped: true}
+    preconditions:
+      - condition: ${stage.output.investigate}
+        expected: "true"
+    action: harness.run
+    working_dir: ${params.WORKTREE}
+    retry_policy: {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [69, 70]}
+    env:
+      - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
+      - SANDBOX_MODE: none
+    with:
+      prompt: Read ${params.SESSIONS}/${params.LEVEL}/case.md and follow your role brief. End with one ROUTE line.
+      model: ${params.MODEL}
+      thinking: medium
+      tools: read,grep,find,ls,bash
+      append_system_prompt: ${params.SESSIONS}/${params.LEVEL}/role.md
+      session_dir: ${params.SESSIONS}/${params.LEVEL}
+      no_session: false
+    stdout: {artifact: investigate.log}
+
+  - id: route
+    depends: [investigate]
+    continue_on: {skipped: true}
+    preconditions:
+      - condition: ${stage.output.investigate}
+        expected: "true"
+    env:
+      - ANSWER: ${context.paths.artifacts_dir}/investigate.log
     retry_policy: {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [75]}
-    run: bash "$BOOTSTRAP/root-handler.sh" infrastructure --stage "$FAILED_STEPS"
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" recover route
+    output:
+      retry: {from: stdout, decode: json, select: .retry}
+
+  - id: attempt
+    depends: [route]
+    continue_on: {skipped: true}
+    preconditions:
+      - condition: ${route.output.retry}
+        expected: "true"
+    output: ATTEMPT_RUN
+    action: dag.run
+    working_dir: ${params.WORKTREE}
+    with:
+      dag: __LANE__-attempt
+      params:
+        WORKTREE: ${params.WORKTREE}
+        RUN_ID: ${params.RUN_ID}
+        DAGU_DIR: ${params.DAGU_DIR}
+        SESSIONS: ${params.SESSIONS}
+        ROOT_ARTIFACTS: ${params.ROOT_ARTIFACTS}
+        MAX_ATTEMPTS: ${params.MAX_ATTEMPTS}
+        PATH: ${params.PATH}
+    repeat_policy:
+      repeat: while
+      limit: 20
+      interval_sec: 1
+      condition: ${ATTEMPT_RUN.outputValues.outcome}
+      expected: retry
+
+  - id: finish
+    depends: [attempt]
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" recover finish
+    stdout:
+      outputs:
+        fields:
+          next: {decode: json, select: .next}

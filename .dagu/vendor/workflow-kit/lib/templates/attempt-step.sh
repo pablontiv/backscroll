@@ -42,6 +42,8 @@ if [[ -n ${ROOT_ARTIFACTS:-} ]]; then
     if [[ -f $dir/$log ]]; then cp --remove-destination -- "$dir/$log" "$ROOT_ARTIFACTS/$log"; fi
   done
 fi
+# Keep the count across runs and the diagnosis across attempts.
+if [[ $rc == 0 && $1 == finish ]]; then node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" recover record; fi
 case "$rc" in
   10|11) exit 0 ;;
   *) exit "$rc" ;;

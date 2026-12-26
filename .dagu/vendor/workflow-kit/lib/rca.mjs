@@ -602,9 +602,9 @@ const blocked = issue => issue.labels.includes('blocked');
 const patchLabel = (c, operation) => gh(c, ['issue', 'edit', c.url, `--${operation}-label=blocked`]);
 
 function reservedForAnotherIssue(c, runId, steps) {
-  // Selection is not a reservation. Require an actual lease in the service's
+  // Selection is not a reservation. Require an actual lease in the lane's
   // primary state, even when the incident is from an experiment.
-  if (steps[0]?.name !== 'wait_for_issue' || steps[0].status !== 'succeeded' ||
+  if (!['wait_for_issue', 'select_issue'].includes(steps[0]?.name) || steps[0].status !== 'succeeded' ||
     !steps.some(step => step?.name === 'reserve' && ['running', 'succeeded'].includes(step.status))) return false;
   const leases = join(c.primaryState, 'reservations');
   if (!directory(leases, { missing: true })) return false;
@@ -3208,12 +3208,20 @@ function reconcileExclusions(dags, suspended) {
       // RCA job, but cannot activate or duplicate their repository's census.
       if (dag !== basename(dirname(dir)) || suspended.includes(dag) ||
           (!lstat(join(dir, 'lane.env')) && !lstat(join(dir, 'next-issue.sh')))) continue;
-      const { config } = load(dags, dag);
-      activeDirs.set(dir, config);
+      const { config, state } = load(dags, dag);
+      activeDirs.set(dir, { ...config, state });
       if (!lanes.has(config.repo.toLowerCase())) lanes.set(config.repo.toLowerCase(), config);
     }
     const ownedIssues = withQueue(queue, () => {
       const owned = new Set();
+      // A lane that escalates by itself keeps a receipt for each issue it handed to Pones.
+      for (const config of activeDirs.values()) {
+        const receipts = join(config.state, 'incidents');
+        for (const name of lstat(receipts) ? readdirSync(receipts) : []) {
+          const issue = /^([1-9]\d*)\.l3\.json$/.exec(name)?.[1];
+          if (issue) owned.add(`https://github.com/${config.repo.toLowerCase()}/issues/${issue}`);
+        }
+      }
       for (const file of readdirSync(queue).filter(name => /^(?:job|planning-stop)-[a-f0-9]{64}\.json$/.test(name))) {
         const job = readJson(join(queue, file));
         const config = activeDirs.get(registrations.get(job?.dag));

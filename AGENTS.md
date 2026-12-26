@@ -253,7 +253,7 @@ When a criterion requires live local data, the runner may directly read the Back
 
 Bash-enabled Pi roles explicitly load the frozen kit's watchdog (15 minutes without output updates). Only an `implement` cut (exit 70) spends one attempt and carries the reason into the next brief; the third cut exhausts the budget. A cut alone does not establish a candidate defect. Other Pi failures, including watchdog cuts outside `implement`, retain their infrastructure handling.
 
-Workflow-kit revalidates and reruns QA if the base moves, without charging another implementation attempt for revalidation. Its hybrid CI policy requires the protected `candidate` check and other required checks to succeed on the reviewed head. It accepts skipped or neutral CheckRuns outside the required set and requires every visible commit status to succeed. The kit confirms the squash merge before closing the issue. Exhaustion, task blocks, and infrastructure failures route to `dag-rca` through the kit.
+Workflow-kit revalidates and reruns QA if the base moves, without charging another implementation attempt for revalidation. Its hybrid CI policy requires the protected `candidate` check and other required checks to succeed on the reviewed head. It accepts skipped or neutral CheckRuns outside the required set and requires every visible commit status to succeed. The kit confirms the squash merge before closing the issue. Exhaustion, task blocks, and repeated infrastructure failures climb the kit's [L1/L2/L3 ladder](https://github.com/pablontiv/a4s/blob/main/packages/workflow-kit/README.md#escalation-ladder) inside the delivery DAG.
 
 ## Config Resolution Order
 
