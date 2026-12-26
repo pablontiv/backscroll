@@ -20,7 +20,7 @@ export function publicationRelease(source, publication) {
   const record = JSON.parse(git(source, ['show', `${publication}:${prefix}stable.json`]));
   const files = verifyRelease(source, record);
   git(source, ['merge-base', '--is-ancestor', record.sourceCommit, publication]);
-  return { repo: source, sha: record.sourceCommit, files };
+  return { repo: source, sha: record.sourceCommit, files, digest: record.distributionSha256, compatibility: record.compatibility };
 }
 
 export function upgradeAdmission(dir, repo, number, body) {
@@ -36,7 +36,8 @@ export function upgradeAdmission(dir, repo, number, body) {
   } catch {
     return { hold: 'Stage a readable worker authorization for this repository and issue.' };
   }
-  if (grant?.publication !== publication || typeof grant?.version !== 'string' || !pin.test(grant.version)) {
+  const sha = typeof grant?.version === 'string' ? pin.exec(grant.version)?.[1] : undefined;
+  if (grant?.publication !== publication || !sha) {
     return { hold: 'Correct the worker authorization to match the issue publication and its full source pin.' };
   }
   const source = resolve(dir, 'a4s.git');
@@ -49,9 +50,10 @@ export function upgradeAdmission(dir, repo, number, body) {
   }
   try {
     const release = publicationRelease(source, publication);
-    requireThat(`a4s@${release.sha}` === grant.version, 'Release source pin mismatch', EXIT.unavailable);
+    requireThat(release.sha === sha, 'Release source pin mismatch', EXIT.unavailable);
   } catch {
     return { hold: 'Re-stage the authorized publication and its objects; verify the release record, payload digest, and source pin.' };
   }
-  return { release: { source, publication, version: grant.version } };
+  // Delivery gates expect exactly the pin written by the staged vendor install.
+  return { release: { source, publication, version: `a4s@${sha}` } };
 }

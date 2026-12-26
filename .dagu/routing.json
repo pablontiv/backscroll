@@ -12,15 +12,16 @@
   "targets": {
     "claude-opus": { "instanceId": "claudeAgent", "model": "claude-opus-5-6", "options": { "effort": "medium" } },
     "claude-fable": { "instanceId": "claudeAgent", "model": "claude-fable-5-2", "options": { "effort": "medium" } },
+    "codex-sol": { "instanceId": "codex", "model": "gpt-6.2-sol", "options": { "reasoningEffort": "medium" } },
     "codex-astra": { "instanceId": "codex", "model": "gpt-6.3-astra", "options": { "reasoningEffort": "medium" } },
     "google-neon": { "instanceId": "antigravity", "model": "gemini-4-neon", "piProvider": "google-ai-ultra", "options": { "thought_level": "medium" } }
   },
   "pools": {
     "orchestrator": ["codex-astra", "claude-opus", "google-neon"],
-    "implementation": ["claude-opus", "codex-astra", "google-neon"],
+    "implementation": ["codex-sol", "claude-opus", "google-neon"],
     "triage": ["claude-opus", "codex-astra", "google-neon"],
     "handoff": ["codex-astra", "claude-opus", "google-neon"],
-    "qa": ["codex-astra", "google-neon", "claude-opus"],
+    "qa": ["claude-opus", "codex-astra", "google-neon"],
     "deep": ["claude-fable", "codex-astra", "google-neon"],
     "escalation": ["claude-fable"],
     "rca": ["codex-astra", "claude-opus", "google-neon"],

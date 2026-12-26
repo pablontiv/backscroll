@@ -33,8 +33,8 @@ if [[ -n ${ROOT_ARTIFACTS:-} ]]; then
     begin) logs=(gate.log diff.md qa.log ci.log) ;;
     inspect) logs=(gate.log diff.md) ;;
     install|gate) logs=(gate.log) ;;
-    verify-qa) logs=(qa.log) ;;
-    deliver) logs=(ci.log) ;;
+    verify-qa|verify-qa-correction) logs=(qa.log) ;;
+    start-ci|branch-ci|deliver) logs=(ci.log) ;;
   esac
   dir="${DAGU_DIR%/*}/attempts/$ATTEMPT_ID"
   mkdir -p -- "$ROOT_ARTIFACTS"

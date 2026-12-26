@@ -2,13 +2,12 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkS
   rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { git, vendorPath } from './distribution.mjs';
 import { loadLane } from './lane.mjs';
 import { directory, EXIT, locked, lstat, options, repoSlug, requireThat, text } from './runtime.mjs';
+import { renderTemplate, templates } from './template.mjs';
 import { runVendor } from './vendor.mjs';
 
-const templates = fileURLToPath(new URL('./templates/', import.meta.url));
 const executable = new Set(['gate.sh', 'next-issue.sh', 'queue-conformance-lifecycle.sh']);
 const ignored = ['.dagu/state/', '.dagu/worktrees/'];
 const tryGit = (root, args) => { try { return git(root, args).trim(); } catch { return ''; } };
@@ -58,15 +57,13 @@ function scaffold(target, lane, check, stage, write) {
   // including any template files it has since changed or deleted.
   if (lstat(join(target, '.dagu', primary)) || tryGit(target, ['log', '-1', '--format=%H', '--', `.dagu/${primary}`])) return [];
   requireThat(text(check), 'A new lane needs --check "COMMAND", the deterministic checks for its code');
-  const values = { LANE: lane.name, REPO_ROOT: lane.root, GH_REPO: lane.repo, BASE: lane.base, HOME: homedir(), CHECK: check };
   const files = readdirSync(templates, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
     .map(entry => relative(templates, join(entry.parentPath, entry.name)))
     .map(source => ({ source, path: source.replace(/^lane(?=[.-].*yaml$)/, lane.name) }))
     .sort((a, b) => Number(a.path === primary) - Number(b.path === primary) || (a.path < b.path ? -1 : 1))
     .filter(({ path }) => !lstat(join(target, '.dagu', path)));
   for (const { source, path } of write ? files : []) {
-    const body = readFileSync(join(templates, source), 'utf8')
-      .replace(/__(LANE|REPO_ROOT|GH_REPO|BASE|HOME|CHECK)__/g, (_, key) => values[key]);
+    const body = renderTemplate(source, lane, check);
     publish(stage, join(target, '.dagu', path), body, executable.has(path) ? 0o755 : 0o644);
   }
   return files.map(({ path }) => `.dagu/${path}`);

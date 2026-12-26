@@ -77,8 +77,8 @@ steps:
         PATH: ${env.PATH}
     repeat_policy:
       repeat: while
-      # Allow three repeats for corrections or base movement.
-      limit: 4
+      # Backstop for the kit's separate implementation and base-move limits.
+      limit: 20
       interval_sec: 1
       condition: ${IMPLEMENT_RUN.outputValues.outcome}
       expected: retry
@@ -145,6 +145,7 @@ handler_on:
 ---
 name: __LANE__-attempt
 type: graph
+max_active_steps: 2
 labels: [__LANE__]
 hist_retention_runs: 50
 shell: bash
@@ -156,7 +157,9 @@ harness:
 artifacts: {enabled: true}
 
 params:
-  - WORKTREE: ""
+  # Standalone Spec 101 runs need a working directory even when all checkout
+  # actions are mocked. The parent always supplies the reserved worktree.
+  - WORKTREE: "."
   - RUN_ID: ""
   - DAGU_DIR: ""
   - SESSIONS: ""
@@ -185,9 +188,10 @@ steps:
         expected: "true"
     action: harness.run
     retry_policy: &provider_retry {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [69]}
-    env:
+    env: &delivery_pi
       - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
       - SANDBOX_MODE: none
+      - A4S_PI_DELIVERY: "1"
     with:
       prompt: |
         Read ${params.SESSIONS}/implement/implementation.md for the issue, attempt budget,
@@ -195,7 +199,6 @@ steps:
         commit the candidate in the current worktree.
       model: ${begin.output.impl_model}
       thinking: medium
-      extension: ${params.DAGU_DIR}/vendor/workflow-kit/lib/bash-idle-watchdog.ts
       append_system_prompt: ${params.SESSIONS}/implement/role.md
       session_dir: ${params.SESSIONS}/implement
       no_session: false
@@ -245,12 +248,41 @@ steps:
     run: bash "$DAGU_DIR/attempt-step.sh" gate
     output:
       passed: {from: stdout, decode: json, select: .passed}
+      branch_ci: {from: stdout, decode: json, select: .branch_ci}
 
-  - id: stage_qa
+  - id: start_ci
     continue_on: {skipped: true}
     depends: [gate]
     preconditions:
       - condition: ${gate.output.passed}
+        expected: "true"
+      - condition: ${gate.output.branch_ci}
+        expected: "false"
+    retry_policy: *attempt_network_retry
+    run: bash "$DAGU_DIR/attempt-step.sh" start-ci
+
+  - id: branch_ci
+    continue_on: {skipped: true}
+    depends: [gate]
+    preconditions:
+      - condition: ${gate.output.passed}
+        expected: "true"
+    retry_policy: *attempt_network_retry
+    env:
+      - BRANCH_CI: ${gate.output.branch_ci}
+    run: |
+      if [[ $BRANCH_CI == true ]]; then
+        exec bash "$DAGU_DIR/attempt-step.sh" branch-ci
+      fi
+      printf '{"passed":true}\n'
+    output:
+      passed: {from: stdout, decode: json, select: .passed}
+
+  - id: stage_qa
+    continue_on: {skipped: true}
+    depends: [branch_ci]
+    preconditions:
+      - condition: ${branch_ci.output.passed}
         expected: "true"
     run: bash "$DAGU_DIR/attempt-step.sh" experiment
     output:
@@ -264,18 +296,18 @@ steps:
         expected: "true"
     action: harness.run
     retry_policy: *provider_retry
-    env:
-      - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
-      - SANDBOX_MODE: none
+    env: *delivery_pi
     with:
       prompt: |
-        Review the issue, gate results, and diff in ${params.SESSIONS}/qa/issue.json,
-        ${params.SESSIONS}/qa/gate.log, and ${params.SESSIONS}/qa/diff.md.
-        Independently review the candidate commit and changes against origin/__BASE__.
+        Start with ${params.SESSIONS}/qa/qa-summary.md as an index, then read
+        ${params.SESSIONS}/qa/issue.json for the acceptance criteria. Open the
+        relevant hunks in ${params.SESSIONS}/qa/diff.md and consult
+        ${params.SESSIONS}/qa/gate.log as needed. Read any additional evidence
+        needed to independently review the candidate against origin/__BASE__;
+        skip implementer session JSONL files in routine review.
       model: ${begin.output.qa_model}
       thinking: high
       tools: read,grep,find,ls,bash
-      extension: ${params.DAGU_DIR}/vendor/workflow-kit/lib/bash-idle-watchdog.ts
       append_system_prompt: ${params.SESSIONS}/qa/role.md
       session_dir: ${params.SESSIONS}/qa
       no_session: false
@@ -289,15 +321,54 @@ steps:
         expected: "true"
     env:
       - QA_STDOUT: ${context.paths.artifacts_dir}/qa.log
+      - QA_VERDICT_CORRECTION: "true"
     run: bash "$DAGU_DIR/attempt-step.sh" verify-qa --artifact "$QA_STDOUT"
+    output:
+      passed: {from: stdout, decode: json, select: .passed}
+      correct: {from: stdout, decode: json, select: .correct}
+
+  - id: qa_correction
+    continue_on: {skipped: true}
+    depends: [verify_qa]
+    preconditions:
+      - condition: ${verify_qa.output.correct}
+        expected: "true"
+    action: harness.run
+    env: *delivery_pi
+    with:
+      prompt: |
+        Read only ${params.SESSIONS}/qa/qa-original-answer.md, your original QA answer.
+        Restate its existing verdict, without reviewing again, changing your decision,
+        or adding explanation. Return exactly one line: VERDICT: PASS or VERDICT: FAIL.
+        If the answer does not establish a verdict, do not guess; return VERDICT: UNKNOWN.
+      model: ${begin.output.qa_model}
+      tools: read
+      no_session: true
+    stdout: {artifact: qa-correction.log}
+
+  - id: finalize_qa
+    continue_on: {skipped: true}
+    depends: [qa_correction]
+    preconditions:
+      - condition: ${stage_qa.output.passed}
+        expected: "true"
+    env:
+      - CORRECT: ${verify_qa.output.correct}
+      - PASSED: ${verify_qa.output.passed}
+      - CORRECTION_STDOUT: ${context.paths.artifacts_dir}/qa-correction.log
+    run: |
+      if [[ $CORRECT == true ]]; then
+        exec bash "$DAGU_DIR/attempt-step.sh" verify-qa-correction --artifact "$CORRECTION_STDOUT"
+      fi
+      printf '{"passed":%s}\n' "$PASSED"
     output:
       passed: {from: stdout, decode: json, select: .passed}
 
   - id: deliver
     continue_on: {skipped: true}
-    depends: [verify_qa]
+    depends: [finalize_qa, start_ci]
     preconditions:
-      - condition: ${verify_qa.output.passed}
+      - condition: ${finalize_qa.output.passed}
         expected: "true"
     retry_policy: *attempt_network_retry
     run: bash "$DAGU_DIR/attempt-step.sh" deliver
@@ -315,7 +386,7 @@ handler_on:
   failure:
     id: record_provider_failure
     env:
-      - HARNESS_EXITS: "implement:${implement.exit_code} qa:${qa.exit_code}"
+      - HARNESS_EXITS: "implement:${implement.exit_code} qa:${qa.exit_code} qa_correction:${qa_correction.exit_code}"
     run: bash "$DAGU_DIR/attempt-step.sh" provider-failure
 ---
 name: __LANE__-report-failure

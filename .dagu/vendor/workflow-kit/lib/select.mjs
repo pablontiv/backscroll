@@ -1,16 +1,17 @@
 import { checked, EXIT, options, positive, repoSlug, requireThat, text } from './runtime.mjs';
-import { coolingDown } from './infra-cooldown.mjs';
 import { issueShapeErrors } from './issue-shape.mjs';
 import { kitUpgradeDir, upgradeAdmission, upgradeLabel } from './kit-admission.mjs';
 
 export const POLICY_VERSION = 1;
+// Advertised separately so older pins stay identifiable under their original hold.
+export const URGENT_PRECEDENCE_VERSION = 1;
 const query = includeBody => `query($owner: String!, $repo: String!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
     nameWithOwner
     issues(first: 100, states: OPEN, after: $endCursor) {
       totalCount pageInfo { hasNextPage endCursor }
       nodes {
-        id number state${includeBody ? ' body' : ''}
+        id number state${includeBody ? ' body title' : ''}
         issueDependenciesSummary { blockedBy }
         labels(first: 100) { totalCount pageInfo { hasNextPage endCursor } nodes { name } }
         issueFieldValues(first: 100) {
@@ -50,8 +51,7 @@ function complete(connection) {
   return nodes;
 }
 
-/** @param {(release: {source: string, publication: string, version: string}) => void} [onUpgrade] */
-export function chooseIssue(pages, repo, mode, explicit, cooldownState = undefined, upgradeDir = undefined, onUpgrade = undefined) {
+export function openIssueCensus(pages, repo) {
   integrity(Array.isArray(pages) && pages.length > 0, 'missing pages');
   let total;
   const cursors = new Set();
@@ -89,33 +89,56 @@ export function chooseIssue(pages, repo, mode, explicit, cooldownState = undefin
       selects.set(name, lower(value.name));
     }
     return { id: issue.id, number: issue.number, blockedBy: issue.issueDependenciesSummary.blockedBy,
-      labels, body: issue.body, priority: selects.get('priority') };
+      labels, body: issue.body, title: issue.title, priority: selects.get('priority') };
   });
   integrity(unique(validated.map(issue => issue.id)) && unique(validated.map(issue => issue.number)), 'duplicate issue identity');
+  return validated;
+}
+
+/**
+ * Only a candidate this worker can select has precedence. Each candidate is
+ * admitted at most once, so callers see one admission callback per issue.
+ * @param {(release: {source: string, publication: string, version: string}, number: number) => void | boolean} [onUpgrade]
+ * @param {() => void} [onUpgradeHold]
+ * @param {(number: number) => boolean} [skip]
+ * @param {false|'legacy'|'original'} [legacyHold] Original pins hold even for blocked Urgents.
+ */
+export function chooseIssue(pages, repo, mode, explicit, upgradeDir = undefined, onUpgrade = undefined, onUpgradeHold = undefined, skip = undefined, legacyHold = false) {
+  const validated = openIssueCensus(pages, repo);
   const experiment = mode === 'experiment';
-  const hold = !experiment && validated.some(({ priority, labels }) =>
-    priority === 'urgent' && !labels.includes('blocked'));
-  return validated.filter(({ labels, blockedBy, number, priority }) => blockedBy === 0 &&
-    !labels.includes('blocked') && !labels.includes('deferred') && labels.includes('experiment') === experiment &&
-    (!hold || priority === 'urgent') && (!explicit || String(number) === explicit))
-    .sort((a, b) => rank(a.priority) - rank(b.priority) || a.number - b.number)
-    .find(({ number, labels, body }) => {
-      if (experiment) return !labels.includes(upgradeLabel);
-      if (cooldownState && coolingDown(cooldownState, number)) return false;
-      if (!labels.includes(upgradeLabel)) return true;
-      const result = upgradeAdmission(upgradeDir, repo, number, body);
-      if (result.hold) {
-        console.error(`workflow-kit: holding ${repo}#${number}: ${result.hold}`);
-        return false;
-      }
-      onUpgrade?.(result.release);
-      return true;
-    })?.number;
+  const urgent = ({ priority }) => priority === 'urgent';
+  const hold = legacyHold && !experiment && validated.some(issue =>
+    urgent(issue) && (legacyHold === 'original' || !issue.labels.includes('blocked')));
+  const candidates = validated.filter(issue => issue.blockedBy === 0 &&
+    !issue.labels.includes('blocked') && !issue.labels.includes('deferred') &&
+    issue.labels.includes('experiment') === experiment && (!hold || urgent(issue)))
+    .sort((a, b) => rank(a.priority) - rank(b.priority) || a.number - b.number);
+  const admit = ({ number, labels, body }) => {
+    if (skip?.(number)) return false;
+    if (experiment) return !labels.includes(upgradeLabel);
+    if (!labels.includes(upgradeLabel)) return true;
+    const result = upgradeAdmission(upgradeDir, repo, number, body);
+    if (result.hold) {
+      console.error(`workflow-kit: holding ${repo}#${number}: ${result.hold}`);
+      // Another issue's missing evidence is not a failure of the requested one.
+      if (!explicit || String(number) === explicit) onUpgradeHold?.();
+      return false;
+    }
+    return onUpgrade?.(result.release, number) !== false;
+  };
+  if (!explicit) return candidates.find(admit)?.number;
+  const requested = candidates.find(({ number }) => String(number) === explicit);
+  if (!requested || (!experiment && !urgent(requested) && candidates.filter(urgent).some(admit))) return undefined;
+  return admit(requested) ? requested.number : undefined;
 }
 
 export function select(args) {
   if (args.length === 1 && args[0] === '--kit-upgrade-version') {
     process.stdout.write('1\n');
+    return;
+  }
+  if (args.length === 1 && args[0] === '--urgent-precedence-version') {
+    process.stdout.write(`${URGENT_PRECEDENCE_VERSION}\n`);
     return;
   }
   if (args.length === 1 && args[0] === '--policy-version') {
@@ -130,24 +153,31 @@ export function select(args) {
   requireThat((mode === 'delivery' || mode === 'experiment') && typeof repo === 'string' && repoSlug.test(repo) &&
     positionals.length <= 1 && (!issue || positive.test(issue)),
   'select [--mode delivery|experiment] [--repo OWNER/REPO (or GH_REPO)] [ISSUE]');
-  const selected = findIssue(repo, mode, issue || undefined, values['cooldown-state']);
+  // Accept --cooldown-state from older lane wrappers without reading it.
+  const selected = findIssue(repo, mode, issue || undefined);
   if (selected !== undefined) process.stdout.write(`${selected}\n`);
 }
 
-/**
- * @param {string} repo @param {string} mode @param {string} [issue] @param {string} [cooldownState]
- * @param {() => void} [onInvalidShape]
- * @param {string} [upgradeDir]
- * @param {(release: {source: string, publication: string, version: string}) => void} [onUpgrade]
- */
-export function findIssue(repo, mode, issue, cooldownState, onInvalidShape, upgradeDir = kitUpgradeDir(), onUpgrade) {
+export function fetchOpenIssuePages(repo, includeBody = true) {
   const [owner, name] = repo.split('/');
   const output = checked('gh', ['api', 'graphql', '--hostname', 'github.com', '--paginate', '--slurp',
-    '-f', `owner=${owner}`, '-f', `repo=${name}`, '-f', `query=${query(mode === 'delivery')}`], EXIT.transient,
+    '-f', `owner=${owner}`, '-f', `repo=${name}`, '-f', `query=${query(includeBody)}`], EXIT.transient,
   { env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
-  let pages;
-  try { pages = JSON.parse(output); } catch { integrity(false, 'invalid JSON'); }
-  const selected = chooseIssue(pages, repo, mode, issue, cooldownState, upgradeDir, onUpgrade);
+  try { return JSON.parse(output); } catch { integrity(false, 'invalid JSON'); }
+}
+
+/**
+ * @param {string} repo @param {string} mode @param {string} [issue]
+ * @param {() => void} [onInvalidShape]
+ * @param {string} [upgradeDir]
+ * @param {(release: {source: string, publication: string, version: string}, number: number) => void | boolean} [onUpgrade]
+ * @param {() => void} [onUpgradeHold]
+ * @param {(number: number) => boolean} [skip]
+ * @param {false|'legacy'|'original'} [legacyHold]
+ */
+export function findIssue(repo, mode, issue, onInvalidShape, upgradeDir = kitUpgradeDir(), onUpgrade, onUpgradeHold, skip, legacyHold) {
+  const pages = fetchOpenIssuePages(repo, mode === 'delivery');
+  const selected = chooseIssue(pages, repo, mode, issue, upgradeDir, onUpgrade, onUpgradeHold, skip, legacyHold);
   // Routine body shape is advisory; the publication marker is only for upgrades.
   if (onInvalidShape && pages.some(({ data }) => data.repository.issues.nodes.some(({ body }) =>
     (typeof body === 'string' || body === null) && issueShapeErrors(body ?? '').length))) onInvalidShape();

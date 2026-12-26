@@ -8,9 +8,9 @@ import { publicationRelease } from './kit-admission.mjs';
 import { oid } from './lane.mjs';
 import { gitRun } from './delivery.mjs';
 import { directory, EXIT, locked, lstat, options, pin, requireThat, text } from './runtime.mjs';
+import { kitSourceCloneUrl } from './source-repository.mjs';
 
 const publication = 'refs/workflow-kit/stable-publication';
-const upstream = 'https://github.com/pablontiv/a4s.git';
 
 function selectRelease(state, source, pinnedPublication) {
   const repo = join(state, 'source.git');
@@ -78,7 +78,7 @@ function matches(dir, files) {
       const rel = `${prefix}${name}`;
       if (stat.isDirectory()) return walk(path, `${rel}/`);
       const file = expected.get(rel);
-      return file && stat.isFile() && (stat.mode & 0o777) === file.mode &&
+      return file && stat.isFile() && (stat.mode & 0o7777) === file.mode &&
         readFileSync(path).equals(file.bytes) && expected.delete(rel);
     });
   }
@@ -154,7 +154,7 @@ export function runVendor(args) {
   const dest = join(target, vendorPath);
   const stage = join(dagu, '.workflow-kit-transaction');
   const lane = join(dagu, 'lane.env');
-  const source = values.source ?? upstream;
+  const source = values.source ?? kitSourceCloneUrl;
   const sourceRepo = /^[a-z][a-z\d+.-]*:\/\//i.test(source) || /^[^/]+@[^/]+:/.test(source) ? source : resolve(source);
   return locked(dagu, () => {
     directory(dirname(dest), { missing: true });

@@ -7,11 +7,24 @@ import { loadLane, readFile, writeJson } from './lane.mjs';
 import { EXIT, lstat, requireThat, run } from './runtime.mjs';
 
 const file = path => lstat(path)?.isFile();
-const legacyGate = root => root && ['scripts/gate.sh', '.dagu/gate.sh'].find(path => file(join(root, path)));
+const legacyGate = (root, checkout) => root && checkout && ['scripts/gate.sh', '.dagu/gate.sh']
+  .find(path => file(join(root, path)) && file(join(checkout, path)));
+
+function launchesKitAttempt(dir) {
+  const launcher = readFile(join(dir, 'attempt-step.sh'));
+  if (/vendor\/workflow-kit\/cli\.mjs" attempt /.test(launcher)) return true;
+  // The frozen delivery wrapper forwards the command and arguments to the kit.
+  if (!/^[ \t]*(?:bash "\$DAGU_DIR\/with-selector-transport\.sh" )?bash "\$DAGU_DIR\/delivery-kit\.sh" frozen attempt "\$@"[ \t]*$/m.test(launcher)) return false;
+  const wrapper = join(dir, 'delivery-kit.sh');
+  if (!file(wrapper)) return false;
+  const frozen = /^[ \t]*frozen\)\n([\s\S]*?)^[ \t]*;;/m.exec(readFile(wrapper))?.[1];
+  return frozen !== undefined && /^[ \t]*runtime="\$lane\/\.\.\/workflow-kit"$/m.test(frozen) &&
+    /^[ \t]*exec node "\$runtime\/cli\.mjs" "\$@"[ \t]*$/m.test(frozen);
+}
 
 export function resolveFixGate(lane, checkout = lane?.root) {
   // A script introduced by the fix cannot replace the owning lane's attempt gate.
-  const legacy = (!lane || legacyGate(lane.root)) && legacyGate(checkout);
+  const legacy = legacyGate(lane ? lane.root : checkout, checkout);
   if (legacy) return { script: legacy };
   if (!lane) return;
   const dir = join(lane.root, '.dagu');
@@ -20,8 +33,8 @@ export function resolveFixGate(lane, checkout = lane?.root) {
   // Recognize the kit launcher used by the primary delivery DAG, not a gate
   // named in the failed experiment DAG or an arbitrary shell command in YAML.
   if (delivery && file(launcher) && file(join(dir, 'lane.env')) && file(join(dir, 'hooks/gate-code.sh')) &&
-      /^[ \t]*run: bash "\$DAGU_DIR\/attempt-step\.sh" gate[ \t]*(?:#.*)?$/m.test(readFile(delivery)) &&
-      /vendor\/workflow-kit\/cli\.mjs" attempt /.test(readFile(launcher))) {
+      /^[ \t]*run: bash "\$DAGU_DIR\/attempt-step\.sh" gate(?:[ \t]+--inline-experiment[ \t]+(?:true|false))?(?:[ \t]+#.*)?[ \t]*$/m.test(readFile(delivery)) &&
+      launchesKitAttempt(dir)) {
     return { lane };
   }
 }

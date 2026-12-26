@@ -1,18 +1,48 @@
-import { rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWrite, directory, EXIT, finalLine, identifier, KitError, lstat, pin, requireThat, run } from './runtime.mjs';
 import { context, emit, json, oid, readBytes, readFile, readJson, rolePrompt, writeJson } from './lane.mjs';
-import { git, gitRun, hook, requireReservedUpgrade, withRun } from './delivery.mjs';
+import { git, gitRun, hook, requireReservedUpgrade, reservedRun, withRun } from './delivery.mjs';
 import { recordHarnessBlock } from './harness-report.mjs';
-import { ciDeadline, land } from './pr-ci.mjs';
+import { ciDeadline, land, startCI, waitForBranchCI } from './pr-ci.mjs';
 import { deliveryRoutes } from './routing.mjs';
-import { executeProbe, probeEvidence, probeQaFiles, reuseFile, stageProbeAuthor } from './experiment-probe.mjs';
+import { executeProbe, probeEvidence, probeInstructions, probeQaFiles, reuseFile, stageProbeAuthor } from './experiment-probe.mjs';
 import { acceptancePlan } from './acceptance-plan.mjs';
-import { checkDecision, evidenceDigest, matchesEvidence } from './review.mjs';
+import { checkDecision, evidenceDigest, matchesEvidence, qaVerdictCorrection } from './review.mjs';
+import { deliveryScratch, removeAttemptScratch, removeDeliveryScratch } from './delivery-scratch.mjs';
+import { vendorEngineCli } from './vendor-engine.mjs';
+import { planGateReuse } from './gate-reuse.mjs';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const logs = ['gate.log', 'diff.md', 'qa.log', 'ci.log', 'experiment.log'];
+const controlLog = 'gate-control.log';
+const qaAnswer = 'qa-original-answer.md';
+const qaSummary = 'qa-summary.md';
+const qaSummaryLimit = 8_000;
+const artifactLimit = 64 * 1024 * 1024;
+const diagnosticsLimit = 45_000;
+
+function rejectionDiagnostics(summary, sections) {
+  const marker = '[Truncated]\n';
+  let remaining = diagnosticsLimit - summary.length - sections.reduce((n, { heading }) => n + heading.length, 0);
+  if (remaining >= sections.reduce((n, { output }) => n + output.length, 0)) {
+    return summary + sections.map(({ heading, output }) => heading + output).join('');
+  }
+  if (remaining < sections.length * (marker.length + 1)) {
+    return `${summary.slice(0, diagnosticsLimit - marker.length)}\n${marker.trimEnd()}`;
+  }
+  // Give each failed gate a fair share, lending unused space from short outputs
+  // to longer ones. Render in gate order, not allocation order.
+  const excerpts = [...sections].sort((a, b) => a.output.length - b.output.length);
+  const tails = new Map(excerpts.map((section, i) => {
+    const limit = Math.floor(remaining / (excerpts.length - i));
+    const output = section.output.length <= limit ? section.output : marker + section.output.slice(-(limit - marker.length));
+    remaining -= output.length;
+    return [section, output];
+  }));
+  return summary + sections.map(section => section.heading + tails.get(section)).join('');
+}
 const requirePhase = (a, phase) => requireThat(a.phase === phase, `Step requires ${phase}; current phase: ${a.phase}`);
 const branch = c => git(c.path, ['branch', '--show-current']).trim();
 const head = c => git(c.path, ['rev-parse', 'HEAD']).trim();
@@ -20,6 +50,36 @@ const dirty = c => git(c.path, ['status', '--porcelain', '-z']).length > 0;
 const unchanged = (c, a) => !dirty(c) && head(c) === a.candidate && branch(c) === c.branch;
 const qaDecision = (output, accepted = ['VERDICT: PASS', 'VERDICT: FAIL']) =>
   checkDecision(output, { marker: 'VERDICT:', accepted });
+
+function qaIndex(stat, diff, gateLog, diagnostics) {
+  const excerpt = (text, limit, source, tail = false) => {
+    if (text.length <= limit) return text;
+    const note = `[Truncated; see ${source}.]`;
+    const length = limit - note.length - 1;
+    return tail ? `${note}\n${text.slice(-length)}` : `${text.slice(0, length)}\n${note}`;
+  };
+  const hunkLimit = 3_000;
+  const hunkNote = '\n[Truncated; see diff.md for all files and hunks.]';
+  let hunks = '';
+  // Unified diff content lines have a prefix (space, + or -), so only
+  // the file and hunk headers match, including files with no text hunks.
+  for (const [, header] of diff.matchAll(/(?:^|\n)((?:diff --git |@@ )[^\n]*)/g)) {
+    if (hunks.length + header.length + 1 > hunkLimit - hunkNote.length) {
+      hunks += hunkNote;
+      break;
+    }
+    hunks += `${header}\n`;
+  }
+  const prefix = [
+    '# QA evidence index',
+    'Review against `issue.json`. The full patch and gate log are in `diff.md` and `gate.log`.',
+    `## Diff stat\n${excerpt(stat.trimEnd(), 1_200, 'diff.md')}`,
+    `## Hunk headers by file\n${hunks.trimEnd() || 'No hunk headers.'}`,
+    `## Gate results\nThe deterministic gate step passed.\n${excerpt(gateLog.trimEnd(), 1_500, 'gate.log', true)}`,
+    '## Previous rejection\n',
+  ].join('\n\n');
+  return `${prefix}${excerpt(diagnostics || 'None recorded.', qaSummaryLimit - prefix.length - 1, 'the prior attempt diagnostics')}\n`;
+}
 
 export function gateDiff(names) {
   return {
@@ -31,29 +91,81 @@ export function gateDiff(names) {
   };
 }
 
+const gateFailure = gates => {
+  const failed = gates.filter(gate => gate.failed);
+  return failed.length === 2 ? 'Code and Dagu gates' : failed[0]?.name;
+};
+
 // Delivery and RCA use the same diff routing, without running the attempt lifecycle.
-export function candidateGate(c, a, call, append, env = process.env) {
-  const codeFailed = a.diff.touches_code && call('gate-code', 'gate.log').status !== 0;
-  let daguFailed = false;
+export function candidateGate(c, a, call, append, env = process.env, control = false) {
+  return gateFailure(runCandidateGates(c, a, call, append, env, control));
+}
+
+function runCandidateGates(c, a, call, append, env, control = false, reuse = undefined) {
+  const gates = [];
+  if (a.diff.touches_code) {
+    // Split only under a valid reuse policy. The remainder always runs.
+    const result = call('gate-code', 'gate.log', reuse && { GATE_SEPARATE_CHECKS: reuse.names.join(' ') });
+    gates.push({ name: 'Code gate', failed: result.status !== EXIT.pass, log: result.log });
+  }
   if (a.diff.touches_dagu || a.kit?.source || c.upgrade) {
-    // The executable and lane configuration stay frozen, but the trusted
-    // candidate pin follows the exact base used to compute the diff.
-    let version = c.upgrade?.version;
-    if (!c.upgrade) {
+    // Keep routing identical, but check the control against its own pin,
+    // never the candidate's authorized release.
+    const upgrade = control ? undefined : c.upgrade;
+    let version = upgrade?.version;
+    if (!upgrade) {
       const lane = git(c.path, ['--no-replace-objects', 'show', `${a.base}:.dagu/lane.env`]);
       const pins = lane.split('\n').filter(line => line.startsWith('KIT_VERSION='));
       version = pins[0]?.slice('KIT_VERSION='.length);
       requireThat(pins.length === 1 && version && pin.test(version), 'Invalid KIT_VERSION in validated base', EXIT.unavailable);
     }
-    const args = [cli, 'dagu-gate', '--repo', c.path, '--version', version];
-    if (a.kit?.vendor || c.upgrade) args.push('--verify-package', '--allow-kit-upgrade', '--base', a.base, '--lane-repo', c.config.repo);
-    if (c.upgrade) args.push('--release-source', c.upgrade.source, '--release-publication', c.upgrade.publication);
+    const args = [upgrade?.engineDigest !== undefined ? vendorEngineCli(c, upgrade) : cli,
+      'dagu-gate', '--repo', c.path, '--version', version, '--base', a.base];
+    if (a.kit?.vendor || c.upgrade) {
+      args.push('--verify-package', '--lane-repo', c.config.repo);
+      if (!control) args.push('--allow-kit-upgrade');
+    }
+    if (upgrade) args.push('--release-source', upgrade.source, '--release-publication', upgrade.publication);
     const result = run(process.execPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
-    append('gate.log', Buffer.concat([result.stdout, result.stderr]));
+    const log = Buffer.concat([result.stdout, result.stderr]);
+    append('gate.log', log);
     requireThat(result.status === 0 || result.status === EXIT.reject, 'Dagu gate could not run', result.status);
-    daguFailed = result.status !== 0;
+    gates.push({ name: 'Dagu gate', failed: result.status !== EXIT.pass, log });
   }
-  return codeFailed && daguFailed ? 'Code and Dagu gates' : codeFailed ? 'Code gate' : daguFailed ? 'Dagu gate' : undefined;
+  // Decide reuse last, so that nothing else in the gate can invalidate it.
+  if (reuse) {
+    const code = gates[0];
+    for (const name of reuse.required()) {
+      const result = call('gate-code', 'gate.log', { GATE_CHECK: name });
+      const failed = result.status !== EXIT.pass;
+      // Report only the failures once there is one.
+      if (failed === code.failed) code.log = `${code.log}\n${result.log}`;
+      else if (failed) Object.assign(code, { failed, log: result.log });
+    }
+  }
+  return gates;
+}
+
+function createControl(c, a, dir) {
+  const scratch = deliveryScratch(dir, 'control');
+  const path = join(scratch, 'repo');
+  const tmp = join(scratch, 't');
+  const artifacts = join(scratch, 'artifacts');
+  for (const entry of [path, tmp, artifacts]) mkdirSync(entry, { mode: 0o700 });
+  const url = git(c.path, ['remote', 'get-url', 'origin']).trim();
+  const origin = /^([^/:]+:|\/)/.test(url) ? url : resolve(c.checkout === 'worktree' ? c.config.root : c.path, url);
+  git(path, ['init', '--quiet', '--template=', `--initial-branch=${c.branch}`]);
+  git(path, ['fetch', '--no-tags', '--', c.path, a.base]);
+  git(path, ['remote', 'add', 'origin', origin]);
+  git(path, ['update-ref', `refs/remotes/origin/${c.config.base}`, a.base]);
+  if (c.checkout === 'standalone') {
+    git(path, ['config', 'core.excludesFile', '/dev/null']);
+    git(path, ['config', 'core.attributesFile', '/dev/null']);
+  }
+  git(path, ['reset', '--hard', a.base]);
+  const base = { ...c, path };
+  requireThat(unchanged(base, { candidate: a.base }), 'Base control checkout is not clean', EXIT.unavailable);
+  return { base, tmp, artifacts };
 }
 
 export function readBlock(c, step, artifact) {
@@ -80,6 +192,19 @@ export function attempt(args) {
   const c = context(args, 'attempt');
   const id = c.values['attempt-id'] ?? process.env.ATTEMPT_ID;
   requireThat(id && identifier.test(id), 'attempt requires a unique child --attempt-id');
+  // Publication only reads the gate state and owns the PR journal until
+  // Dagu joins both branches. Do not take the run lock held by probe hooks.
+  if (c.step === 'start-ci') {
+    const r = reservedRun(c);
+    const ledger = readJson(join(r.runState, 'attempt-ledger.json'));
+    const dir = join(r.runState, 'attempts', id);
+    const a = readJson(join(dir, 'state.json'));
+    requireThat(ledger?.active === id && !ledger.result && a?.gatePassed, 'CI publication requires the active gated candidate');
+    if (r.config.branchCI || lstat(join(r.config.lanePath, 'hooks', 'deliver.sh'))) return;
+    const log = message => writeFileSync(join(dir, 'ci.log'), message ?? '', { flag: 'a' });
+    try { return startCI(r, a.candidate, a.base, log); }
+    catch (error) { log(`\n${error.message}\n`); throw error; }
+  }
   return withRun(c, r => advance(r, id));
 }
 
@@ -92,15 +217,27 @@ function advance(c, id) {
   const path = join(dir, 'state.json');
   const put = (name, data) => atomicWrite(join(dir, name), data);
   const append = (name, data) => writeFileSync(join(dir, name), data ?? '', { flag: 'a' });
-  const read = name => readFile(join(dir, name), 64 * 1024 * 1024);
+  const read = name => readFile(join(dir, name), artifactLimit);
   directory(dir, { create: c.step === 'begin' });
   let a = readJson(path);
+  function priorState() {
+    if (!identifier.test(a.revalidateFrom ?? '')) return;
+    try { return readJson(join(c.runState, 'attempts', a.revalidateFrom, 'state.json')); }
+    catch (error) {
+      if (!c.config.gateReuse) throw error;
+      append('gate.log', 'Gate reuse: unreadable prior state; running the full gate.\n');
+    }
+  }
   const save = () => writeJson(path, a);
   const progress = (phase, output = {}) => { a.phase = phase; save(); emit(output); };
+  const correctionEnabled = c.step === 'verify-qa' && process.env.QA_VERDICT_CORRECTION === 'true';
+  const noCorrection = correctionEnabled ? { correct: false } : {};
   function reject(stage, summary, detail = '', blocked = false) {
-    put('diagnostics', (detail ? `${summary}\n${detail}` : summary).slice(-45000));
+    const sections = Array.isArray(detail) ? detail : detail ? [{ heading: '\n', output: detail }] : [];
+    put('diagnostics', rejectionDiagnostics(summary, sections));
     a.rejection = { stage, blocked, summary };
-    progress('rejected', { passed: false, validate: false, valid: false, mode: 'rejected', author_experiment: false, repair: false, stage });
+    progress('rejected', { passed: false, validate: false, valid: false, mode: 'rejected', author_experiment: false, repair: false,
+      ...(c.step === 'gate' ? { branch_ci: false } : {}), ...noCorrection, stage });
     return EXIT.reject;
   }
   const artifact = c.values.artifact && resolve(c.values.artifact);
@@ -108,22 +245,77 @@ function advance(c, id) {
     requireThat(artifact, `${c.step} requires --artifact FILE`);
     return readFile(artifact);
   };
+  const tmp = () => deliveryScratch(dir, 'attempt');
   const hookEnv = () => ({ ATTEMPT_ID: id, ATTEMPT_DIR: dir, ARTIFACTS: dir, CANDIDATE: a.candidate ?? '', VALIDATED_BASE: a.base ?? '',
-    TOUCHES_DAGU: String(Boolean(a.diff?.touches_dagu)), TOUCHES_CODE: String(Boolean(a.diff?.touches_code)), HARNESS_ARTIFACT: artifact ?? '' });
-  function call(name, log, extra = {}, phase = c.step) {
+    TOUCHES_DAGU: String(Boolean(a.diff?.touches_dagu)), TOUCHES_CODE: String(Boolean(a.diff?.touches_code)), HARNESS_ARTIFACT: artifact ?? '',
+    // A gate nested in another gate must not inherit its split.
+    GATE_CHECK: '', GATE_SEPARATE_CHECKS: '' });
+  function callHook(ctx, name, log, env, phase) {
     const liveStderr = name === 'experiment' && c.config.repair && phase !== 'plan';
-    const result = hook(c, name, { phase, liveStderr, required: name === 'gate-code' || name === 'experiment', env: { ...hookEnv(), ...extra } });
+    const result = hook(ctx, name, { phase, liveStderr, required: name === 'gate-code' || name === 'experiment', env });
     append(log, result.log);
     requireThat(result.status === 0 || result.status === EXIT.reject, `${name} hook failed`, result.status === EXIT.baseMoved ? EXIT.unavailable : result.status);
     return result;
   }
+  const call = (name, log, extra = {}, phase = c.step) =>
+    callHook(c, name, log, { ...hookEnv(), TMPDIR: tmp(), ...extra }, phase);
+
+  function rejectWithControl(stage, summary, gateDetails) {
+    const note = message => {
+      const line = `Base control: ${message} (see ${controlLog}).\n`;
+      append('gate.log', `\n${line}`);
+      return line.trim();
+    };
+    put(controlLog, `Validated base ${a.base}; replay through ${stage}.\n`);
+    try {
+      let control;
+      try { control = createControl(c, a, dir); }
+      catch (error) {
+        append(controlLog, `Setup failed: ${error.message}\n`);
+        const decision = note('could not be set up; charging the candidate rejection');
+        return reject(stage, `${summary} ${decision}`, gateDetails ?? read('gate.log'));
+      }
+      const { base, tmp, artifacts } = control;
+      const baseEnv = { ...hookEnv(), CANDIDATE: a.base, TMPDIR: tmp, ATTEMPT_DIR: artifacts, ARTIFACTS: artifacts };
+      const replayHook = (name, phase) => {
+        const result = callHook(base, name, controlLog, baseEnv, phase);
+        append(controlLog, `\n${name}: exit ${result.status}\n`);
+        return result;
+      };
+      try {
+        // A gate needs the dependencies of its own checkout. An install
+        // rejection, by contrast, is compared only with the base install.
+        requireThat(replayHook('install', 'install').status === EXIT.pass, 'Install rejected the unchanged base');
+        if (stage === 'gate') {
+          const gates = candidateGate(base, a, name => replayHook(name, 'gate'), (_log, data) => append(controlLog, data),
+            { ...process.env, TMPDIR: tmp }, true);
+          requireThat(!gates, `${gates} rejected the unchanged base`);
+          requireThat(unchanged(base, { candidate: a.base }), 'Gate changed the base checkout');
+        }
+      } catch (error) {
+        append(controlLog, `Replay failed: ${error.message}\n`);
+        throw new KitError(EXIT.unavailable, `${note('failed on the unchanged base; no attempt charged')} ${join(dir, controlLog)}`);
+      }
+      append(controlLog, 'Result: PASS\n');
+      const decision = note('passed on the unchanged base');
+      return gateDetails ? reject(stage, `${summary} ${decision}`, gateDetails) : reject(stage, summary, read('gate.log'));
+    } finally {
+      try { removeDeliveryScratch(dir, 'control'); }
+      catch (error) { append(controlLog, `Could not remove control scratch: ${error.message}\n`); }
+    }
+  }
   const experimentEnv = { REVALIDATE: String(ledger.revalidate) };
-  function stageQa(evidence = {}) {
+  const branchCI = c.config.branchCI && !lstat(join(c.config.lanePath, 'hooks', 'deliver.sh'));
+  function stageQa(evidence = {}, assertionChanged = false) {
     const qa = join(c.sessions, 'qa');
-    for (const name of ['acceptance-plan.json', 'experiment.sh', ...probeQaFiles]) rmSync(join(qa, name), { force: true });
+    for (const name of [qaAnswer, qaSummary, 'acceptance-plan.json', 'ci.log', 'experiment.sh', ...probeQaFiles]) rmSync(join(qa, name), { force: true });
     const issue = readFile(join(c.runState, 'issue.json'));
-    const files = { 'issue.json': issue, 'gate.log': read('gate.log'),
-      'diff.md': read('diff.md'), 'experiment.log': read('experiment.log'), ...evidence };
+    const diff = readBytes(join(dir, 'diff.md'), artifactLimit);
+    const gateLog = readBytes(join(dir, 'gate.log'), artifactLimit);
+    const stat = git(c.path, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--stat=75,55,12', `${a.base}...${a.candidate}`]);
+    const files = { 'issue.json': issue, 'gate.log': gateLog, 'diff.md': diff, 'experiment.log': read('experiment.log'), ...evidence,
+      [qaSummary]: qaIndex(stat, diff.toString('utf8'), gateLog.toString('utf8'), ledger.diagnostics) };
+    if (branchCI) files['ci.log'] = read('ci.log');
     if (a.experimentPlan !== 'skip' && (c.config.repair || a.splitProbe) && lstat(join(dir, 'experiment.sh'))) files['experiment.sh'] = read('experiment.sh');
     const hasProbe = Object.hasOwn(evidence, 'experiment-evidence.json');
     if (hasProbe && c.config.acceptancePlanning) {
@@ -131,9 +323,12 @@ function advance(c, id) {
       files['acceptance-plan.json'] = lstat(plan) ? readFile(plan) : `${JSON.stringify(acceptancePlan(json(issue).body), null, 2)}\n`;
     }
     const audit = hasProbe ?
-      ' Use the original criteria in issue.json. Audit experiment-evidence.json, both script snapshots and execution logs. Check that the assertion tests the original issue without weakening it and that a fixture repair addresses the recorded failure, not a different one.' : '';
-    if (hasProbe) a.qaEvidence = Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, evidenceDigest(bytes)]));
-    const qaDir = stageHandoff(c, a.base, qa, 'qa', `Review the unchanged candidate and private evidence.${audit} Finish with VERDICT: PASS, VERDICT: FAIL, or a structured BLOCKED verdict.`, files);
+      ' Use the original criteria in issue.json. Audit experiment-evidence.json, the script snapshots and both control outputs. Verify that the controls independently exercise the original criteria, any repair addresses the recorded failure, and the final assertion tests the issue criteria without weakening them.' : '';
+    const assertionNotice = assertionChanged ? ' The assertion changed during repair. Compare both versions against the issue criteria.' : '';
+    a.qaEvidence = Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, evidenceDigest(bytes)]));
+    a.auditQaEvidence = hasProbe || branchCI;
+    const ciNotice = branchCI ? ' Read ci.log for the passing branch build and exact-candidate artifact links.' : '';
+    const qaDir = stageHandoff(c, a.base, qa, 'qa', `Review the unchanged candidate and private evidence.${ciNotice}${audit}${assertionNotice} Finish with VERDICT: PASS, VERDICT: FAIL, or a structured BLOCKED verdict.`, files);
     return progress('experiment_checked', { passed: true, repair: false, qa_dir: qaDir });
   }
   if (c.step === 'begin') {
@@ -162,12 +357,17 @@ function advance(c, id) {
       sandbox_mode: c.config.sandbox, impl_model: '', qa_model: '', ...models };
     for (const log of logs) put(log, '');
     rmSync(join(c.runState, 'harness-block.json'), { force: true });
+    const implementationDir = join(c.sessions, 'implement');
+    const stagedGateLog = join(implementationDir, 'gate.log');
+    rmSync(stagedGateLog, { force: true });
     if (implement) {
+      const priorGate = ledger.result?.stage === 'gate' && identifier.test(ledger.active);
       const prior = ledger.diagnostics ? `\nPrevious rejection\n${ledger.diagnostics}\n` : '';
       let release = '';
       if (c.upgrade) {
         const command = lstat(join(c.path, '.dagu/vendor/workflow-kit')) ? 'update' : 'install';
-        const args = [cli, 'vendor', command, '--target', c.path, '--state', join(c.runState, 'kit-release'),
+        const args = [c.upgrade.engineDigest !== undefined ? vendorEngineCli(c, c.upgrade) : cli,
+          'vendor', command, '--target', c.path, '--state', join(c.runState, 'kit-release'),
           '--source', c.upgrade.source, '--publication', c.upgrade.publication, '--lane-repo', c.config.repo];
         // The worker, not the model, reads the initial bundle and stages the
         // candidate. A patch conflict is repairable in the lane, not an outage.
@@ -181,10 +381,12 @@ function advance(c, id) {
         }
         release = `\nVerified worker release: ${c.upgrade.version}. Review and commit the staged update. If lane patches need repair, use the same installer after editing the lane patches; do not fetch private sources or substitute another pin.\n${staging}${[process.execPath, ...args].map(value => "'" + value.replaceAll("'", "'\\''") + "'").join(' ')}\n`;
       }
-      const brief = `${c.config.repo}#${c.issue} against origin/${c.config.base}.\n\n${issue}${release}\nImplementation attempt ${ledger.count + 1} of ${c.config.max}. Commit the candidate in this checkout.\n${prior}`;
-      begin.implementation_dir = stageHandoff(c, prepared.base_commit, join(c.sessions, 'implement'), 'impl', 'Read implementation.md and commit your candidate. Report unavailable prerequisites with a structured BLOCKED verdict.', { 'implementation.md': brief });
+      const gateLogNote = priorGate ? '\nThe full rejected attempt log is staged alongside this brief as `gate.log`.\n' : '';
+      const brief = `${c.config.repo}#${c.issue} against origin/${c.config.base}.\n\n${issue}${release}\nImplementation attempt ${ledger.count + 1} of ${c.config.max}. Commit the candidate in this checkout.\n${prior}${gateLogNote}`;
+      begin.implementation_dir = stageHandoff(c, prepared.base_commit, implementationDir, 'impl', 'Read implementation.md and commit your candidate. Report unavailable prerequisites with a structured BLOCKED verdict.', { 'implementation.md': brief });
+      if (priorGate) copyFileSync(join(c.runState, 'attempts', ledger.active, 'gate.log'), stagedGateLog);
     }
-    a = { phase: 'begun', begin, revalidateFrom: c.config.deliverIntegrated && ledger.revalidate ? ledger.active : undefined };
+    a = { phase: 'begun', begin, revalidateFrom: (c.config.deliverIntegrated || c.config.gateReuse) && ledger.revalidate ? ledger.active : undefined };
     if (!begin.validate) {
       a.phase = 'rejected';
       a.rejection = hold ? { stage: 'acceptance_planning', blocked: true, summary: hold }
@@ -199,15 +401,23 @@ function advance(c, id) {
   if (c.step === 'finish') {
     if (ledger.result) return emit(ledger.result);
     requireThat(['rejected', 'base_moved', 'landed'].includes(a.phase), 'Cannot finish before a candidate outcome');
-    const count = ledger.count + (a.begin.implement && !a.rejection?.blocked ? 1 : 0);
-    const outcome = a.phase === 'landed' ? 'pass' : a.phase === 'base_moved' ? 'retry' : a.rejection.blocked ? 'blocked' : count >= c.config.max ? 'exhausted' : 'retry';
+    removeAttemptScratch(dir);
+    const baseMoved = a.phase === 'base_moved';
+    const baseMoves = (ledger.baseMoves ?? 0) + Number(baseMoved);
+    // Fail the child rather than publishing an outcome older lanes would ignore.
+    requireThat(!baseMoved || baseMoves <= c.config.maxBaseMoves,
+      `MAX_BASE_MOVES limit (${c.config.maxBaseMoves}) exceeded; no attempt charged`, EXIT.unavailable);
+    // Charge the implementation once it lands or is rejected, not while revalidating it.
+    const charge = !baseMoved && !a.rejection?.blocked && (a.begin.implement || ledger.revalidate) && ledger.count < c.config.max;
+    const count = ledger.count + Number(charge);
+    const outcome = a.phase === 'landed' ? 'pass' : baseMoved ? 'retry' : a.rejection.blocked ? 'blocked' : count >= c.config.max ? 'exhausted' : 'retry';
     const result = { outcome, count, commit: a.commit ?? '', stage: a.rejection?.stage ?? a.phase };
-    if (a.splitProbe && a.phase !== 'base_moved') rmSync(join(c.runState, reuseFile), { force: true });
-    if (c.config.repair && a.phase !== 'base_moved') {
+    if (a.splitProbe && !baseMoved) rmSync(join(c.runState, reuseFile), { force: true });
+    if (c.config.repair && !baseMoved) {
       rmSync(join(c.runState, 'reusable-experiment.sh'), { force: true });
       if (a.phase === 'landed') for (const file of ['prior-experiment.sh', 'prior-experiment.log']) rmSync(join(c.runState, file), { force: true });
     }
-    writeJson(ledgerFile, { active: id, count, result, revalidate: a.phase === 'base_moved',
+    writeJson(ledgerFile, { active: id, count, baseMoves, result, revalidate: baseMoved,
       models: { impl_model: a.begin.impl_model, qa_model: a.begin.qa_model },
       summary: a.rejection?.summary, diagnostics: a.rejection ? read('diagnostics') : undefined });
     return emit(result);
@@ -238,14 +448,14 @@ function advance(c, id) {
       a.base = git(c.path, ['rev-parse', '--verify', `${ref}^{commit}`]).trim();
       if (c.config.deliverIntegrated && identifier.test(a.revalidateFrom ?? '') && lstat(join(c.config.lanePath, 'hooks', 'deliver.sh'))) {
         const priorDir = join(c.runState, 'attempts', a.revalidateFrom);
-        const prior = readJson(join(priorDir, 'state.json'));
+        const prior = priorState();
         const current = head(c);
         if (prior?.phase === 'base_moved' && prior.candidate === current) {
           const contained = gitRun(c.path, ['merge-base', '--is-ancestor', current, a.base]).status;
           requireThat([0, 1].includes(contained), 'Could not check integrated candidate ancestry', EXIT.unavailable);
           if (contained === 0) {
             const result = hook(c, 'deliver', { phase: 'check-integrated', required: true, env: {
-              ...hookEnv(), CANDIDATE: current, VALIDATED_BASE: prior.base, APPROVED_ATTEMPT_DIR: priorDir,
+              ...hookEnv(), TMPDIR: tmp(), CANDIDATE: current, VALIDATED_BASE: prior.base, APPROVED_ATTEMPT_DIR: priorDir,
             } });
             append('ci.log', result.log);
             if (result.status === EXIT.reject) return reject('inspect', 'Integrated candidate has no matching prior draft approval.');
@@ -284,39 +494,66 @@ function advance(c, id) {
     case 'install': {
       requirePhase(a, 'inspected');
       const result = call('install', 'gate.log');
-      return result.status === EXIT.reject ? reject('install', 'Dependency installation rejected the candidate.', read('gate.log')) :
+      return result.status === EXIT.reject ? rejectWithControl('install', 'Dependency installation rejected the candidate.') :
         progress('installed', { passed: true });
     }
     case 'gate': {
       requirePhase(a, 'installed');
       if (c.upgrade) requireReservedUpgrade(c);
-      const gates = candidateGate(c, a, call, append);
-      if (gates) return reject('gate', `${gates} rejected the candidate.`, read('gate.log'));
-      if (!unchanged(c, a)) return reject('gate', 'Gate changed the validated checkout.', read('gate.log'));
+      const reuse = c.config.gateReuse && a.diff.touches_code
+        ? planGateReuse(c, a, id, priorState(), { ...hookEnv(), TMPDIR: tmp() }, message => append('gate.log', message), () => unchanged(c, a)) : undefined;
+      const gates = runCandidateGates(c, a, call, append, { ...process.env, TMPDIR: tmp() }, false, reuse);
+      const failure = gateFailure(gates);
+      if (failure || !unchanged(c, a)) {
+        const details = gates.map(({ name, failed, log }) => failed
+          ? { heading: `\n\n${name}: failed.\n`, output: log.toString('utf8') }
+          : { heading: `\n\n${name}: passed.`, output: '' });
+        return rejectWithControl('gate', failure ? `${failure} rejected the candidate.` : 'Gate changed the validated checkout.', details);
+      }
+      a.gateChecks = reuse?.evidence();
       a.splitProbe = c.config.inline && c.config.experimentProtocol === 'split-v1';
       requireThat(!a.splitProbe || !c.config.experimentLiveHost, 'Split inline experiments do not run live-host probes');
-      const purpose = a.splitProbe
-        ? 'Author experiment.sh (assertion) and fixture.sh (setup, even if a no-op); do not execute them. The workflow runs fixture.sh in a fresh $EXPERIMENT_DIR, then runs experiment.sh from a disposable candidate copy. Keep expected results in the assertion. A repair may edit fixture.sh only. Exit 10 from the assertion means a confirmed candidate mismatch; exit 0 means pass. Use 69 or 75 for unavailable or transient prerequisites, not a mismatch.'
-        : 'Prepare the inline experiment evidence as instructed by the lane.';
+      const purpose = a.splitProbe ? probeInstructions : 'Prepare the inline experiment evidence as instructed by the lane.';
+      const issue = c.config.inline ? readFile(join(c.runState, 'issue.json')) : undefined;
+      if (a.splitProbe) a.probeIssueDigest = evidenceDigest(issue);
       const authorDir = c.config.inline ? stageHandoff(c, a.base, join(c.sessions, 'experiment_author'), 'experiment',
         `${purpose} Report unavailable prerequisites with a structured BLOCKED verdict.`, {
-          'issue.json': readFile(join(c.runState, 'issue.json')), 'gate.log': read('gate.log'), 'diff.md': read('diff.md'),
+          'issue.json': issue, 'gate.log': read('gate.log'), 'diff.md': read('diff.md'),
         }) : undefined;
       let plan = c.config.inline ? 'author' : 'skip';
-      if (a.splitProbe) plan = stageProbeAuthor(c, authorDir, ledger.revalidate);
+      if (a.splitProbe) plan = stageProbeAuthor(c, authorDir, ledger.revalidate, a.probeIssueDigest);
       else if (c.config.inline && c.config.repair) {
         const result = call('experiment', 'experiment-plan.log', experimentEnv, 'plan');
         plan = result.output.trim();
         requireThat(result.status === 0 && ['author', 'reuse', 'skip'].includes(plan), 'Invalid experiment plan', EXIT.unavailable);
       }
       a.experimentPlan = plan;
-      return progress('gated', { passed: true, experiment_inline: c.config.inline,
+      a.gatePassed = true;
+      return progress('gated', { passed: true, branch_ci: Boolean(branchCI), experiment_inline: c.config.inline,
         author_experiment: plan === 'author', experiment_author_dir: authorDir });
+    }
+    case 'branch-ci': {
+      requirePhase(a, 'gated');
+      if (!branchCI) return emit({ passed: true });
+      try {
+        waitForBranchCI(c, a.candidate, a.base, message => append('ci.log', message));
+        a.branchCiPassed = true;
+        return progress('gated', { passed: true });
+      } catch (error) {
+        append('ci.log', `\n${error.message}\n`);
+        if (error instanceof KitError) {
+          if (error.status === EXIT.reject) return reject('branch-ci', error.message, read('ci.log'));
+          if (error.status === EXIT.baseMoved) { progress('base_moved', { passed: false }); return EXIT.baseMoved; }
+          if (error.status === EXIT.deadline) ciDeadline(c);
+        }
+        throw error;
+      }
     }
     case 'experiment':
     case 'experiment-retry': {
       const retry = c.step === 'experiment-retry';
       requirePhase(a, retry ? 'experiment_repair' : 'gated');
+      requireThat(!branchCI || a.branchCiPassed, 'QA staging requires passing branch CI for this attempt');
       const blockReport = () => {
         if (!artifact) return;
         readArtifact();
@@ -324,22 +561,37 @@ function advance(c, id) {
       };
       if (a.splitProbe && a.experimentPlan !== 'skip') {
         const author = join(c.sessions, 'experiment_author');
-        const result = executeProbe({ c, dir, retry, author, repairEnabled: c.config.repair, readBlock: blockReport });
-        const { files, log } = probeEvidence(dir);
+        const result = executeProbe({ c, dir, retry, author, issueDigest: a.probeIssueDigest,
+          repairEnabled: c.config.repair, readBlock: blockReport });
+        const { files, log, issues, assertionChanged } = probeEvidence(dir);
         put('experiment.log', log);
         put('experiment-evidence.json', files['experiment-evidence.json']);
+        requireThat(!issues.length, issues[0], EXIT.unavailable);
         requireThat(result.outcome !== 'infrastructure', result.summary, result.status);
         if (result.outcome === 'blocked') return reject('harness_blocked', result.summary, '', true);
-        if (!unchanged(c, a)) return reject('experiment', 'Experiment changed the validated checkout.');
+        const inconclusive = summary => {
+          const message = `${summary} No implementation attempt charged. See private experiment evidence.`;
+          append('experiment.log', `\n${message}\n`);
+          a.phase = 'experiment_inconclusive';
+          save();
+          throw new KitError(EXIT.malformed, message);
+        };
+        if (!unchanged(c, a)) return inconclusive('Experiment changed the validated checkout.');
         if (result.outcome === 'repair') {
-          atomicWrite(join(author, 'experiment.log'), log);
+          const repairInstructions = result.repairTarget === 'assertion'
+            ? 'Repair authorization: You may edit experiment.sh without changing the original expected behavior, and fixture.sh if needed. Keep controls.sh byte-identical.'
+            : result.repairTarget === 'controls'
+              ? 'Repair authorization: edit controls.sh only to fix control setup, not the expected results. Keep experiment.sh and fixture.sh byte-identical.'
+              : 'Repair authorization: edit fixture.sh only; keep experiment.sh and controls.sh byte-identical.';
+          atomicWrite(join(author, 'experiment.log'), `${repairInstructions}\n\n${log}`);
           return progress('experiment_repair', { passed: false, repair: true });
         }
-        if (result.outcome !== 'pass') return reject('experiment', result.summary, `Private evidence: ${join(dir, 'experiment-evidence')}`);
+        if (result.outcome === 'candidate') return reject('experiment', result.summary, `Private evidence: ${join(dir, 'experiment-evidence')}`);
+        if (result.outcome !== 'pass') return inconclusive(result.summary);
         const round = retry ? 'repair' : 'original';
         put('experiment.sh', files[`experiment-${round}-experiment.sh`]);
         writeJson(join(c.runState, reuseFile), { id, round });
-        return stageQa(files);
+        return stageQa(files, assertionChanged);
       }
       if (a.experimentPlan !== 'skip') {
         const block = blockReport();
@@ -353,25 +605,57 @@ function advance(c, id) {
       }
       return stageQa();
     }
-    case 'verify-qa': {
-      requirePhase(a, 'experiment_checked');
+    case 'verify-qa':
+    case 'verify-qa-correction': {
+      const corrected = c.step === 'verify-qa-correction';
+      requirePhase(a, corrected ? 'qa_correction' : 'experiment_checked');
       const response = readArtifact();
-      put('qa.log', response);
+      const qaDir = join(c.sessions, 'qa');
       const invalid = 'QA must return exactly one final verdict line (VERDICT: PASS or VERDICT: FAIL).';
-      const block = readBlock(c, 'qa', artifact);
-      if (block) return reject('harness_blocked', block.summary, '', true);
-      const { decision: verdict, problem } = qaDecision(response);
-      if (problem) return reject('verify-qa', invalid, response);
-      for (const [name, digest] of Object.entries(a.qaEvidence ?? {})) {
-        requireThat(matchesEvidence(readBytes(join(c.sessions, 'qa', name), 64 * 1024 * 1024), digest),
-          'Staged delivery review evidence changed', EXIT.unavailable);
+      const checkEvidence = (evidence = a.qaEvidence) => {
+        for (const [name, digest] of Object.entries(evidence ?? {})) {
+          requireThat(matchesEvidence(readBytes(join(qaDir, name), artifactLimit), digest),
+            'Staged delivery review evidence changed', EXIT.unavailable);
+        }
+      };
+      const changed = () => reject('verify-qa', 'The candidate changed during QA verification.', read('qa.log'));
+      let verdict;
+      if (corrected) {
+        checkEvidence({ ...a.qaEvidence, [qaAnswer]: a.qaCorrection.digest });
+        const original = readFile(join(qaDir, qaAnswer));
+        put('qa.log', `${original}\n\n--- QA verdict correction ---\n${response}`);
+        if (!unchanged(c, a)) return changed();
+        const result = checkDecision(response, { marker: 'VERDICT:', accepted: ['VERDICT: PASS', 'VERDICT: FAIL'], exact: true });
+        verdict = result.decision;
+        if (result.problem || (a.qaCorrection.expected && verdict !== a.qaCorrection.expected)) {
+          return reject('verify-qa', invalid, read('qa.log'));
+        }
+      } else {
+        put('qa.log', response);
+        const block = readBlock(c, 'qa', artifact);
+        if (block) return reject('harness_blocked', block.summary, '', true);
+        const decision = qaDecision(response);
+        verdict = decision.decision;
+        if (decision.problem) {
+          const correction = correctionEnabled && qaVerdictCorrection(response);
+          if (!correction) return reject('verify-qa', invalid, response);
+          if (!unchanged(c, a)) return changed();
+          checkEvidence();
+          atomicWrite(join(qaDir, qaAnswer), response);
+          a.qaCorrection = { ...correction, digest: evidenceDigest(response) };
+          return progress('qa_correction', { passed: false, correct: true });
+        }
+        // Also honor evidence staged by older versions (only for split probes).
+        if (a.auditQaEvidence ?? a.qaEvidence) checkEvidence();
       }
-      const result = call('qa-verify', 'qa.log', { QA_VERDICT: verdict });
-      if (!unchanged(c, a)) return reject('verify-qa', 'The candidate changed during QA verification.', read('qa.log'));
+      const result = call('qa-verify', 'qa.log', {
+        QA_VERDICT: verdict, HARNESS_ARTIFACT: corrected ? join(qaDir, qaAnswer) : artifact,
+      }, 'verify-qa');
+      if (!unchanged(c, a)) return changed();
       if (result.status === EXIT.reject) return reject('verify-qa', `QA verification hook vetoed the candidate (${verdict}).`, read('qa.log'));
       const override = !qaDecision(result.output, ['VERDICT: PASS']).problem;
       if (verdict === 'VERDICT: FAIL' && !override) return reject('verify-qa', 'QA rejected the candidate (VERDICT: FAIL).', read('qa.log'));
-      return progress('qa_verified', { passed: true });
+      return progress('qa_verified', { passed: true, ...noCorrection });
     }
     case 'deliver':
     case 'deliver-integrated': {
@@ -384,8 +668,8 @@ function advance(c, id) {
           // Overrides own the remote idempotency, base race and landing check.
           // They may have to resume activation after already moving the base.
           const result = hook(c, 'deliver', { required: integrated, env: integrated
-            ? { ...hookEnv(), APPROVED_ATTEMPT_DIR: a.approvedAttemptDir }
-            : hookEnv() });
+            ? { ...hookEnv(), TMPDIR: tmp(), APPROVED_ATTEMPT_DIR: a.approvedAttemptDir }
+            : { ...hookEnv(), TMPDIR: tmp() } });
           append('ci.log', result.log);
           requireThat(result.status === 0, 'Custom delivery did not pass', result.status);
           a.commit = finalLine(result.output);

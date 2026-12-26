@@ -4,11 +4,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
-export const EXIT = Object.freeze({ pass: 0, reject: 10, baseMoved: 11, usage: 64, malformed: 65, unavailable: 69, bashIdle: 70, transient: 75, deadline: 124 });
+export const EXIT = Object.freeze({ pass: 0, reject: 10, baseMoved: 11, ineligible: 12, usage: 64, malformed: 65, unavailable: 69, bashIdle: 70, transient: 75, deadline: 124 });
 
 export class KitError extends Error {
-  constructor(status, message) {
-    super(message);
+  constructor(status, message, options = undefined) {
+    super(message, options);
     this.status = status;
   }
 }
@@ -26,8 +26,8 @@ export function options(args, definitions, allowPositionals = false) {
   try { return /** @type {any} */ (parseArgs({ args, options: definitions, allowPositionals })); }
   catch (error) { throw new KitError(EXIT.usage, error.message); }
 }
-export function main(action) {
-  try { process.exitCode = action() ?? EXIT.pass; }
+export async function main(action) {
+  try { process.exitCode = (await action()) ?? EXIT.pass; }
   catch (error) {
     console.error(`workflow-kit: ${error.message}`);
     process.exitCode = error instanceof KitError ? error.status : EXIT.unavailable;
@@ -38,7 +38,8 @@ export function main(action) {
 export function run(program, args, overrides = {}) {
   const result = spawnSync(program, args, { stdio: ['ignore', 'pipe', 'inherit'],
     maxBuffer: 64 * 1024 * 1024, ...overrides });
-  if (result.error || result.signal) throw new KitError(EXIT.unavailable, `Could not run ${program} (${result.error?.message ?? result.signal})`);
+  if (result.error || result.signal) throw new KitError(EXIT.unavailable,
+    `Could not run ${program} (${result.error?.message ?? result.signal})`, { cause: result.error });
   return result;
 }
 /** @param {number} [failure] */
@@ -94,16 +95,23 @@ export function atomicWrite(path, data) {
 
 export function withTemporaryDaguHome(action, env = process.env) {
   const home = mkdtempSync(join(tmpdir(), 'workflow-kit-dagu-'));
+  const cleanup = () => rmSync(home, { recursive: true, force: true });
+  let pending = false;
   try {
     // Inherited Dagu path settings can override DAGU_HOME.
     const checkEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/^(DAGU_|DAG_RUN_)/.test(key)));
-    return action({ ...checkEnv, DAGU_HOME: home });
-  } finally { rmSync(home, { recursive: true, force: true }); }
+    const result = action({ ...checkEnv, DAGU_HOME: home });
+    if (result instanceof Promise) {
+      pending = true;
+      return result.finally(cleanup);
+    }
+    return result;
+  } finally { if (!pending) cleanup(); }
 }
 
 export const positive = /^[1-9][0-9]*$/;
 export const identifier = /^[A-Za-z0-9_-]+$/;
-export const pin = /^a4s@[0-9a-f]{40}$/;
+export const pin = /^(?:a4s|lane)@([0-9a-f]{40})$/;
 export const repoSlug = /^[\w.-]+\/[\w.-]+$/;
 export const text = value => typeof value === 'string' && value.trim().length > 0;
 export const finalLine = value => value.split(/\r?\n/).findLast(line => line.trim()) ?? '';

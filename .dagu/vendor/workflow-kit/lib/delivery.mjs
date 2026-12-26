@@ -5,12 +5,14 @@ import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, ls
 import { context, emit, json, oid, readFile, readJson, writeJson } from './lane.mjs';
 import { findIssue } from './select.mjs';
 import { kitUpgradeDir, upgradeLabel } from './kit-admission.mjs';
-import { coolingDown, recordInfrastructure } from './infra-cooldown.mjs';
+import { bindVendorEngine, vendorEngineRelease, verifyVendorAdmission } from './vendor-engine.mjs';
 import { requestIssueHygiene } from './issue-hygiene.mjs';
 import { postLandHostSetup, postLandHostSetupHeading } from './issue-shape.mjs';
-import { admit, gateDir, recordDeferredIncident, validateAttemptRecord } from './rca-gate.mjs';
+import { gateDir, recordDeferredIncident } from './rca-gate.mjs';
+import { recoveryAdmission } from './rca-admission.mjs';
 import { createHash } from 'node:crypto';
 import { prune } from './prune.mjs';
+import { deliveryScratch, removeDeliveryScratch, removeRunScratch } from './delivery-scratch.mjs';
 
 export function gh(c, args, overrides = {}) {
   return checked('gh', args, EXIT.transient, { env: { ...process.env, GH_PROMPT_DISABLED: '1' }, ...overrides });
@@ -23,7 +25,7 @@ const issueUrl = c => `https://github.com/${c.config.repo}/issues/${c.issue}`;
 export function selectRun(c) {
   if (c.experiment && c.config.experimentLiveHost && !c.issue) return emit({ number: 0 });
   const number = findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue,
-    c.config.infraCooldown ? c.state : undefined, c.experiment ? undefined : () => requestIssueHygiene(c.config), upgradeDir(c));
+    c.experiment ? undefined : () => requestIssueHygiene(c.config), upgradeDir(c), upgrade => admitsEngine(c, upgrade));
   emit(number === undefined ? { number: 0 } : { number });
 }
 
@@ -39,28 +41,75 @@ function owned(c, issue) {
 }
 
 const upgradeDir = c => kitUpgradeDir(c.config.env.KIT_UPGRADE_DIR || undefined);
+const frozenVendor = c => c.config.env.KIT_UPGRADE_ENGINE === 'frozen-v1';
+function admitsEngine(c, upgrade) {
+  if (!frozenVendor(c)) return true;
+  try { vendorEngineRelease(upgrade); }
+  catch (error) {
+    console.error(`workflow-kit: holding kit upgrade: ${error.message}`);
+    return false;
+  }
+  return true;
+}
+
+// The A4S service passes over issues that are cooling down. Rechecks must too,
+// or a skipped Urgent issue would reject every issue the service proposes.
+function coolingDown(c) {
+  let cooldowns;
+  return number => {
+    if (String(number) === c.issue) return false;
+    // Read only when another issue's cooldown matters. Unknown state is an
+    // infrastructure failure: neither issue can be judged from it.
+    try { cooldowns ??= readJson(join(c.config.state, 'service', 'cooldowns.json')) ?? {}; }
+    catch (error) { throw new KitError(EXIT.transient, `Could not read issue cooldowns: ${error.message}`); }
+    const until = cooldowns[number]?.until;
+    return Number.isSafeInteger(until) && until > Date.now();
+  };
+}
 const sameUpgrade = (a, b) => a?.source === b?.source && a?.publication === b?.publication && a?.version === b?.version;
 
-function eligibleUpgrade(c) {
+const cleanStopPath = c => join(c.runState, 'selection-stop.json');
+const ineligibleMessage = 'Selected issue is no longer eligible';
+
+function selectionStopped(c) {
+  return directory(c.runState, { missing: true }) && Boolean(readJson(cleanStopPath(c)));
+}
+
+function stopIneligible(c) {
+  directory(c.runState, { create: true });
+  writeJson(cleanStopPath(c), { issue: c.issue, step: c.step, reason: 'ineligible' });
+  throw new KitError(EXIT.ineligible, ineligibleMessage);
+}
+
+function eligibleUpgrade(c, cleanStop = false) {
+  if (cleanStop && selectionStopped(c)) throw new KitError(EXIT.ineligible, ineligibleMessage);
   let upgrade;
-  requireThat(findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue,
-    undefined, undefined, upgradeDir(c), release => { upgrade = release; }) === Number(c.issue),
-  'Issue is no longer eligible; see selector hold diagnostics', EXIT.transient);
+  const selected = findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue,
+    undefined, upgradeDir(c), (release, number) => {
+      if (String(number) !== c.issue) return admitsEngine(c, release);
+      upgrade = release;
+    }, () => {
+      // A worker authorization/publication problem is not GitHub ineligibility.
+      throw new KitError(EXIT.transient, 'Kit upgrade admission failed; see selector hold diagnostics');
+    }, coolingDown(c));
+  if (selected !== Number(c.issue)) {
+    if (cleanStop) stopIneligible(c);
+    throw new KitError(EXIT.transient, ineligibleMessage);
+  }
   return upgrade;
 }
 
-export function requireReservedUpgrade(c) {
-  requireThat(sameUpgrade(c.upgrade, eligibleUpgrade(c)),
+export function requireReservedUpgrade(c, cleanStop = false) {
+  requireThat(sameUpgrade(c.upgrade, eligibleUpgrade(c, cleanStop)),
     'Kit upgrade authorization changed; start a fresh run for the new publication', EXIT.transient);
+  if (c.upgrade?.engineDigest !== undefined) verifyVendorAdmission(c, c.upgrade, upgradeDir(c));
 }
 
 export function reserve(c) {
   const r = owned(c, c.issue);
-  const upgrade = eligibleUpgrade(c);
+  const upgrade = eligibleUpgrade(c, true);
   directory(c.state, { create: true });
   locked(c.state, () => {
-    requireThat(c.experiment || !c.config.infraCooldown || !coolingDown(c.state, r.issue),
-      'Issue is on infrastructure cooldown', EXIT.transient);
     directory(c.runState, { create: true });
     directory(c.sessions, { create: true });
     directory(dirname(r.path), { create: true });
@@ -70,11 +119,14 @@ export function reserve(c) {
     requireThat(!lstat(lease) || readFile(lease, 1024).trim() === c.runId, 'Issue is reserved by another run', EXIT.transient);
     const existing = readJson(c.reservation);
     requireThat(!lstat(join(c.runState, 'cleaned.json')), 'Use a fresh root run ID after cleanup');
-    if (existing) requireThat(sameReservation(existing, r) && sameUpgrade(existing.upgrade, upgrade),
-      'Run already owns a different checkout or kit publication');
-    else {
+    if (existing) {
+      requireThat(sameReservation(existing, r) && sameUpgrade(existing.upgrade, upgrade),
+        'Run already owns a different checkout or kit publication', EXIT.transient);
+      if (existing.upgrade?.engineDigest !== undefined) verifyVendorAdmission(c, existing.upgrade, upgradeDir(c));
+    } else {
       requireThat(!lstat(r.path) && !lstat(join(c.runState, 'checkout-started')), 'Reserved checkout path already exists', EXIT.unavailable);
-      writeJson(c.reservation, { ...r, upgrade });
+      const bound = upgrade && frozenVendor(c) ? bindVendorEngine(c, upgrade, upgradeDir(c)) : upgrade;
+      writeJson(c.reservation, { ...r, upgrade: bound });
     }
     atomicWrite(lease, `${c.runId}\n`);
   }, true);
@@ -122,6 +174,7 @@ export function cleanup(c) {
       const leases = join(c.state, 'reservations');
       directory(leases);
       const lease = join(leases, r.issue);
+      if (!c.experiment) removeRunScratch(c.runState);
       if (r.checkout === 'worktree') {
         // Use Git's registry rather than trusting candidate-controlled .git.
         const paths = git(c.config.root, ['worktree', 'list', '--porcelain', '-z']).split('\0');
@@ -141,15 +194,25 @@ export function cleanup(c) {
   }, true);
 }
 
+export function reservedRun(c) {
+  directory(c.runState);
+  const r = reservation(c);
+  const leases = join(c.state, 'reservations');
+  directory(leases);
+  requireThat(readFile(join(leases, r.issue), 1024).trim() === c.runId, 'Run lost the issue reservation', EXIT.transient);
+  return { ...c, ...r };
+}
+
 export function withRun(c, action) {
   directory(c.runState);
-  return locked(join(c.runState, '.run.lock'), () => {
-    const r = reservation(c);
-    const leases = join(c.state, 'reservations');
-    directory(leases);
-    requireThat(readFile(join(leases, r.issue), 1024).trim() === c.runId, 'Run lost the issue reservation', EXIT.transient);
-    return action({ ...c, ...r });
-  });
+  return locked(join(c.runState, '.run.lock'), () => action(reservedRun(c)));
+}
+
+/** The environment an unsandboxed lane hook receives. */
+export function hookEnvironment(c, phase = c.step, env = {}) {
+  return { ...gitEnv(), ...c.config.env, STATE_DIR: c.state, RUN_ID: c.runId, ISSUE_NUM: c.issue,
+    RUN_STATE: c.runState, SESSIONS: c.sessions, WORKTREE: c.path, WORKTREE_BRANCH: c.branch,
+    DRAFT_DIR: c.experiment ? join(c.runState, 'review') : '', HOOK_PHASE: phase, ...env };
 }
 
 export function hook(c, name, { required = false, phase = c.step, env = {}, sandbox = false, temporaryDaguHome = false, liveStderr = false } = {}) {
@@ -161,16 +224,13 @@ export function hook(c, name, { required = false, phase = c.step, env = {}, sand
   }
   directory(root);
   const script = readFile(file);
-  const laneEnv = { ...c.config.env, STATE_DIR: c.state, RUN_ID: c.runId, ISSUE_NUM: c.issue,
-    RUN_STATE: c.runState, SESSIONS: c.sessions, WORKTREE: c.path, WORKTREE_BRANCH: c.branch,
-    DRAFT_DIR: c.experiment ? join(c.runState, 'review') : '', HOOK_PHASE: phase, ...env };
   const launch = hookEnv => run(sandbox ? 'sbx' : 'bash', sandbox
     ? ['agent-exp', '--', 'bash', '-eu', '-c', 'DAGU_HOME=$(mktemp -d); export DAGU_HOME; trap \'rm -rf -- "$DAGU_HOME"\' EXIT; bash -s -- "$1"', 'bash', phase]
     : ['--noprofile', '--norc', file, phase], {
     cwd: c.path, env: hookEnv,
     input: sandbox ? script : undefined, stdio: [sandbox ? 'pipe' : 'ignore', 'pipe', liveStderr ? 'inherit' : 'pipe'],
   });
-  const hookEnv = sandbox ? { PATH: process.env.PATH, HOME: process.env.HOME, WORKFLOW_PHASE: phase } : { ...gitEnv(), ...laneEnv };
+  const hookEnv = sandbox ? { PATH: process.env.PATH, HOME: process.env.HOME, WORKFLOW_PHASE: phase } : hookEnvironment(c, phase, env);
   const result = temporaryDaguHome && !sandbox ? withTemporaryDaguHome(launch, hookEnv) : launch(hookEnv);
   const output = result.stdout.toString('utf8');
   const log = `${output}${result.stderr?.toString('utf8') ?? ''}`;
@@ -231,6 +291,7 @@ function createCheckout(c, supplied) {
 }
 
 export function prepareRun(c) {
+  requireReservedUpgrade(c, true);
   const prepared = join(c.runState, 'prepared.json');
   const ready = join(c.runState, 'checkout-ready.json');
   const supplied = c.values['base-commit'] ?? process.env.BASE_COMMIT;
@@ -246,19 +307,30 @@ export function prepareRun(c) {
     requireThat(directory(directoryPath, { missing: true }) && lstat(join(directoryPath, 'gate-code.sh'))?.isFile(),
       'Missing required lane hook: gate-code.sh', EXIT.unavailable);
   }
-  for (const name of ['preflight', 'install']) {
-    const result = hook(c, name, { phase: 'prepare', env: { BASE_COMMIT: sha } });
-    if (result.log) process.stderr.write(result.log);
-    requireThat(result.status === 0, `${name} failed during preparation`, result.status === EXIT.reject ? EXIT.unavailable : result.status);
+  const env = { BASE_COMMIT: sha, ...(!c.experiment && { TMPDIR: deliveryScratch(c.runState, 'prepare') }) };
+  try {
+    for (const name of ['preflight', 'install']) {
+      const result = hook(c, name, { phase: 'prepare', env });
+      if (result.log) process.stderr.write(result.log);
+      requireThat(result.status === 0, `${name} failed during preparation`, result.status === EXIT.reject ? EXIT.unavailable : result.status);
+    }
+  } finally {
+    if (!c.experiment) removeDeliveryScratch(c.runState, 'prepare');
   }
+  requireReservedUpgrade(c, true);
+  // The snapshot can observe changes made since the last census. Validate it
+  // before interpreting any labels or state as a clean stop.
   const snapshot = issueView(c);
-  const eligible = snapshot?.number === Number(c.issue) && snapshot.state === 'OPEN' && snapshot.url?.toLowerCase() === issueUrl(c).toLowerCase() &&
+  requireThat(snapshot?.number === Number(c.issue) && ['OPEN', 'CLOSED'].includes(snapshot.state) &&
+    typeof snapshot.url === 'string' && snapshot.url.toLowerCase() === issueUrl(c).toLowerCase() &&
     typeof snapshot.title === 'string' && typeof snapshot.body === 'string' && Array.isArray(snapshot.comments) &&
-    Array.isArray(snapshot.labels) && snapshot.labels.every(label => text(label?.name)) &&
-    !snapshot.labels.some(({ name }) => name === 'blocked' || name === 'deferred') &&
-    snapshot.labels.some(({ name }) => name === 'experiment') === c.experiment &&
-    snapshot.labels.some(({ name }) => name === upgradeLabel) === Boolean(c.upgrade);
-  requireThat(eligible, 'Issue changed or selected snapshot is malformed', EXIT.transient);
+    Array.isArray(snapshot.labels) && snapshot.labels.every(label => text(label?.name)),
+  'Selected issue snapshot is malformed', EXIT.transient);
+  if (snapshot.state === 'CLOSED' || snapshot.labels.some(({ name }) => name === 'blocked' || name === 'deferred') ||
+    snapshot.labels.some(({ name }) => name === 'experiment') !== c.experiment ||
+    (c.experiment && snapshot.labels.some(({ name }) => name === upgradeLabel))) stopIneligible(c);
+  requireThat(snapshot.labels.some(({ name }) => name === upgradeLabel) === Boolean(c.upgrade),
+    'Kit upgrade authorization changed; start a fresh run for the new publication', EXIT.transient);
   writeJson(join(c.runState, 'issue.json'), snapshot);
   writeJson(prepared, result);
   emit(result);
@@ -295,6 +367,54 @@ export function holdIssueForRca(c) {
   return readJson(ownership) === true;
 }
 
+// Confirm each half independently. In particular, do not let a GitHub outage
+// suppress the notice or let a T3 outage cause the hold to be released.
+export function confirmStop(stop, save, hold, notify) {
+  let holdError;
+  if (!stop.escalationHoldDone) {
+    try { hold(); } catch (error) { holdError = error; }
+    if (!holdError) {
+      stop.escalationHoldDone = true;
+      save();
+    }
+  }
+  if (notify && !stop.stopNoticeDone) {
+    requireThat(notify() !== false, 'Stop notice could not be confirmed', EXIT.transient);
+    stop.stopNoticeDone = true;
+    save();
+  }
+  if (holdError) throw holdError;
+}
+
+export function planningStop(c, path, initial = undefined) {
+  locked(`${path}.lock`, () => {
+    const stop = readJson(path) ?? initial;
+    if (!stop || stop.done) return;
+    const save = () => writeJson(path, stop);
+    save();
+    const gate = gateDir();
+    const event = { repo: c.config.repo.toLowerCase(), issue: Number(c.issue), cause: 'delivery.acceptance-planning', stop: true };
+    const reason = 'Clarify the acceptance criteria before releasing the hold';
+    const identity = [c.config.name, c.dag, c.runId, c.issue, 'delivery_escalation'].join(':');
+    const proof = recoveryAdmission({ queue: dirname(gate), identity });
+    let closed = stop.closed;
+    confirmStop(stop, save, () => {
+      const issue = issueView(c, 'state,labels');
+      requireThat(['OPEN', 'CLOSED'].includes(issue?.state) && Array.isArray(issue.labels) &&
+        issue.labels.every(label => text(label?.name)), 'Invalid issue state or labels', EXIT.transient);
+      closed = stop.closed = issue.state === 'CLOSED';
+      if (!closed && !issue.labels.some(label => label.name.toLowerCase() === 'blocked')) blockIssue(c);
+    }, proof && (() => notifyRun(c, 'Delivery planning decision required',
+      `Summary: ${stop.summary}\n${reason}.\n\n${proof.summary}`, true, { required: true, gate, event,
+        stateFile: `${path}.thread`, untrackedStartFile: `${path}.start-attempted`,
+        attempt: { cause: { evidence: stop.summary }, change: 'Held delivery before implementation', replay: reason } })));
+    if (!stop.stopNoticeDone && !closed) return;
+    if (!closed) commentOnce(c, 'blocked', `Delivery held before implementation: ${stop.summary}\n\n${reason}. Dagu run ${c.runId}.`);
+    stop.done = true;
+    save();
+  });
+}
+
 /** @param {{ purpose?: 'experiment-decision', required?: boolean, stateFile?: string, untrackedStartFile?: string, gate?: string, event?: any, attempt?: any }} [options] */
 export function notifyRun(c, kind, message, rca = false, options = {}) {
   const { purpose = rca ? 'rca-recovery' : undefined } = options;
@@ -320,6 +440,7 @@ export function notifyRun(c, kind, message, rca = false, options = {}) {
   if (!rca) args.push('--repo', c.config.repo, '--dag', c.dag, '--run-id', c.runId, '--issue', issue);
   const { gate, event, attempt } = options;
   if (gate) args.push('--gate-dir', gate);
+  if (event?.stop) args.push('--stop');
   for (const [flag, value] of Object.entries({ cause: event?.cause, 'cause-repo': event?.causeRepo,
     'operator-reason': event?.operatorReason, 'operator-evidence': event?.operatorEvidence,
     'attempt-record': attempt && JSON.stringify(attempt), 'retry-incident': event?.retry && JSON.stringify(event.retry) })) {
@@ -369,21 +490,6 @@ export function deferRcaOutage(c, gate, kind, detail, stage, releasable, failure
   const event = { repo: c.config.repo.toLowerCase(), dag: c.dag, runId: c.runId, issue: c.issue ? Number(c.issue) : undefined,
     cause: 'rca.enqueue-unavailable', retry: { lane: c.config.name, kind, detail, stage, releasable, writeHandoff: true } };
   recordDeferredIncident(gate, event, failure);
-  notifyRcaOutage(c, gate, event, failure);
-}
-
-export function notifyRcaOutage(c, gate, event, failure) {
-  const attempt = { cause: { evidence: failure }, change: 'Attempted RCA enqueue and retained the handoff for reconciliation',
-    replay: `RCA intake failed for ${c.dag} run ${c.runId}: ${failure}` };
-  if (!validateAttemptRecord(attempt).valid) return false;
-  const admission = admit(gate, event, { recordOnly: true });
-  if (admission.action === 'queue') return !['unreadable counter', 'invalid counter'].includes(admission.reason);
-  const key = createHash('sha256').update(`${event.repo}:${event.cause}:${event.runId}`).digest('hex');
-  return notifyRun(c, 'RCA intake unavailable',
-    `Summary: ${failure}\nThe original incident was saved for reconciliation.\n${event.retry.detail ?? ''}`, true, {
-      gate, event, attempt, stateFile: join(dirname(gate), `t3-thread-outage-${key}`),
-      untrackedStartFile: join(dirname(gate), `t3-untracked-outage-${key}`),
-    });
 }
 
 const escalationKinds = new Map([
@@ -399,23 +505,16 @@ export function notifyEscalation(c, kind, detail, stage = undefined, releasable 
   if (rcaKind && enqueueRca(c, rcaKind, detail, stage, releasable)) writeJson(marker, true);
 }
 
-function updateCooldown(c, unavailable) {
-  try { return recordInfrastructure(c, unavailable); }
-  catch (error) { console.error(`workflow-kit: could not update infrastructure cooldown: ${error.message}`); }
-}
-
 export function infrastructure(c, stage = c.values.stage ?? 'unknown') {
+  if (selectionStopped(c)) return true;
   const r = reservation(c, true);
   const block = r && readJson(join(c.runState, 'harness-block.json'));
   const issue = c.issue ?? r?.issue;
   const affected = { ...c, issue };
-  const streak = updateCooldown(affected, /(?:^|\s)[\w-]+:69(?=\s|$)/.test(stage));
   if (r && readJson(join(c.runState, 'ci-deadline-alert.json'))) return true;
   const ci = r && stage === 'CI deadline (124)' && readJson(join(c.runState, 'pr-ci.json'));
   const remote = ci?.pr ? `PR: https://github.com/${c.config.repo}/pull/${ci.pr} (${ci.head})\nConfirm remote merge state before recovery.\n` : '';
-  const cooldown = streak?.until ? `Consecutive exit-69 failures: ${streak.count} (capped at 5); automatic selection paused until ${new Date(streak.until).toISOString()}.\n` : '';
-  if (cooldown) process.stderr.write(`workflow-kit: #${issue}: ${cooldown}`);
-  const detail = `Stage: ${stage}\n${remote}${block ? `${block.kind}: ${block.summary}\n` : ''}${cooldown}Run artifacts: ${c.runState}`;
+  const detail = `Stage: ${stage}\n${remote}${block ? `${block.kind}: ${block.summary}\n` : ''}Run artifacts: ${c.runState}`;
   enqueueRca(affected, 'infrastructure', detail, stage);
   return true;
 }
@@ -423,11 +522,6 @@ export function infrastructure(c, stage = c.values.stage ?? 'unknown') {
 export function pruneRun(c) {
   try { prune([c.state, c.dag, c.runId]); }
   catch (error) { console.error(`workflow-kit prune (best effort): ${error.message}`); }
-}
-
-function completeDelivery(c, action) {
-  const issue = withRun(c, r => { action(r); return r.issue; });
-  updateCooldown({ ...c, issue }, false);
 }
 
 export function delivery(args) {
@@ -439,7 +533,7 @@ export function delivery(args) {
     case 'prepare': return withRun(c, prepareRun);
     case 'cleanup': return cleanup(c);
     case 'infrastructure': infrastructure(c); return;
-    case 'close': return completeDelivery(c, r => {
+    case 'close': return withRun(c, r => {
       const ledger = readJson(join(r.runState, 'attempt-ledger.json'));
       const commit = ledger?.result?.commit;
       requireThat(ledger?.result?.outcome === 'pass' && oid.test(commit) && (!r.values.commit || r.values.commit === commit), 'No confirmed delivery to close');
@@ -450,15 +544,17 @@ export function delivery(args) {
       commentOnce(r, 'delivered', `Delivered to ${r.config.base} at ${commit} via Dagu run ${r.runId}.${pending}`);
       issueClose(r);
     });
-    case 'escalate': return completeDelivery(c, r => {
+    case 'escalate': return withRun(c, r => {
       const ledger = readJson(join(r.runState, 'attempt-ledger.json'));
       requireThat(['blocked', 'exhausted'].includes(ledger?.result?.outcome), 'No terminal rejection to escalate');
       if (ledger.result.outcome === 'blocked' && ledger.result.stage === 'acceptance_planning') {
         // Clarification belongs to the issue owner. This is not an RCA-releasable
         // hold, and delivery must not rewrite the issue to resolve it.
-        blockIssue(r);
-        commentOnce(r, 'blocked', `Delivery held before implementation: ${ledger.summary}\n\n` +
-          `Clarify the acceptance criteria before releasing the hold. Dagu run ${r.runId}.`);
+        const queue = dirname(gateDir());
+        directory(queue, { create: true });
+        const key = createHash('sha256').update(`${r.config.repo}:${r.dag}:${r.runId}:${r.issue}`).digest('hex');
+        planningStop(r, join(queue, `planning-stop-${key}.json`), { lane: r.config.name, dag: r.dag,
+          runId: r.runId, issue: r.issue, summary: ledger.summary });
         return;
       }
       const block = ledger.result.outcome === 'blocked' && readJson(join(r.runState, 'harness-block.json'));

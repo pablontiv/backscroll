@@ -23,28 +23,126 @@ if [[ -n "$context_flag" ]]; then set -- "$context_flag" "$@"; fi
 
 profile=${A4S_PI_PROFILE:-}
 unset A4S_PI_PROFILE
-for name in "${!DAGU_@}" "${!DAG_RUN_@}"; do unset "$name"; done
+delivery=${A4S_PI_DELIVERY:-}
+unset A4S_PI_DELIVERY
+scratch=
 case "${SANDBOX_MODE:-none}" in
-  none) set -- pi "$@" ;;
+  none)
+    if [[ -n ${DAGU_DIR:-} && -n ${ATTEMPT_ID:-} ]]; then
+      shim=$(readlink -f -- "$0") || exit 69
+      scratch=$(node "${shim%/*}/../cli.mjs" pi-scratch "$DAGU_DIR" "$ATTEMPT_ID" </dev/null) || exit 69
+    else
+      scratch=$(mktemp -d /var/tmp/a4s-pi.XXXXXXXX) || exit 69
+    fi
+    export TMPDIR="$scratch"
+    runner=(pi)
+    ;;
   sbx)
     case "$profile" in
       agent-dev|agent-ro) ;;
       *) echo 'pi shim: A4S_PI_PROFILE must be agent-dev or agent-ro' >&2; exit 64 ;;
     esac
     command -v sbx >/dev/null || { echo 'pi shim: sbx is required for SANDBOX_MODE=sbx' >&2; exit 69; }
-    set -- sbx "$profile" -- pi "$@"
+    runner=(sbx "$profile" -- pi)
     ;;
   *) echo 'pi shim: SANDBOX_MODE must be none or sbx' >&2; exit 64 ;;
 esac
-
 # Stream stderr to Dagu without touching stdout. Drain tee before matching.
-stderr=$(mktemp) || exec "$@"
-trap 'rm -f -- "$stderr"' EXIT
+if [[ -n "$scratch" ]]; then
+  stderr=$scratch/stderr
+else
+  stderr=$(mktemp) || stderr=
+fi
+
+# Lanes opt in with their collector. The explicit extension exports only
+# measurements from Pi's in-memory session without changing print mode.
+collector=${A4S_PI_TELEMETRY_COLLECTOR:-}
+unset A4S_PI_TELEMETRY_COLLECTOR A4S_PI_USAGE_FILE A4S_PI_ROUTE_MODEL A4S_PI_ROUTE_EFFORT
+telemetry=
+route_record=
+finish() {
+  local status=$?
+  if [[ -n $route_record ]]; then
+    node "$route_helper" finish "$route_record" "$stderr.usage" "$status" </dev/null || {
+      if [[ $status == 0 ]]; then status=69; fi
+    }
+  fi
+  if [[ -n $telemetry ]]; then
+    node "$collector" finish "$telemetry" "$status" </dev/null >/dev/null || echo 'pi launcher: agent telemetry is incomplete' >&2
+  fi
+  if [[ -n $scratch ]]; then rm -rf -- "$scratch" || true
+  elif [[ -n $stderr ]]; then rm -f -- "$stderr" "$stderr.usage" || true
+  fi
+  exit "$status"
+}
+trap finish EXIT
+if [[ -n ${A4S_PI_ROLE:-} ]]; then
+  [[ -n $stderr ]] || { echo 'Routing paused: could not allocate Pi measurements.' >&2; exit 69; }
+  shim=$(readlink -f -- "$0") || exit 69
+  route_helper=${shim%/*}/../lib/pi-route.mjs
+  usage_extension=${shim%/*}/../lib/pi-usage.ts
+  [[ -r $route_helper && -r $usage_extension ]] || { echo 'Routing paused: Pi route support is unavailable.' >&2; exit 69; }
+  plan=$(node "$route_helper" plan "$@" </dev/null) || exit 69
+  mapfile -t selection <<< "$plan"
+  [[ ${#selection[@]} == 3 ]] || exit 69
+  route_record=${selection[2]}
+  export A4S_PI_ROUTE_MODEL=${selection[0]} A4S_PI_ROUTE_EFFORT=${selection[1]} A4S_PI_USAGE_FILE="$stderr.usage"
+  set -- --extension "$usage_extension" --model "$A4S_PI_ROUTE_MODEL" --thinking "$A4S_PI_ROUTE_EFFORT" "$@"
+fi
+unset A4S_PI_ROLE A4S_PI_LANE A4S_PI_ROUTE_DIR A4S_PI_AUTHOR_MODELS
+if [[ $delivery == 1 ]]; then
+  shim=$(readlink -f -- "$0") || exit 69
+  extension=${shim%/*}/../lib/pi-delivery.ts
+  [[ -r $extension ]] || { echo 'pi shim: delivery extension is unavailable' >&2; exit 69; }
+  set -- --extension "$extension" "$@"
+fi
+if [[ -n $collector ]]; then
+  for arg in "$@"; do
+    [[ $arg != -- ]] || break
+    [[ $arg == --no-session ]] || continue
+    if [[ -n $stderr ]] && shim=$(readlink -f -- "$0") && extension=${shim%/*}/../lib/pi-usage.ts && [[ -r $extension ]] &&
+      telemetry=$(node "$collector" start-ephemeral "$stderr.usage" "$@" </dev/null); then
+      export A4S_PI_USAGE_FILE="$stderr.usage"
+      if [[ -z $route_record ]]; then set -- --extension "$extension" "$@"; fi
+    else
+      telemetry=
+      echo 'pi launcher: agent telemetry is unavailable' >&2
+    fi
+    break
+  done
+fi
+unset A4S_PI_TELEMETRY_RUN_ID
+for name in "${!DAGU_@}" "${!DAG_RUN_@}"; do unset "$name"; done
+set -- "${runner[@]}" "$@"
+[[ -n $stderr ]] || exec "$@"
 exec {capture}> >(tee "$stderr" >&2)
 tee_pid=$!
 rc=0
-"$@" 2>&"$capture" {capture}>&- || rc=$?
-exec {capture}>&-
+if [[ -n "$scratch" ]]; then
+  # Wait on an asynchronous child so Bash can forward a Dagu cancellation
+  # and clean up even when only the launcher receives the signal.
+  child=
+  interrupted() {
+    if [[ -n "$child" ]]; then
+      kill -TERM "$child" 2>/dev/null || true
+      wait "$child" || true
+    fi
+    exit "$1"
+  }
+  trap 'interrupted 129' HUP
+  trap 'interrupted 130' INT
+  trap 'interrupted 143' TERM
+  exec {input}<&0
+  "$@" <&"$input" {input}<&- 2>&"$capture" {capture}>&- &
+  child=$!
+  exec {input}<&-
+  exec {capture}>&-
+  wait "$child" || rc=$?
+  child=
+else
+  "$@" 2>&"$capture" {capture}>&- || rc=$?
+  exec {capture}>&-
+fi
 wait "$tee_pid" || exit "$rc"
 
 # A watchdog abort takes precedence over any incidental provider errors.

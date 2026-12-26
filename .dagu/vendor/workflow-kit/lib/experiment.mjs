@@ -2,11 +2,12 @@ import { readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { atomicWrite, directory, EXIT, KitError, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
 import { context, emit, readBytes, readFile, readJson, writeJson } from './lane.mjs';
-import { cleanup, commentOnce, holdIssueForRca, hook, infrastructure, issueClose, notifyEscalation, notifyRun, prepareRun, pruneRun, reserve, selectRun, withRun } from './delivery.mjs';
+import { cleanup, commentOnce, holdIssueForRca, hook, gh, infrastructure, issueClose, issueView, notifyEscalation, notifyRun, prepareRun, pruneRun, reserve, selectRun, withRun } from './delivery.mjs';
 import { readBlock, stageHandoff } from './attempt.mjs';
 import { readReport, unsafeText } from './experiment-report.mjs';
 import { deliveryRoutes } from './routing.mjs';
 import { checkDecision, evidenceDigest, matchesEvidence } from './review.mjs';
+import { expectedDeferral, reconcileEffect, sameDeferral } from './recovery.mjs';
 
 const reasons = new Map([
   ['VERDICT: FAIL evidence', 'Evidence or method does not address the success criterion.'],
@@ -68,9 +69,9 @@ function advance(c) {
       }
       const snapshot = readFile(join(c.runState, 'issue.json'));
       const files = { 'issue.json': snapshot };
-      stageHandoff(c, prepared.base_commit, runner, 'experiment-runner', 'Run the requested experiment only within lane authorization. Write report.md in the runner session, not the checkout. Start with VERDICT: PASS, FAIL, or INCONCLUSIVE; then Summary:, a blank line, and evidence. Include BINARY EVIDENCE: where the lane requests it.', files);
+      stageHandoff(c, prepared.base_commit, runner, 'experiment-runner', 'Run the requested experiment only within lane authorization. Write report.md in the runner session, not the checkout. Start with VERDICT: PASS, FAIL, or INCONCLUSIVE; then Summary:, a blank line, and evidence. Include BINARY EVIDENCE: where the lane requests it. For an anticipated INCONCLUSIVE, list each missing prerequisite on a Missing prerequisite: line using the exact wording of the issue’s Expected INCONCLUSIVE if missing: lines.', files);
       const seal = c.config.experimentLiveHost ? ' Complete the lane-required live checks, including teardown verification, before approving; file review is not a substitute. Include REPORT SHA256: <hex> before your final verdict.' : '';
-      stageHandoff(c, prepared.base_commit, review, 'experiment-reviewer', `Independently review the staged report and offline check status. Use flags.txt as a hint, not a verdict; check the whole report for unsafe public disclosure. Never run candidate files on the host. Give VERDICT: PASS, VERDICT: FAIL [evidence|verdict|privacy], or a structured BLOCKED verdict.${seal}`, files);
+      stageHandoff(c, prepared.base_commit, review, 'experiment-reviewer', `Independently review the staged report and offline check status. Use flags.txt as a hint, not a verdict; check the whole report for unsafe public disclosure. Reject contradictory evidence, including any Missing prerequisite: list that omits another actual blocker or contradicts the observations. Never run candidate files on the host. Give VERDICT: PASS, VERDICT: FAIL [evidence|verdict|privacy], or a structured BLOCKED verdict.${seal}`, files);
       return transition('rendered', { models, liveHost: c.config.experimentLiveHost }, { runner_dir: runner, review_dir: review, reviewer_session: join(c.sessions, 'reviewer'),
         runner_model: models.impl_model, reviewer_model: models.qa_model });
     }
@@ -119,7 +120,7 @@ function advance(c) {
       return transition('offline_checked', { offline: status }, { status });
     }
     case 'decide': {
-      phase('offline_checked', 'rejected');
+      phase('offline_checked', 'rejected', 'deferring', 'deferred');
       if (state.phase === 'rejected') return emit({ verdict: 'exhausted' });
       const output = response();
       const block = readBlock(c, 'review_report', artifact);
@@ -132,8 +133,29 @@ function advance(c) {
         reasons.get(decision) ?? 'Reviewer did not return an accepted verdict line.', 'independent review');
       requireThat(matchesEvidence(readBytes(join(review, 'report.md'), stagedLimit), state.digest),
         'Staged report changed during review', EXIT.unavailable);
-      approved();
+      const report = approved();
       if (state.verdict === 'INCONCLUSIVE') {
+        const snapshot = readJson(join(c.runState, 'issue.json'));
+        const url = `https://github.com/${c.config.repo.toLowerCase()}/issues/${c.issue}`;
+        const expected = snapshot?.url?.toLowerCase() === url && snapshot.number === Number(c.issue) && typeof snapshot.body === 'string' &&
+          expectedDeferral({ url, runId: c.runId, base: prepared.base_commit, body: snapshot.body, report, digest: state.digest,
+            offline: state.offline, live });
+        if (state.phase === 'deferring' || state.phase === 'deferred') {
+          requireThat(sameDeferral(state.deferral, expected), 'Retained expected outcome no longer matches', EXIT.reject);
+          if (state.phase === 'deferred') return emit({ verdict: 'deferred' });
+        }
+        if (expected) {
+          const identity = { url, runId: c.runId, base: prepared.base_commit, digest: state.digest, issueDigest: expected.issueDigest };
+          reconcileEffect(identity, state.deferClaim, () => {
+            const issue = issueView(c, 'number,url,state,body,labels');
+            requireThat(issue?.number === Number(c.issue) && issue.url?.toLowerCase() === url && issue.state === 'OPEN' &&
+              issue.body === snapshot.body && Array.isArray(issue.labels) && issue.labels.every(label => typeof label?.name === 'string'),
+            'Issue changed before expected outcome could be deferred', EXIT.reject);
+            return issue.labels.some(label => label.name.toLowerCase() === 'deferred') ? 'done' : 'missing';
+          }, receipt => writeJson(stateFile, { ...state, phase: 'deferring', deferral: expected, deferClaim: receipt }),
+          () => gh(c, ['issue', 'edit', url, '--add-label=deferred']));
+          return transition('deferred', { baseCommit: prepared.base_commit, deferral: expected }, { verdict: 'deferred' });
+        }
         return transition('inconclusive', { reason: 'Approved INCONCLUSIVE experiment routed to RCA', step: 'inconclusive' },
           { verdict: 'INCONCLUSIVE' });
       }

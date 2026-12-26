@@ -1,10 +1,23 @@
-import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readBytes, readJson, writeJson } from './lane.mjs';
 import { atomicWrite, directory, EXIT, identifier, KitError, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
 import { evidenceDigest, matchesEvidence } from './review.mjs';
 
-const scripts = ['experiment.sh', 'fixture.sh'];
+const scripts = ['experiment.sh', 'fixture.sh', 'controls.sh'];
+const controls = [['pass', EXIT.pass], ['fail', EXIT.reject]];
+export const probeInstructions = [
+  'Reuse suitable existing checks first: review gate.log and look for existing tests or reviewed fixtures before writing new checks.',
+  'Author three Bash scripts in the session directory without executing them (this supersedes any two-script instructions below).',
+  'Use experiment.sh for the assertion and fixture.sh for shared setup (even if a no-op).',
+  'Use controls.sh, called with pass or fail from a fresh empty subject directory, to prepare independent fixtures exercising the same original criterion.',
+  'Controls should differ only as needed to make the behavior satisfy or violate the criterion. Do not copy from or depend on the candidate for control setup.',
+  'The workflow runs the same assertion with CANDIDATE_DIR and a fresh EXPERIMENT_DIR for each control and then for the disposable candidate copy.',
+  'Assert the same behavior on every subject; do not branch on a control label or substitute fixture output for the behavior under test.',
+  'Return 0 for pass, 10 for a confirmed mismatch, and 69 or 75 for an unavailable or transient prerequisite.',
+  'The passing control must return 0 and the failing control must return 10 before the candidate is run.',
+  'On repair edit only the files authorized by experiment.log and preserve the original expected behavior.',
+].join(' ');
 const scriptLimit = 64 * 1024;
 const logLimit = 128 * 1024;
 const rounds = ['original', 'repair'];
@@ -46,20 +59,28 @@ export function probeEvidence(dir) {
   const root = evidenceDir(dir);
   const files = {};
   const runs = {};
+  const issues = [];
   for (const name of rounds) {
     const round = join(root, name);
     if (!lstat(round)) continue;
+    const artifacts = {};
     runs[name] = { ...readJson(join(round, 'inputs.json')), phases: readJson(join(round, 'phases.json')) ?? [],
-      result: readJson(join(round, 'result.json')) ?? null };
+      result: readJson(join(round, 'result.json')) ?? null, artifacts };
     for (const script of scripts) {
       const path = join(round, script);
       const bytes = lstat(path) ? readBytes(path, scriptLimit) : undefined;
       const input = runs[name].scripts?.[script];
-      if (input) requireThat(bytes ? matchesEvidence(bytes, input.sha256) : !input.sha256,
-        'Retained experiment snapshot changed', EXIT.unavailable);
-      if (bytes) files[`experiment-${name}-${script}`] = bytes;
+      if (runs[name].scripts && (!input || !snapshotMatches(bytes, input))) {
+        issues.push(`Retained experiment snapshot changed: ${name}/${script}`);
+      } else if (bytes) {
+        artifacts[script] = `experiment-${name}-${script}`;
+        files[artifacts[script]] = bytes;
+      }
     }
-    if (lstat(join(round, 'execution.log'))) files[`experiment-${name}.log`] = logPreview(join(round, 'execution.log'));
+    if (lstat(join(round, 'execution.log'))) {
+      artifacts.log = `experiment-${name}.log`;
+      files[artifacts.log] = logPreview(join(round, 'execution.log'));
+    }
   }
   const final = runs.repair ? 'repair' : runs.original ? 'original' : null;
   const changed = runs.original && runs.repair ? Object.fromEntries(scripts.map(script => {
@@ -68,12 +89,18 @@ export function probeEvidence(dir) {
     const comparable = before && after && ![before.state, after.state].includes('invalid');
     return [script, comparable ? before.state !== after.state || before.sha256 !== after.sha256 : null];
   })) : null;
-  files['experiment-evidence.json'] = `${JSON.stringify({ version: 1, final, changed, runs }, null, 2)}\n`;
-  const log = Object.keys(runs).map(name => `==> ${name}: ${runs[name].result?.summary ?? 'incomplete'}\n${files[`experiment-${name}.log`] ?? ''}`).join('\n');
-  return { files, log };
+  files['experiment-evidence.json'] = `${JSON.stringify({ version: 1, final, changed, runs, issues }, null, 2)}\n`;
+  const log = [...issues, ...Object.keys(runs).map(name =>
+    `==> ${name}: ${runs[name].result?.summary ?? 'incomplete'}\n${files[`experiment-${name}.log`] ?? ''}`)].join('\n');
+  return { files, log, issues, assertionChanged: changed?.['experiment.sh'] === true };
 }
 
-export function stageProbeAuthor(c, author, revalidate) {
+function snapshotMatches(bytes, input) {
+  if (!bytes) return ['missing', 'invalid'].includes(input.state) && input.sha256 === undefined;
+  return input.state === (bytes.length ? 'present' : 'empty') && input.bytes === bytes.length && matchesEvidence(bytes, input.sha256);
+}
+
+export function stageProbeAuthor(c, author, revalidate, issueDigest) {
   for (const name of [...scripts, 'experiment.log']) rmSync(join(author, name), { force: true });
   const reuse = revalidate && readJson(join(c.runState, reuseFile));
   if (!reuse) return 'author';
@@ -83,47 +110,81 @@ export function stageProbeAuthor(c, author, revalidate) {
   const result = readJson(join(round, 'result.json'));
   requireThat(result?.outcome === 'pass', 'Reusable experiment did not pass', EXIT.unavailable);
   const inputs = readJson(join(round, 'inputs.json'));
-  for (const name of scripts) {
+  // Pre-control evidence cannot validate a new candidate. Author fresh inputs.
+  if (inputs?.issueDigest === undefined && !inputs?.scripts?.['controls.sh']) return 'author';
+  requireThat(inputs?.issueDigest === issueDigest, 'Reusable experiment criterion changed', EXIT.unavailable);
+  const snapshots = scripts.map(name => {
     const bytes = readBytes(join(round, name), scriptLimit);
-    requireThat(matchesEvidence(bytes, inputs?.scripts[name]?.sha256), 'Reusable experiment snapshot changed', EXIT.unavailable);
-    atomicWrite(join(author, name), bytes);
-  }
+    const input = inputs.scripts?.[name];
+    requireThat(input?.state === 'present' && snapshotMatches(bytes, input), 'Reusable experiment snapshot changed', EXIT.unavailable);
+    return /** @type {const} */ ([name, bytes]);
+  });
+  for (const [name, bytes] of snapshots) atomicWrite(join(author, name), bytes);
   return 'reuse';
 }
 
-export function executeProbe({ c, dir, retry, author, repairEnabled, readBlock }) {
+export function executeProbe({ c, dir, retry, author, issueDigest, repairEnabled, readBlock }) {
   requireThat(!c.config.experimentLiveHost, 'Split inline experiments do not run live-host probes', EXIT.usage);
   const root = evidenceDir(dir);
   directory(root, { create: true });
   const round = join(root, retry ? 'repair' : 'original');
   const resultFile = join(round, 'result.json');
   const original = join(root, 'original');
-  if (retry) requireThat(repairEnabled && readJson(join(original, 'result.json'))?.outcome === 'repair', 'No fixture repair authorized');
-  if (lstat(round)) return readJson(resultFile) ?? {
-    outcome: 'infrastructure', status: EXIT.unavailable, summary: 'Experiment execution interrupted; retained partial evidence',
-  };
+  const originalResult = retry ? readJson(join(original, 'result.json')) : null;
+  if (retry) requireThat(repairEnabled && originalResult?.outcome === 'repair', 'No probe repair authorized');
+  if (lstat(round)) {
+    const retained = readJson(resultFile);
+    if (!retained) return { outcome: 'infrastructure', status: EXIT.unavailable,
+      summary: 'Experiment execution interrupted; retained partial evidence' };
+    if (['pass', 'candidate'].includes(retained.outcome)) {
+      const inputs = readJson(join(round, 'inputs.json'));
+      const exits = readJson(join(round, 'phases.json')) ?? [];
+      if (inputs?.issueDigest !== issueDigest || !controls.every(([control, exit]) =>
+        exits.some(phase => phase.phase === `control-${control}-assertion` && phase.exit === exit))) {
+        return { outcome: 'invalid', status: EXIT.malformed, summary: 'Retained experiment verdict lacks valid control evidence.' };
+      }
+    }
+    return retained;
+  }
   mkdirSync(round, { mode: 0o700 });
   const phases = [];
   let fd;
   let result;
   /** @param {string} outcome @param {string} summary @param {number} [status] */
   const finish = (outcome, summary, status = EXIT.reject) => ({ outcome, summary, status, phases });
-  const badFixture = summary => finish(!retry && repairEnabled ? 'repair' : 'invalid', summary);
+  const badScript = (repairTarget, summary) => !retry && repairEnabled
+    ? { ...finish('repair', summary), repairTarget }
+    : finish('invalid', summary, EXIT.malformed);
   try {
     const inputs = Object.fromEntries(scripts.map(name => [name, retainScript(author, round, name)]));
-    writeJson(join(round, 'inputs.json'), { scripts: inputs });
+    writeJson(join(round, 'inputs.json'), { scripts: inputs, issueDigest });
     fd = openSync(join(round, 'execution.log'), 'wx', 0o600);
+    for (const issue of [join(c.runState, 'issue.json'), join(author, 'issue.json')]) {
+      requireThat(matchesEvidence(readBytes(issue), issueDigest), 'Original experiment criterion changed or digest is invalid', EXIT.unavailable);
+    }
+    const snapshots = Object.fromEntries(scripts.filter(name => inputs[name].sha256).map(name => {
+      const bytes = readBytes(join(round, name), scriptLimit);
+      requireThat(snapshotMatches(bytes, inputs[name]), `Experiment snapshot changed: ${name}`, EXIT.unavailable);
+      return [name, bytes];
+    }));
     const block = readBlock();
     if (block) result = finish('blocked', block.summary);
     else if (retry) {
-      const initial = readJson(join(original, 'inputs.json')).scripts;
-      if (inputs['experiment.sh'].sha256 !== initial['experiment.sh'].sha256 || inputs['experiment.sh'].state !== 'present') {
-        result = finish('invalid', 'Fixture repair changed or removed the original assertion; nothing was rerun.');
-      } else if (inputs['fixture.sh'].sha256 === initial['fixture.sh'].sha256 && inputs['fixture.sh'].state === initial['fixture.sh'].state) {
-        result = finish('invalid', 'Fixture repair left the fixture unchanged; nothing was rerun.');
+      const initial = readJson(join(original, 'inputs.json'));
+      requireThat(initial?.issueDigest === issueDigest, 'Original repair criterion changed or digest is invalid', EXIT.unavailable);
+      for (const name of scripts) {
+        const path = join(original, name);
+        requireThat(initial.scripts?.[name] && snapshotMatches(lstat(path) ? readBytes(path, scriptLimit) : undefined, initial.scripts[name]),
+          `Original experiment snapshot changed: ${name}`, EXIT.unavailable);
+      }
+      const changed = scripts.filter(name => inputs[name].sha256 !== initial.scripts[name].sha256 || inputs[name].state !== initial.scripts[name].state);
+      const allowed = originalResult.repairTarget === 'assertion' ? ['experiment.sh', 'fixture.sh']
+        : originalResult.repairTarget === 'controls' ? ['controls.sh'] : ['fixture.sh'];
+      if (!changed.length || changed.some(name => !allowed.includes(name))) {
+        result = badScript(originalResult.repairTarget, 'Repair made no authorized change or changed protected probe inputs; nothing was rerun.');
       }
     }
-    if (!result) result = execute(inputs);
+    if (!result) result = execute(inputs, snapshots);
   } catch (error) {
     const status = [EXIT.transient, EXIT.deadline].includes(error.status) ? error.status : EXIT.unavailable;
     result = finish('infrastructure', 'Experiment could not complete; see private execution evidence.', status);
@@ -134,7 +195,7 @@ export function executeProbe({ c, dir, retry, author, repairEnabled, readBlock }
   }
   return result;
 
-  function execute(inputs) {
+  function execute(inputs, snapshots) {
     function command(phase, program, args, cwd, env) {
       const record = { phase, exit: null };
       phases.push(record);
@@ -150,34 +211,57 @@ export function executeProbe({ c, dir, retry, author, repairEnabled, readBlock }
       }
       return status;
     }
-    if (inputs['experiment.sh'].state !== 'present') {
-      return finish('invalid', 'Missing, empty or invalid assertion.');
+    for (const [script, target] of [['experiment.sh', 'assertion'], ['fixture.sh', 'fixture'], ['controls.sh', 'controls']]) {
+      if (inputs[script].state !== 'present') return badScript(target, `Missing, empty or invalid ${script}.`);
+      if (command(`${target}-syntax`, 'bash', ['--noprofile', '--norc', '-n', join(round, script)], round, process.env) !== 0) {
+        return badScript(target, `${script} has invalid shell syntax.`);
+      }
     }
-    return withTemporaryDaguHome(env => {
-      const workspace = mkdtempSync(join(dir, 'probe-'));
-      try {
-        const data = join(workspace, 'data');
-        mkdirSync(data);
-        const assertion = join(workspace, 'experiment.sh');
-        const fixture = join(workspace, 'fixture.sh');
-        copyFileSync(join(round, 'experiment.sh'), assertion);
-        const shell = (phase, args, cwd = data, extra = {}) => command(phase, 'bash', ['--noprofile', '--norc', ...args], cwd,
-          { ...env, EXPERIMENT_DIR: data, ...extra });
-        if (shell('assertion-syntax', ['-n', assertion]) !== 0) return finish('invalid', 'Assertion has invalid shell syntax.');
-        if (inputs['fixture.sh'].state !== 'present') return badFixture('Missing, empty or invalid fixture.');
-        copyFileSync(join(round, 'fixture.sh'), fixture);
-        if (shell('fixture-syntax', ['-n', fixture]) !== 0) return badFixture('Fixture has invalid shell syntax.');
-        if (shell('fixture', [fixture]) !== 0) return badFixture('Fixture setup failed before running the assertion.');
-        const candidate = join(workspace, 'candidate');
-        mkdirSync(candidate);
-        requireThat(command('copy-candidate', 'cp', ['-a', '--reflink=auto', '--', `${c.path}/.`, candidate], data, env) === 0,
-          'Could not copy validated candidate', EXIT.unavailable);
-        copyFileSync(join(round, 'experiment.sh'), assertion);
-        const status = shell('assertion', [assertion], candidate, { CANDIDATE_DIR: candidate });
-        if (status === EXIT.pass) return finish('pass', 'Experiment assertion passed.', EXIT.pass);
-        if (status === EXIT.reject) return finish('candidate', 'Experiment assertion rejected the candidate.');
-        return finish('invalid', 'Assertion failed without a candidate verdict.');
-      } finally { rmSync(workspace, { recursive: true, force: true }); }
-    });
+    const verdicts = controls.map(([control, expected]) => ({ control, expected, ...exercise(control) }));
+    const setupFailure = verdicts.find(verdict => verdict.failure);
+    if (setupFailure) return setupFailure.failure;
+    const badControls = verdicts.filter(({ status, expected }) => status !== expected);
+    if (badControls.length) return badScript('assertion', `Control verdicts did not validate the assertion: ${badControls.map(
+      ({ control, expected, status }) => `${control} expected ${expected}, got ${status}`).join('; ')}.`);
+    const { status, failure } = exercise();
+    if (failure) return failure;
+    if (status === EXIT.pass) return finish('pass', 'Experiment assertion passed.', EXIT.pass);
+    if (status === EXIT.reject) return finish('candidate', 'Validated experiment assertion rejected the candidate.');
+    return badScript('assertion', 'Assertion failed without a candidate verdict.');
+
+    function exercise(control = undefined) {
+      return withTemporaryDaguHome(env => {
+        const workspace = mkdtempSync(join(dir, 'probe-'));
+        try {
+          // Give each subject its own fixture, tool state and module boundary.
+          writeFileSync(join(workspace, 'package.json'), '{"type":"commonjs"}\n');
+          const data = join(workspace, 'data');
+          const subject = join(workspace, 'candidate');
+          mkdirSync(data);
+          mkdirSync(subject);
+          const prefix = control ? `control-${control}-` : '';
+          const shell = (phase, args, cwd, extra = {}) => command(`${prefix}${phase}`, 'bash', ['--noprofile', '--norc', ...args], cwd,
+            { ...env, EXPERIMENT_DIR: data, ...extra });
+          const fixture = join(workspace, 'fixture.sh');
+          writeFileSync(fixture, snapshots['fixture.sh']);
+          if (shell('fixture', [fixture], data) !== 0) {
+            return { failure: badScript('fixture', 'Fixture setup failed before running the assertion.') };
+          }
+          if (control) {
+            const setup = join(workspace, 'controls.sh');
+            writeFileSync(setup, snapshots['controls.sh']);
+            if (shell('setup', [setup, control], subject, { CANDIDATE_DIR: subject }) !== 0) {
+              return { failure: badScript('controls', `Could not prepare the ${control} control.`) };
+            }
+          } else {
+            requireThat(command('copy-candidate', 'cp', ['-a', '--reflink=auto', '--', `${c.path}/.`, subject], data, env) === 0,
+              'Could not copy validated candidate', EXIT.unavailable);
+          }
+          const assertion = join(workspace, 'experiment.sh');
+          writeFileSync(assertion, snapshots['experiment.sh']);
+          return { status: shell('assertion', [assertion], subject, { CANDIDATE_DIR: subject }) };
+        } finally { rmSync(workspace, { recursive: true, force: true }); }
+      });
+    }
   }
 }

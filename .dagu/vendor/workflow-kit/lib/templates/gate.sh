@@ -5,7 +5,7 @@ cd -- "$DIR/.."
 
 verify() {
   version="$(sed -n 's/^KIT_VERSION=//p' .dagu/lane.env)"
-  [[ $version =~ ^a4s@[a-f0-9]{40}$ ]] || return 69
+  [[ $version =~ ^(a4s|lane)@[a-f0-9]{40}$ ]] || return 69
   cmp -s .dagu/vendor/workflow-kit/VERSION <(printf '%s\n' "$version") || return 69
   sha256sum --quiet --strict -c .dagu/vendor/workflow-kit/SHA256SUMS || return 69
   test -x .dagu/vendor/workflow-kit/bin/pi || return 69

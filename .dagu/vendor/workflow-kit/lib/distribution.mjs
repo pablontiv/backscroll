@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import { checked, checkedBytes, EXIT, requireThat, text } from './runtime.mjs';
 
 export const prefix = 'packages/workflow-kit/';
+const payloadPaths = ['bin', 'cli.mjs', 'lib'].map(path => `${prefix}${path}`);
+export const isPayloadPath = path => typeof path === 'string' &&
+  payloadPaths.some(root => path === root || (root !== `${prefix}cli.mjs` && path.startsWith(`${root}/`)));
 export const vendorPath = '.dagu/vendor/workflow-kit';
 // `git -C` does not override inherited repository bindings (e.g. from a hook).
 export const gitEnv = { ...process.env };
@@ -15,7 +18,7 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 /** Read the exact payload used by sync, in canonical path order. */
 export function payload(root, sha) {
-  const tree = git(root, ['ls-tree', '-rz', sha, '--', `${prefix}bin`, `${prefix}cli.mjs`, `${prefix}lib`]);
+  const tree = git(root, ['ls-tree', '-rz', sha, '--', ...payloadPaths]);
   const files = tree.split('\0').filter(Boolean).map(entry => {
     const match = /^100(644|755) blob ([a-f0-9]{40})\t(.+)$/.exec(entry);
     requireThat(match && match[3].startsWith(prefix), 'Distribution must contain only regular Git blobs');
@@ -34,13 +37,16 @@ const byPath = (a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
 
 const isHex = (value, length) => typeof value === 'string' && value.length === length && /^[0-9a-f]+$/.test(value);
 
+// This identity covers paths, bytes and Git's regular/executable modes.
+export const payloadDigest = files => sha256([...files].sort(byPath).map(({ path, mode, bytes }) =>
+  `${mode.toString(8)} ${sha256(bytes)}  ${path}\n`).join(''));
+
 export function describeRelease(root, sourceCommit) {
   requireThat(isHex(sourceCommit, 40), 'Release sourceCommit must be a full lowercase Git commit ID');
   requireThat(git(root, ['rev-parse', '--verify', `${sourceCommit}^{commit}`]).trim() === sourceCommit,
     'Release sourceCommit must identify a commit');
   const files = payload(root, sourceCommit);
-  const digest = sha256(files.map(({ path, mode, bytes }) =>
-    `${mode.toString(8)} ${sha256(bytes)}  ${path}\n`).join(''));
+  const digest = payloadDigest(files);
   const pkg = JSON.parse(git(root, ['show', `${sourceCommit}:${prefix}package.json`]));
   requireThat(pkg.name === '@a4s/workflow-kit' && text(pkg.engines?.node), 'Invalid workflow-kit package metadata');
   return { sha256: digest, compatibility: { os: 'linux', node: pkg.engines.node }, files };

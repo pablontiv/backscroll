@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { directory, EXIT, options, requireThat, text } from './runtime.mjs';
 
 export const SCHEMA = 'a4s.agent-run';
-export const VERSION = 1;
+export const VERSION = 2;
 
 const oneOf = (...values) => value => values.includes(value);
 const nullable = check => value => value === null || check(value);
@@ -17,7 +17,7 @@ const instant = value => typeof value === 'string' && !Number.isNaN(Date.parse(v
 // A null measurement is unknown; zero is an observed zero.
 const shape = {
   schema: oneOf(SCHEMA),
-  version: oneOf(VERSION),
+  version: oneOf(1),
   run_id: name,
   attempt_id: name,
   step: name,
@@ -55,9 +55,16 @@ function problems(value, expected, path) {
   ];
 }
 
-/** Return every reason a record does not follow the v1 format. */
+const currentShape = {
+  ...shape,
+  version: oneOf(VERSION),
+  attempt_id: nullable(name),
+  usage: { ...shape.usage, first_turn_cache_write_tokens: nullable(count) },
+};
+
+/** Return every reason a record does not follow its version's format. */
 export function agentRunProblems(record) {
-  const found = problems(record, shape, 'record');
+  const found = problems(record, record?.version === VERSION ? currentShape : shape, 'record');
   if (found.length) return found;
   const { calls, coverage, retries, usage } = record;
   const rule = (ok, message) => { if (!ok) found.push(`record: ${message}`); };
@@ -67,7 +74,13 @@ export function agentRunProblems(record) {
     failed: code > 0 && code <= 128 && code !== 69 }[record.outcome], 'the outcome must match the exit code');
   rule(Object.values(calls).every(value => (value === null) === (coverage.session === 'missing')), 'calls are known only from a session');
   rule(calls.without_usage === null || calls.without_usage <= calls.agent + calls.auxiliary, 'more calls lack usage than were observed');
-  rule(Object.values(usage).every(value => (value === null) === (coverage.usage === 'missing')), 'token counts must be null exactly when usage is missing');
+  const { first_turn_cache_write_tokens: firstWrite, ...totals } = usage;
+  rule(Object.values(totals).every(value => (value === null) === (coverage.usage === 'missing')), 'token totals must be null exactly when usage is missing');
+  if (record.version === VERSION) {
+    rule(firstWrite === null || (calls.agent > 0 && totals.cache_write_tokens !== null && firstWrite <= totals.cache_write_tokens),
+      'first-turn cache writes must come from an observed turn and cannot exceed total cache writes');
+    rule(coverage.usage !== 'complete' || calls.agent === 0 || firstWrite !== null, 'complete turn usage needs a first-turn cache write count');
+  }
   rule(coverage.usage !== 'complete' || (coverage.session === 'complete' && calls.without_usage === 0), 'complete usage needs a complete session');
   rule((coverage.cache === 'missing') === (coverage.usage === 'missing'), 'cache coverage must follow usage coverage');
   rule((retries.provider === null) === (coverage.provider_retries === 'unavailable'), 'an unavailable provider retry count must be null');
@@ -80,12 +93,16 @@ export function agentRunProblems(record) {
 export function agentTelemetry(args) {
   const { values } = options(args, { 'run-state': { type: 'string' } });
   requireThat(text(values['run-state']), 'agent-telemetry --run-state DIR');
-  const attempts = join(values['run-state'], 'attempts');
-  directory(attempts);
+  const root = values['run-state'];
+  directory(root);
+  const attempts = join(root, 'attempts');
+  const dirs = [join(root, 'agent-telemetry')];
+  if (directory(attempts, { missing: true })) {
+    for (const attempt of readdirSync(attempts).sort()) dirs.push(join(attempts, attempt, 'agent-telemetry'));
+  }
   const records = [];
   let failed = false;
-  for (const attempt of readdirSync(attempts).sort()) {
-    const dir = join(attempts, attempt, 'agent-telemetry');
+  for (const dir of dirs) {
     if (!directory(dir, { missing: true })) continue;
     for (const file of readdirSync(dir).filter(entry => entry.endsWith('.json')).sort()) {
       let record;

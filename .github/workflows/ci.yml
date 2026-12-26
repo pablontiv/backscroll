@@ -49,21 +49,6 @@ jobs:
   gitleaks:
     uses: pablontiv/crossbeam/.github/workflows/gitleaks.yml@v2
 
-  queue-policy:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-          package-manager-cache: false
-      - name: Verify queue policy offline
-        run: bash .dagu/tests/queue-policy.test.sh
-
   durability:
     name: Native durability (${{ matrix.os }})
     if: github.event_name != 'pull_request'
@@ -121,7 +106,7 @@ jobs:
               bash tests/test-install-isolation.sh
 
   candidate:
-    needs: [ci, race, gitleaks, queue-policy]
+    needs: [ci, race, gitleaks]
     if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     permissions: {}
@@ -131,10 +116,9 @@ jobs:
           CI_RESULT: ${{ needs.ci.result }}
           RACE_RESULT: ${{ needs.race.result }}
           GITLEAKS_RESULT: ${{ needs.gitleaks.result }}
-          QUEUE_POLICY_RESULT: ${{ needs.queue-policy.result }}
         run: |
           set -euo pipefail
-          for result in "$CI_RESULT" "$RACE_RESULT" "$GITLEAKS_RESULT" "$QUEUE_POLICY_RESULT"; do
+          for result in "$CI_RESULT" "$RACE_RESULT" "$GITLEAKS_RESULT"; do
             if [[ "$result" != success ]]; then
               echo "::error::required candidate dependency was $result"
               exit 1
@@ -143,10 +127,10 @@ jobs:
 
   release:
     uses: pablontiv/crossbeam/.github/workflows/go-release.yml@v2
-    needs: [ci, race, gitleaks, queue-policy, durability, skill-install]
+    needs: [ci, race, gitleaks, durability, skill-install]
     if: github.event_name == 'push'
     with:
-      quality-gate-jobs: '["ci","race","gitleaks","queue-policy","durability","skill-install"]'
+      quality-gate-jobs: '["ci","race","gitleaks","durability","skill-install"]'
       binary-name: backscroll
     permissions:
       contents: write

@@ -37,15 +37,13 @@ export function checkRollup(rollup, required, acceptSkipped = false, statusConte
 export function requiredChecks(classic, rules, extra) {
   const required = new Map();
   const workflows = [];
-  let strict = false;
   function add(name, app) {
     valid(text(name) && (app == null || Number.isSafeInteger(app)) && !(app < -1), 'Malformed protected check');
     const id = app > 0 ? app : null;
     required.set(JSON.stringify([name, id]), { name, app: id });
   }
   if (classic !== null) {
-    valid(typeof classic?.strict === 'boolean' && Array.isArray(classic.contexts) && Array.isArray(classic.checks), 'Malformed classic branch protection');
-    strict = classic.strict;
+    valid(Array.isArray(classic?.contexts) && Array.isArray(classic.checks), 'Malformed classic branch protection');
     for (const check of classic.checks) add(check?.context, check?.app_id);
     for (const name of classic.contexts) if (!classic.checks.some(check => check.context === name)) add(name, null);
   }
@@ -54,8 +52,7 @@ export function requiredChecks(classic, rules, extra) {
     valid(text(rule?.type), 'Malformed effective branch rule');
     if (rule.type === 'required_status_checks') {
       const p = rule.parameters;
-      valid(typeof p?.strict_required_status_checks_policy === 'boolean' && Array.isArray(p.required_status_checks), 'Malformed ruleset status checks');
-      strict ||= p.strict_required_status_checks_policy;
+      valid(Array.isArray(p?.required_status_checks), 'Malformed ruleset status checks');
       for (const check of p.required_status_checks) add(check?.context, check?.integration_id);
     }
     if (rule.type === 'workflows') {
@@ -68,7 +65,7 @@ export function requiredChecks(classic, rules, extra) {
     }
   }
   for (const name of extra) if (![...required.values()].some(check => check.name === name)) add(name, null);
-  return { strict, required: [...required.values()], workflows };
+  return { required: [...required.values()], workflows };
 }
 
 /** Read remote base independently of the local tracking ref. */
@@ -218,36 +215,22 @@ function diagnoseFailures(failures, repo, candidate, log, ghOutput, buildkiteCom
   requireThat(!missing, 'CI diagnosis unavailable: failed hosted check has no usable log fetch path', EXIT.unavailable);
 }
 
-// All network calls, including confirmation, share the same monotonic budget.
-// Injection of the clock and transport lets the offline suite advance instantly.
-export function land(c, candidate, base, log, io = realIO) {
+function prSession(c, candidate, base, log, io, clock) {
   const config = c.config;
+  const branch = config.branchCI ? `${c.branch}-${candidate}` : c.branch;
   requireThat(oid.test(candidate) && oid.test(base), 'Expected validated candidate and base commits');
-  const budgetFile = join(c.runState, 'pr-ci-budget.json');
-  const priorBudget = readJson(budgetFile);
-  const budget = priorBudget?.candidate === candidate && priorBudget?.base === base
-    ? priorBudget : { candidate, base, start: io.now() };
-  const overall = budget.start + config.waitMs;
-  writeJson(budgetFile, budget);
-  let registration = budget.registration === undefined ? Infinity : budget.registration + config.registrationMs;
-  let registered = budget.registered === true;
-  const started = () => registered ? overall : Math.min(overall, registration);
-  const checkTime = () => {
-    if (io.now() < budget.start || io.now() >= started()) throw new KitError(EXIT.deadline,
-      !registered && registration < overall ? 'CI registration deadline expired' : 'CI wait deadline expired');
-  };
   const env = { ...gitEnv(), GH_PROMPT_DISABLED: '1' };
   function command(program, args, { cwd = c.path, allowFailure = false } = {}) {
-    checkTime();
-    // GNU timeout owns the process group, including git's transport children.
-    // Poll budgets may be large, so pass seconds rather than a JS timer value.
-    const remaining = Math.max(1, Math.ceil(started() - io.now()));
-    const result = io.command('timeout', ['--signal=KILL', `${remaining / 1000}s`, program, ...args], {
+    // The existing CI deadlines apply to waits, not draft publication.
+    clock?.checkTime();
+    const remaining = clock && Math.max(1, Math.ceil(clock.deadline() - io.now()));
+    const invocation = clock ? ['--signal=KILL', `${remaining / 1000}s`, program, ...args] : args;
+    const result = io.command(clock ? 'timeout' : program, invocation, {
       cwd, env: { ...env, GIT_CEILING_DIRECTORIES: cwd === c.runState ? dirname(c.runState) : process.env.GIT_CEILING_DIRECTORIES },
       stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
     });
-    checkTime();
-    if ([124, 137].includes(result.status) || result.signal === 'SIGKILL') throw new KitError(EXIT.deadline, 'CI command deadline expired');
+    clock?.checkTime();
+    if (clock && ([124, 137].includes(result.status) || result.signal === 'SIGKILL')) throw new KitError(EXIT.deadline, 'CI command deadline expired');
     requireThat(!result.error && !result.signal && ![125, 126, 127].includes(result.status), `Could not run ${program}`, EXIT.unavailable);
     if (!allowFailure && result.status !== 0) {
       log(result.stderr);
@@ -260,15 +243,19 @@ export function land(c, candidate, base, log, io = realIO) {
   const ghJson = args => json(gh(args).stdout);
   const prArgs = (operation, ...args) => ['pr', operation, ...args, '--repo', config.repo];
   const currentBase = () => assertBase(git(['ls-remote', '--exit-code', 'origin', `refs/heads/${config.base}`], undefined), config.base, base);
-  const headRef = `refs/heads/${c.branch}`;
-  const endpoints = `repos/${config.repo}`;
+  const headRef = `refs/heads/${branch}`;
   const prFile = join(c.runState, 'pr-ci.json');
-  const saved = readJson(prFile) ?? {};
+  const journal = readJson(prFile) ?? {};
+  const saved = !config.branchCI || journal.branch === branch ? journal : {};
+  const persist = data => writeJson(prFile, config.branchCI ? { ...data, branch } : data);
   let pr = saved.pr;
   valid(!pr || positive.test(pr), 'Invalid persisted PR number');
-  const view = () => ghJson(prArgs('view', String(pr), '--json', 'state,isCrossRepository,baseRefName,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit'));
+  const prFields = 'state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeCommit';
+  const view = (checks = false) => checks
+    ? ghJson(prArgs('view', String(pr), '--json', `${prFields},mergeStateStatus,statusCheckRollup`))
+    : ghJson(prArgs('view', String(pr), '--json', prFields));
   function identity(snapshot, head) {
-    valid(snapshot?.isCrossRepository === false && snapshot.baseRefName === config.base && snapshot.headRefName === c.branch &&
+    valid(snapshot?.isCrossRepository === false && snapshot.baseRefName === config.base && snapshot.headRefName === branch &&
       oid.test(snapshot.headRefOid) && (!head || snapshot.headRefOid === head), 'PR does not point at the validated branch and head');
   }
   function open(snapshot) {
@@ -277,35 +264,175 @@ export function land(c, candidate, base, log, io = realIO) {
   }
   function mergeable(snapshot) {
     requireThat(!['DIRTY', 'CONFLICTING'].includes(snapshot.mergeStateStatus), `Delivery PR is ${snapshot.mergeStateStatus}`, EXIT.reject);
-    valid(['CLEAN', 'BLOCKED', 'UNKNOWN', 'UNSTABLE', 'HAS_HOOKS', 'BEHIND'].includes(snapshot.mergeStateStatus), 'Unknown PR merge state');
+    valid(['CLEAN', 'BLOCKED', 'UNKNOWN', 'UNSTABLE', 'HAS_HOOKS', 'BEHIND', 'DRAFT'].includes(snapshot.mergeStateStatus), 'Unknown PR merge state');
   }
   function confirmed(snapshot) {
     identity(snapshot, candidate);
     valid(snapshot.state === 'MERGED' && oid.test(snapshot.mergeCommit?.oid), 'GitHub did not confirm the squash merge and commit');
     return snapshot.mergeCommit.oid;
   }
-  function findPR() {
-    const matches = ghJson(prArgs('list', '--head', c.branch, '--base', config.base, '--state', 'all', '--json', 'number,isCrossRepository'));
+  function findPR(headBranch = branch) {
+    const matches = ghJson(prArgs('list', '--head', headBranch, '--base', config.base, '--state', 'all', '--json', 'number,isCrossRepository'));
     valid(Array.isArray(matches) && matches.every(item => Number.isSafeInteger(item?.number) && item.number > 0 && typeof item.isCrossRepository === 'boolean'), 'Malformed PR search result');
     const ours = matches.filter(item => !item.isCrossRepository);
     valid(ours.length <= 1, 'Ambiguous delivery PR');
     return ours[0]?.number;
   }
-  requireThat(git(['rev-parse', 'HEAD'], undefined).trim() === candidate && git(['branch', '--show-current'], undefined).trim() === c.branch &&
-    !git(['status', '--porcelain', '-z'], undefined), 'Checkout changed after validation', EXIT.reject);
-  pr ??= findPR();
-  if (pr) {
-    const snapshot = view();
-    identity(snapshot);
-    if (snapshot.state === 'MERGED') return confirmed(snapshot);
-    // An old candidate may be DIRTY precisely because it is being corrected.
-    // Check the new pushed head's merge state before waiting on it.
+  function setDraft(draft, expectedHead) {
+    const result = gh(prArgs('ready', String(pr), ...(draft ? ['--undo'] : [])), { cwd: c.runState, allowFailure: true });
+    if (result.status !== 0) log(result.stderr);
+    const snapshot = view(!draft);
+    identity(snapshot, expectedHead);
     open(snapshot);
-    valid([saved.head, saved.pushing, candidate].includes(snapshot.headRefOid), 'PR head changed outside this run');
+    valid(snapshot.isDraft === draft, `Could not confirm the PR is ${draft ? 'a draft' : 'ready'}`);
+    return snapshot;
+  }
+  function validateCheckout() {
+    requireThat(git(['rev-parse', 'HEAD']).trim() === candidate && git(['branch', '--show-current']).trim() === c.branch &&
+      !git(['status', '--porcelain', '-z']), 'Checkout changed after validation', EXIT.reject);
+  }
+  function prepare(draft) {
+    if (!draft) validateCheckout();
+    pr ??= findPR();
+    if (pr) {
+      const snapshot = view(!draft);
+      identity(snapshot);
+      if (snapshot.state === 'MERGED') return confirmed(snapshot);
+      open(snapshot);
+      valid([saved.head, saved.pushing, candidate].includes(snapshot.headRefOid), 'PR head changed outside this run');
+      valid(typeof snapshot.isDraft === 'boolean', 'Missing PR draft state');
+      // A prior approved head may have been marked ready before a base move.
+      // Return its PR to draft before updating it with an unapproved head.
+      if (draft && !snapshot.isDraft) setDraft(true, snapshot.headRefOid);
+      if (!draft) {
+        // Record a PR found after an interrupted create before base movement
+        // can send the run to revalidation and retire this branch's PR.
+        if (config.branchCI) {
+          identity(snapshot, candidate);
+          persist({ pr, head: candidate });
+        }
+        currentBase();
+        // The previous head may be DIRTY precisely because it is being corrected.
+        if (snapshot.headRefOid === candidate) mergeable(snapshot);
+      }
+    } else if (!draft) currentBase();
+    git(['merge-base', '--is-ancestor', base, candidate]);
+  }
+  function remoteHead() {
+    const remote = git(['ls-remote', 'origin', headRef]).trimEnd();
+    const head = remote ? remote.split('\t')[0] : '';
+    valid(!remote || (oid.test(head) && remote === `${head}\t${headRef}`), 'Malformed remote head');
+    return head;
+  }
+  function publishHead() {
+    // Journal the intended push before it runs; recover an ambiguous response
+    // only when the remote branch already points at the identical candidate.
+    const head = remoteHead();
+    valid(head === (saved.head ?? '') || (head === saved.pushing && head === candidate), 'Remote delivery branch changed outside this run');
+    if (head !== candidate) {
+      persist({ ...saved, pr, pushing: candidate });
+      git(['push', `--force-with-lease=${headRef}:${head}`, 'origin', `${candidate}:${headRef}`]);
+    }
+    persist({ pr, head: candidate });
+  }
+  function verifyPublished() {
+    valid(saved.head === candidate && remoteHead() === candidate, 'Branch no longer points at the validated candidate');
+  }
+  function prepareBranch() {
+    validateCheckout();
     currentBase();
-    if (snapshot.headRefOid === candidate) mergeable(snapshot);
-  } else currentBase();
-  git(['merge-base', '--is-ancestor', base, candidate], undefined);
+    git(['merge-base', '--is-ancestor', base, candidate]);
+    if (journal.branch && journal.branch !== branch && journal.pr) {
+      // A base move after PR creation leaves an approved, now obsolete PR.
+      // Close it without ever updating its head to an unapproved candidate.
+      const oldPR = String(journal.pr);
+      valid(positive.test(oldPR) && oid.test(journal.head) && journal.branch === `${c.branch}-${journal.head}`, 'Invalid previous branch CI journal');
+      const oldView = () => {
+        const snapshot = ghJson(prArgs('view', oldPR, '--json', prFields));
+        valid(snapshot.isCrossRepository === false && snapshot.baseRefName === config.base &&
+          snapshot.headRefName === journal.branch && snapshot.headRefOid === journal.head, 'Previous delivery PR changed outside this run');
+        return snapshot.state;
+      };
+      const state = oldView();
+      valid(['OPEN', 'CLOSED'].includes(state), 'Unexpected previous delivery PR state');
+      if (state === 'OPEN') {
+        const result = gh(prArgs('close', oldPR), { allowFailure: true });
+        if (result.status !== 0) log(result.stderr);
+        valid(oldView() === 'CLOSED', 'Could not confirm obsolete delivery PR closed');
+      }
+    }
+  }
+  function publish(draft) {
+    if (config.branchCI) {
+      currentBase();
+      verifyPublished();
+    } else publishHead();
+    if (!pr) {
+      const result = gh(prArgs('create', '--base', config.base, '--head', branch, ...(draft ? ['--draft'] : []),
+        '--title', `Delivery for issue #${c.issue}`, '--body', `Implements ${config.repo}#${c.issue} via ${config.name} delivery.`), { allowFailure: true });
+      if (result.status !== 0) log(result.stderr);
+      pr = findPR();
+      valid(pr, 'Could not confirm a delivery PR');
+      persist({ pr, head: candidate });
+    }
+    if (draft || config.branchCI) {
+      const snapshot = view();
+      identity(snapshot, candidate);
+      open(snapshot);
+      valid(snapshot.isDraft === draft, 'Unexpected delivery PR draft state');
+      if (config.branchCI) persist({ pr, head: candidate });
+    }
+    log(`PR https://github.com/${config.repo}/pull/${pr} at ${candidate}\n`);
+    return pr;
+  }
+  return { prepare, prepareBranch, publish, publishHead, view, identity, open, mergeable, confirmed, setDraft, currentBase, env, gh, ghJson, prArgs };
+}
+
+// Start hosted CI without reading checks or starting either CI wait budget.
+export function startCI(c, candidate, base, log, io = realIO) {
+  const session = prSession(c, candidate, base, log, io);
+  if (!session.prepare(true)) session.publish(true);
+}
+
+// Each phase has its own persisted budget; time spent in QA is not CI wait time.
+export function waitForBranchCI(c, candidate, base, log, io = realIO) {
+  requireThat(c.config.branchCI, 'Branch CI requires CI_BEFORE_QA=true');
+  return runCI(c, candidate, base, log, io, true);
+}
+
+export function land(c, candidate, base, log, io = realIO) {
+  return runCI(c, candidate, base, log, io, false);
+}
+
+function runCI(c, candidate, base, log, io, branchOnly) {
+  const config = c.config;
+  const branchBudget = join(c.runState, 'branch-ci-budget.json');
+  const budgetFile = branchOnly ? branchBudget : join(c.runState, 'pr-ci-budget.json');
+  const priorBudget = readJson(budgetFile);
+  const budget = priorBudget?.candidate === candidate && priorBudget?.base === base && !(branchOnly && priorBudget.passed)
+    ? priorBudget : { candidate, base, start: io.now() };
+  const overall = budget.start + config.waitMs;
+  writeJson(budgetFile, budget);
+  let registration = budget.registration === undefined ? Infinity : budget.registration + config.registrationMs;
+  let registered = budget.registered === true;
+  const started = () => registered ? overall : Math.min(overall, registration);
+  const checkTime = () => {
+    if (io.now() < budget.start || io.now() >= started()) throw new KitError(EXIT.deadline,
+      !registered && registration < overall ? 'CI registration deadline expired' : 'CI wait deadline expired');
+  };
+  const { prepare, prepareBranch, publish, publishHead, view, identity, open, mergeable, confirmed, setDraft, currentBase, env, gh, ghJson, prArgs } =
+    prSession(c, candidate, base, log, io, { checkTime, deadline: started });
+  if (branchOnly) prepareBranch();
+  else {
+    if (config.branchCI) {
+      const approvedBuild = readJson(branchBudget);
+      valid(approvedBuild?.candidate === candidate && approvedBuild.base === base && approvedBuild.passed === true,
+        'Missing passing pre-QA branch CI for this candidate and base');
+    }
+    const commit = prepare(false);
+    if (commit) return commit;
+  }
+  const endpoints = `repos/${config.repo}`;
   const classicResponse = gh(['api', `${endpoints}/branches/${encodeURIComponent(config.base)}/protection/required_status_checks`], { allowFailure: true });
   const noClassic = classicResponse.status !== 0 && /\(HTTP 404\)/.test(classicResponse.stderr);
   valid(classicResponse.status === 0 || noClassic, 'Could not read classic branch protection');
@@ -314,7 +441,7 @@ export function land(c, candidate, base, log, io = realIO) {
   const rules = pages.flat();
   requireThat(!rules.some(rule => rule?.type === 'merge_queue'), 'Default delivery requires direct merge, not a merge queue', EXIT.unavailable);
   const policy = requiredChecks(noClassic ? null : json(classicResponse.stdout), rules, config.extra);
-  requireThat(!config.requireStrict || policy.strict, 'Lane requires strict up-to-date branch protection', EXIT.unavailable);
+  requireThat(!config.branchCI || config.extra.length > 0, 'Branch CI requires explicit EXTRA_REQUIRED_CHECKS or REQUIRED_STATUS_CONTEXTS', EXIT.unavailable);
   const workflows = new Set([...policy.workflows, ...config.workflows.map(name => `${endpoints}/actions/workflows/${encodeURIComponent(name)}`)]);
   function activeWorkflows() {
     for (const endpoint of workflows) {
@@ -323,56 +450,69 @@ export function land(c, candidate, base, log, io = realIO) {
       valid(workflow?.state === 'active', 'Could not establish required Actions workflow state');
     }
   }
+  const exact = `${endpoints}/commits/${candidate}`;
+  const checkRuns = () => {
+    const pages = ghJson(['api', '--paginate', '--slurp', `${exact}/check-runs?filter=latest&per_page=100`]);
+    valid(Array.isArray(pages) && pages.length > 0 && pages.every(page => Array.isArray(page?.check_runs)), 'Malformed app check-run response');
+    const checks = pages.flatMap(page => page.check_runs);
+    if (config.branchCI) valid(checks.every(check => oid.test(check?.head_sha)), 'Malformed check run head SHA');
+    return checks.filter(check => check?.head_sha === candidate);
+  };
+  function branchRollup(checks) {
+    const pages = ghJson(['api', '--paginate', '--slurp', `${exact}/status?per_page=100`]);
+    valid(Array.isArray(pages) && pages.length > 0 && pages.every(page => page?.sha === candidate && Array.isArray(page.statuses)),
+      'Malformed exact-commit status response');
+    // The combined status endpoint returns the latest status for each context.
+    const upper = value => typeof value === 'string' ? value.toUpperCase() : value;
+    return [...checks.map(check => ({ __typename: 'CheckRun', name: check.name, status: upper(check.status),
+      conclusion: upper(check.conclusion), detailsUrl: check.details_url || check.html_url })),
+      ...pages.flatMap(page => page.statuses).map(status => ({ __typename: 'StatusContext', context: status?.context,
+        state: upper(status?.state), targetUrl: status?.target_url }))];
+  }
   activeWorkflows();
-  // Journal the intended push before it runs; recover an ambiguous response
-  // only when the remote branch already points at the identical candidate.
-  const remote = git(['ls-remote', 'origin', headRef], undefined).trimEnd();
-  const remoteHead = remote ? remote.split('\t')[0] : '';
-  valid(!remote || (oid.test(remoteHead) && remote === `${remoteHead}\t${headRef}`), 'Malformed remote head');
-  valid(remoteHead === (saved.head ?? '') || (remoteHead === saved.pushing && remoteHead === candidate), 'Remote delivery branch changed outside this run');
-  if (remoteHead !== candidate) {
-    writeJson(prFile, { ...saved, pr, pushing: candidate });
-    git(['push', `--force-with-lease=${headRef}:${remoteHead}`, 'origin', `${candidate}:${headRef}`], undefined);
-  }
-  writeJson(prFile, { pr, head: candidate });
-  if (!pr) {
-    const result = gh(prArgs('create', '--base', config.base, '--head', c.branch,
-      '--title', `Delivery for issue #${c.issue}`, '--body', `Implements ${config.repo}#${c.issue} via ${config.name} delivery.`), { allowFailure: true });
-    if (result.status !== 0) log(result.stderr);
-    pr = findPR();
-    valid(pr, 'Could not confirm a delivery PR');
-    writeJson(prFile, { pr, head: candidate });
-  }
-  log(`PR https://github.com/${config.repo}/pull/${pr} at ${candidate}\n`);
+  if (branchOnly) publishHead();
+  const pr = branchOnly ? undefined : publish(false);
   if (budget.registration === undefined) {
     budget.registration = io.now();
     writeJson(budgetFile, budget);
     registration = budget.registration + config.registrationMs;
   }
   while (true) {
-    const snapshot = view();
-    identity(snapshot, candidate);
-    if (snapshot.state === 'MERGED') return confirmed(snapshot);
-    open(snapshot);
-    currentBase();
-    mergeable(snapshot);
-    const rollup = checkRollup(snapshot.statusCheckRollup, policy.required, config.acceptSkipped, config.statusContexts);
+    let snapshot;
+    if (!branchOnly) {
+      snapshot = view(true);
+      identity(snapshot, candidate);
+      if (snapshot.state === 'MERGED') return confirmed(snapshot);
+      open(snapshot);
+      currentBase();
+      mergeable(snapshot);
+      valid(typeof snapshot.isDraft === 'boolean', 'Missing PR draft state');
+      if (snapshot.isDraft) snapshot = setDraft(false, candidate);
+      mergeable(snapshot);
+    } else currentBase();
+    const exactRuns = config.branchCI ? checkRuns() : undefined;
+    const exactRollup = exactRuns && branchRollup(exactRuns);
+    const entries = snapshot?.statusCheckRollup ?? (branchOnly ? exactRollup : undefined);
+    const rollup = checkRollup(entries, policy.required, config.acceptSkipped, config.statusContexts);
+    const branch = !branchOnly && exactRollup ? checkRollup(exactRollup, policy.required, config.acceptSkipped, config.statusContexts) : undefined;
+    const missingChecks = [...new Set([...rollup.missing, ...(branch?.missing ?? [])])];
+    const failures = rollup.failures.length ? rollup.failures : branch?.failures ?? [];
     // Legacy commit statuses don't expose a verifiable app ID in the rollup.
     // For those bindings GitHub's protected CLEAN state enforces the app;
     // for CheckRuns also verify the source on the exact candidate SHA.
-    const bound = policy.required.filter(check => check.app && !snapshot.statusCheckRollup.some(entry =>
+    const bound = policy.required.filter(check => check.app && !(exactRollup ?? entries).some(entry =>
       entry.__typename === 'StatusContext' && entry.context === check.name));
     const unverified = new Set(bound);
-    const report = state => {
+    const report = (state, checks) => {
       const now = io.now();
-      const missing = new Set([...rollup.missing, ...unverified]);
+      const missing = new Set([...missingChecks, ...unverified]);
       emitProgress(registered ? 'ci_checks' : 'ci_registration', {
         expected: policy.required.length, present: policy.required.length - missing.size,
-        state, mergeState: snapshot.mergeStateStatus,
+        state, mergeState: snapshot?.mergeStateStatus, checks,
         elapsedMs: Math.max(0, now - budget.start), remainingMs: Math.max(0, started() - now),
       });
     };
-    if (rollup.failures.length) {
+    if (failures.length) {
       report('failed');
       // Optional log reads must not turn a known red check into a wait
       // deadline or restart the CI budget. Fall back to the job's fetch path.
@@ -385,18 +525,16 @@ export function land(c, candidate, base, log, io = realIO) {
           stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', maxBuffer: 1024 * 1024, ...options,
         });
       };
-      diagnoseFailures(rollup.failures, config.repo, candidate, log, args => {
+      diagnoseFailures(failures, config.repo, candidate, log, args => {
         const result = diagnosticCommand('gh', args);
         return result?.status === 0 && !result.error ? result.stdout : '';
       }, diagnosticCommand, process.env.BUILDKITE_API_TOKEN);
-      throw new KitError(EXIT.reject, 'PR CI rejected the candidate');
+      throw new KitError(EXIT.reject, `${branchOnly ? 'Branch' : 'PR'} CI rejected the candidate`);
     }
     activeWorkflows();
     let boundReady = true;
     if (bound.length) {
-      const pages = ghJson(['api', '--paginate', '--slurp', `${endpoints}/commits/${candidate}/check-runs?filter=latest&per_page=100`]);
-      valid(Array.isArray(pages) && pages.length > 0 && pages.every(page => Array.isArray(page?.check_runs)), 'Malformed app check-run response');
-      const checks = pages.flatMap(page => page.check_runs);
+      const checks = exactRuns ?? checkRuns();
       for (const check of bound) {
         const matches = checks.filter(item => item?.app?.id === check.app && item.name === check.name && item.head_sha === candidate);
         if (matches.length) unverified.delete(check);
@@ -404,15 +542,27 @@ export function land(c, candidate, base, log, io = realIO) {
       }
     }
     // An empty rollup never registers CI, even when GitHub reports CLEAN.
-    const allPresent = snapshot.statusCheckRollup.length > 0 && !rollup.missing.length && !unverified.size;
+    const allPresent = entries.length > 0 && !missingChecks.length && !unverified.size;
     if (!registered && allPresent) {
       registered = budget.registered = true;
       writeJson(budgetFile, budget);
     }
-    const ready = registered && allPresent && boundReady && rollup.ready && snapshot.mergeStateStatus === 'CLEAN';
+    const checksPassed = allPresent && boundReady && rollup.ready && (branch?.ready ?? true);
+    const ready = registered && checksPassed && (branchOnly || snapshot.mergeStateStatus === 'CLEAN');
     // The existing poll cadence limits log volume. No timer can emit while a probe is stuck.
-    report(ready ? 'ready' : allPresent ? 'pending' : 'missing');
-    if (ready) break;
+    report(ready ? 'ready' : allPresent ? 'pending' : 'missing', allPresent ? (checksPassed ? 'passed' : 'pending') : undefined);
+    if (ready) {
+      if (!branchOnly) break;
+      currentBase();
+      log(`Branch CI passed for ${candidate} against ${base}. Reuse artifacts from these exact-commit checks:\n`);
+      for (const entry of entries) {
+        const url = checkUrl(entry.detailsUrl ?? entry.targetUrl);
+        log(`${JSON.stringify(entry.name ?? entry.context)}${url ? `: ${url.href}` : ''}\n`);
+      }
+      budget.passed = true;
+      writeJson(budgetFile, budget);
+      return;
+    }
     io.sleep(Math.min(15000, Math.max(0, started() - io.now())));
   }
   currentBase();

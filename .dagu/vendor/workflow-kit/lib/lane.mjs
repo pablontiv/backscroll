@@ -32,17 +32,26 @@ export const readJson = path => lstat(path) ? json(readFile(path)) : undefined;
 export const writeJson = (path, value) => atomicWrite(path, `${JSON.stringify(value)}\n`);
 
 const defaults = {
-  BASE: 'main', MAX_ATTEMPTS: '3', SANDBOX_MODE: 'none', CI_REGISTRATION_TIMEOUT: '600', CI_WAIT_TIMEOUT: '1800',
-  EXTRA_REQUIRED_CHECKS: '', REQUIRED_STATUS_CONTEXTS: '', REQUIRED_WORKFLOWS: '', REQUIRE_STRICT_STATUS_CHECKS: 'false',
-  ACCEPT_SKIPPED_NON_REQUIRED: 'false', EXPERIMENT_INLINE: 'false', INFRA_COOLDOWN: 'true',
+  BASE: 'main', MAX_ATTEMPTS: '3', MAX_BASE_MOVES: '5', SANDBOX_MODE: 'none', CI_REGISTRATION_TIMEOUT: '600', CI_WAIT_TIMEOUT: '1800',
+  EXTRA_REQUIRED_CHECKS: '', REQUIRED_STATUS_CONTEXTS: '', REQUIRED_WORKFLOWS: '',
+  ACCEPT_SKIPPED_NON_REQUIRED: 'false', EXPERIMENT_INLINE: 'false', CI_BEFORE_QA: 'false',
   CHECKOUT_MODE: 'standalone', IMPL_MODEL: '', QA_MODEL: '', KIT_VERSION: '', EXPERIMENT_REPAIR: 'false', EXPERIMENT_LIVE_HOST: 'false',
-  EXPERIMENT_PROTOCOL: 'legacy', ACCEPTANCE_PLANNING: 'off', DELIVER_INTEGRATED: 'false',
+  EXPERIMENT_PROTOCOL: 'legacy', ACCEPTANCE_PLANNING: 'off', DELIVER_INTEGRATED: 'false', GATE_REUSE: 'false',
 };
+function deliveryLimit(key, value) {
+  requireThat(positive.test(value) && Number(value) <= 10, `${key} must be an integer from 1 to 10`);
+  return Number(value);
+}
+
 export function loadLane(file, overrides = {}) {
   const laneFile = resolve(file);
   const data = parseEnv(readFile(laneFile, 65536));
   /** @type {Record<string, string>} */
   const raw = { ...defaults, ...data, ...overrides };
+  // Validate the lane setting even when a CLI override takes precedence.
+  const configuredMax = deliveryLimit('MAX_ATTEMPTS', data.MAX_ATTEMPTS ?? defaults.MAX_ATTEMPTS);
+  const max = overrides.MAX_ATTEMPTS === undefined ? configuredMax : deliveryLimit('MAX_ATTEMPTS', raw.MAX_ATTEMPTS);
+  const maxBaseMoves = deliveryLimit('MAX_BASE_MOVES', raw.MAX_BASE_MOVES);
   for (const key of ['LANE_NAME', 'REPO_ROOT', 'GH_REPO']) requireThat(text(raw[key]), `lane.env requires ${key}`);
   requireThat(identifier.test(raw.LANE_NAME) && isAbsolute(raw.REPO_ROOT) && repoSlug.test(raw.GH_REPO), 'Invalid lane identity');
   const root = resolve(raw.REPO_ROOT);
@@ -75,13 +84,13 @@ export function loadLane(file, overrides = {}) {
   const waitMs = integer('CI_WAIT_TIMEOUT') * 1000;
   const env = { ...raw, REPO_ROOT: root, LANE_PATH: lanePath, STATE_DIR: state, BRANCH_PREFIX: prefix };
   return { env, laneFile, name: raw.LANE_NAME, repo: raw.GH_REPO, root, lanePath, state, experimentState, prefix,
-    base: raw.BASE, sandbox: raw.SANDBOX_MODE, checkout: raw.CHECKOUT_MODE, max: integer('MAX_ATTEMPTS'),
+    base: raw.BASE, sandbox: raw.SANDBOX_MODE, checkout: raw.CHECKOUT_MODE, max, maxBaseMoves,
     registrationMs, waitMs, extra: [...new Set([...list('EXTRA_REQUIRED_CHECKS'), ...list('REQUIRED_STATUS_CONTEXTS')])],
-    statusContexts: list('REQUIRED_STATUS_CONTEXTS'), workflows: list('REQUIRED_WORKFLOWS'), requireStrict: bool('REQUIRE_STRICT_STATUS_CHECKS'),
-    acceptSkipped: bool('ACCEPT_SKIPPED_NON_REQUIRED'), inline: bool('EXPERIMENT_INLINE'), repair: bool('EXPERIMENT_REPAIR'),
+    statusContexts: list('REQUIRED_STATUS_CONTEXTS'), workflows: list('REQUIRED_WORKFLOWS'),
+    acceptSkipped: bool('ACCEPT_SKIPPED_NON_REQUIRED'), branchCI: bool('CI_BEFORE_QA'), inline: bool('EXPERIMENT_INLINE'), repair: bool('EXPERIMENT_REPAIR'),
     experimentLiveHost: bool('EXPERIMENT_LIVE_HOST'), experimentProtocol: raw.EXPERIMENT_PROTOCOL,
-    acceptancePlanning: raw.ACCEPTANCE_PLANNING === 'hold-v1', deliverIntegrated: bool('DELIVER_INTEGRATED'),
-    infraCooldown: bool('INFRA_COOLDOWN'), reportLimit: reportLimit(raw.EXPERIMENT_REPORT_MAX_BYTES) };
+    acceptancePlanning: raw.ACCEPTANCE_PLANNING === 'hold-v1', deliverIntegrated: bool('DELIVER_INTEGRATED'), gateReuse: bool('GATE_REUSE'),
+    reportLimit: reportLimit(raw.EXPERIMENT_REPORT_MAX_BYTES) };
 }
 
 export function context(args, mode) {
