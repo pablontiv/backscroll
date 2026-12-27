@@ -1,7 +1,7 @@
 description: Run and independently review an eligible Backscroll experiment without landing code
 type: graph
 labels: [backscroll, experiment]
-hist_retention_runs: 50
+hist_retention_days: 36500
 shell: bash
 harness:
   provider: pi

@@ -1,7 +1,7 @@
 description: Deliver eligible Backscroll issues through a standalone checkout, inline experiment, QA, and protected PR landing
 type: graph
 labels: [backscroll]
-hist_retention_runs: 50
+hist_retention_days: 36500
 shell: bash
 artifacts: {enabled: true}
 
@@ -231,7 +231,7 @@ handler_on:
 name: backscroll-attempt
 type: graph
 labels: [backscroll]
-hist_retention_runs: 50
+hist_retention_days: 36500
 shell: bash
 working_dir: ${params.WORKTREE}
 harness:
@@ -477,7 +477,7 @@ steps:
 name: backscroll-report-failure
 type: graph
 labels: [backscroll]
-hist_retention_runs: 50
+hist_retention_days: 36500
 shell: bash
 artifacts: {enabled: true}
 harness:
@@ -590,7 +590,7 @@ steps:
 name: backscroll-recover
 type: graph
 labels: [backscroll]
-hist_retention_runs: 50
+hist_retention_days: 36500
 shell: bash
 artifacts: {enabled: true}
 harness:
