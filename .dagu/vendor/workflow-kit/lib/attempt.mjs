@@ -43,6 +43,8 @@ function rejectionDiagnostics(summary, sections) {
   }));
   return summary + sections.map(section => section.heading + tails.get(section)).join('');
 }
+// The recovery ladder reads this stage from the ledger.
+export const probeStage = 'probe';
 const requirePhase = (a, phase) => requireThat(a.phase === phase, `Step requires ${phase}; current phase: ${a.phase}`);
 const branch = c => git(c.path, ['branch', '--show-current']).trim();
 const head = c => git(c.path, ['rev-parse', 'HEAD']).trim();
@@ -426,7 +428,7 @@ function advance(c, id) {
       if (a.phase === 'landed') for (const file of ['prior-experiment.sh', 'prior-experiment.log']) rmSync(join(c.runState, file), { force: true });
     }
     writeJson(ledgerFile, { active: id, count, baseMoves, result, revalidate: baseMoved,
-      models: { impl_model: a.begin.impl_model, qa_model: a.begin.qa_model },
+      models: { impl_model: a.begin.impl_model, qa_model: a.begin.qa_model }, probe: ledger.probe,
       summary: a.rejection?.summary, diagnostics: a.rejection ? read('diagnostics') : undefined });
     return emit(result);
   }
@@ -546,9 +548,13 @@ function advance(c, id) {
       const purpose = a.splitProbe ? probeInstructions : 'Prepare the inline experiment evidence as instructed by the lane.';
       const issue = inline ? readFile(join(c.runState, 'issue.json')) : undefined;
       if (a.splitProbe) a.probeIssueDigest = evidenceDigest(issue);
+      // What L1 or L2 found wrong with this issue's probes, for every later author.
+      const diagnosis = a.splitProbe && ledger.probe;
+      rmSync(join(c.sessions, 'experiment_author', 'diagnosis.md'), { force: true });
       const authorDir = inline ? stageHandoff(c, a.base, join(c.sessions, 'experiment_author'), 'experiment',
-        `${purpose} Report unavailable prerequisites with a structured BLOCKED verdict.`, {
+        `${purpose}${diagnosis ? ' Earlier probes for this issue were invalid. Read diagnosis.md first and start from the scripts in the evidence directory it names.' : ''} Report unavailable prerequisites with a structured BLOCKED verdict.`, {
           'issue.json': issue, 'gate.log': read('gate.log'), 'diff.md': read('diff.md'),
+          ...(diagnosis ? { 'diagnosis.md': diagnosis } : {}),
         }) : undefined;
       let plan = inline ? 'author' : 'skip';
       if (a.splitProbe) plan = stageProbeAuthor(c, authorDir, ledger.revalidate, a.probeIssueDigest);
@@ -599,13 +605,10 @@ function advance(c, id) {
         requireThat(!issues.length, issues[0], EXIT.unavailable);
         requireThat(result.outcome !== 'infrastructure', result.summary, result.status);
         if (result.outcome === 'blocked') return reject('harness_blocked', result.summary, '', true);
-        const inconclusive = summary => {
-          const message = `${summary} No implementation attempt charged. See private experiment evidence.`;
-          append('experiment.log', `\n${message}\n`);
-          a.phase = 'experiment_inconclusive';
-          save();
-          throw new KitError(EXIT.malformed, message);
-        };
+        // The probe never judged the candidate: L1 finds out why in this run,
+        // and Delivery repeats the probe on the same candidate.
+        const inconclusive = summary => reject(probeStage, `${summary} No implementation attempt charged. ` +
+          `Candidate: ${c.path}. Probe scripts and logs: ${join(dir, 'experiment-evidence')}`, log, true);
         if (!unchanged(c, a)) return inconclusive('Experiment changed the validated checkout.');
         if (result.outcome === 'repair') {
           const outage = result.unavailable

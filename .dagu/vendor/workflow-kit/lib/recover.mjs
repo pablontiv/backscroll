@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { probeStage } from './attempt.mjs';
 import { recordCooldown } from './cooldown.mjs';
 import { command, emit, json, notify, parseRoute, read, role, write } from './escalation.mjs';
 import { EXIT, requireThat } from './runtime.mjs';
@@ -35,7 +36,7 @@ export function recover([step]) {
     case 'resume':
       rmSync(receiptFile, { force: true });
       if (incident.diagnostics && !ledger) {
-        write(ledgerFile, { count: incident.count, revalidate: false, summary: incident.summary, diagnostics: incident.diagnostics });
+        write(ledgerFile, { count: incident.count, revalidate: false, summary: incident.summary, diagnostics: incident.diagnostics, probe: incident.probe });
       }
       break;
     // After every attempt: keep the count across runs and the diagnosis across
@@ -64,7 +65,9 @@ export function recover([step]) {
       const answer = read(ANSWER).trim();
       let { route, reason } = parseRoute(answer, ['RETRY', 'WAIT', 'HUMAN']);
       let on;
-      if (LEVEL === 'l2' && route === 'RETRY' && !proven(SESSIONS, WORKTREE)) route = 'UNPROVEN';
+      // A probe proves itself: its controls run before it judges the candidate.
+      const probe = ledger.result.stage === probeStage;
+      if (LEVEL === 'l2' && route === 'RETRY' && !probe && !proven(SESSIONS, WORKTREE)) route = 'UNPROVEN';
       if (route === 'WAIT') {
         on = blocker(reason, lane, number);
         if (on === false) route = 'STALE';
@@ -73,12 +76,13 @@ export function recover([step]) {
       if (on || !['WAIT', 'STALLED'].includes(route)) incident.waits = 0;
       incident.history.push({ run: RUN_ID, level: LEVEL, route, reason, on, brief: answer });
       incident.count = ledger.count;
-      save();
       const retry = route === 'RETRY';
+      const diagnostics = brief(incident.history.at(-1), ledger.diagnostics);
+      if (retry && probe) incident.probe = diagnostics;
+      save();
       if (retry) {
         // Same ledger, same counters: Delivery sees one more rejection to fix.
-        write(ledgerFile, { ...ledger, result: { ...ledger.result, outcome: 'retry' },
-          diagnostics: brief(incident.history.at(-1), ledger.diagnostics) });
+        write(ledgerFile, { ...ledger, revalidate: probe, probe: incident.probe, result: { ...ledger.result, outcome: 'retry' }, diagnostics });
       }
       emit({ retry });
       break;

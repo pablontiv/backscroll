@@ -21,7 +21,7 @@ export const probeInstructions = [
 const scriptLimit = 64 * 1024;
 const logLimit = 128 * 1024;
 // A script that reports a missing prerequisite can be its own cause: the
-// author gets one repair before the whole run is charged to infrastructure.
+// author gets one repair, and L1 looks at what that does not fix.
 const unavailable = [EXIT.unavailable, EXIT.transient, EXIT.deadline, 126, 127];
 const rounds = ['original', 'repair'];
 export const probeQaFiles = ['experiment-evidence.json', ...rounds.flatMap(name =>
@@ -198,9 +198,10 @@ export function executeProbe({ c, dir, retry, author, issueDigest, repairEnabled
     if (!result) result = execute(inputs, snapshots);
   } catch (error) {
     const status = [EXIT.transient, EXIT.deadline].includes(error.status) ? error.status : EXIT.unavailable;
-    const target = !retry && repairEnabled && error instanceof UnavailableScript && error.target;
+    const target = repairEnabled && error instanceof UnavailableScript && error.target;
     result = target
-      ? { ...finish('repair', error.message), repairTarget: target, unavailable: true }
+      ? retry ? finish('invalid', `Still failing after its repair: ${error.message}.`, EXIT.malformed)
+        : { ...finish('repair', error.message), repairTarget: target, unavailable: true }
       : finish('infrastructure', 'Experiment could not complete; see private execution evidence.', status);
     if (fd !== undefined) writeFileSync(fd, `${error.message}\n`);
   } finally {
