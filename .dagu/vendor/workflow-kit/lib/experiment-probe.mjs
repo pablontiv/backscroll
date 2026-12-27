@@ -1,11 +1,15 @@
 import { closeSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readBytes, readJson, writeJson } from './lane.mjs';
 import { atomicWrite, directory, EXIT, identifier, KitError, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
 import { evidenceDigest, matchesEvidence } from './review.mjs';
 
 const scripts = ['experiment.sh', 'fixture.sh', 'controls.sh'];
 const controls = [['pass', EXIT.pass], ['fail', EXIT.reject]];
+// Same limit as the Bash idle watchdog, which only covers agent steps. The
+// kit runs these scripts itself, so a wait that never ends would hold the lane.
+const idleMinutes = 15;
 export const probeInstructions = [
   'Reuse suitable existing checks first: review gate.log and look for existing tests or reviewed fixtures before writing new checks.',
   'Author three Bash scripts in the session directory without executing them (this supersedes any two-script instructions below).',
@@ -16,8 +20,10 @@ export const probeInstructions = [
   'Assert the same behavior on every subject; do not branch on a control label or substitute fixture output for the behavior under test.',
   'Return 0 for pass, 10 for a confirmed mismatch, and 69 or 75 for an unavailable or transient prerequisite.',
   'The passing control must return 0 and the failing control must return 10 before the candidate is run.',
+  `Give every wait an exit for failure as well as success: stop with a diagnostic once the awaited state can no longer arrive. A script that prints nothing for ${idleMinutes} minutes is stopped and counts as an invalid probe.`,
   'On repair edit only the files authorized by experiment.log and preserve the original expected behavior.',
 ].join(' ');
+const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const scriptLimit = 64 * 1024;
 const logLimit = 128 * 1024;
 // A script that reports a missing prerequisite can be its own cause: the
@@ -32,6 +38,14 @@ export const reuseFile = 'reusable-probe.json';
 class UnavailableScript extends KitError {
   constructor(status, message, target) {
     super(status, message);
+    this.target = target;
+  }
+}
+
+class SilentScript extends KitError {
+  constructor(phase, target) {
+    super(EXIT.malformed, `${phase} was stopped after ${idleMinutes} minutes without output. ` +
+      'The last output shows where it was waiting. Make that wait end with a diagnostic when its condition cannot be met.');
     this.target = target;
   }
 }
@@ -199,7 +213,7 @@ export function executeProbe({ c, dir, retry, author, issueDigest, repairEnabled
   } catch (error) {
     const status = [EXIT.transient, EXIT.deadline].includes(error.status) ? error.status : EXIT.unavailable;
     const target = repairEnabled && error instanceof UnavailableScript && error.target;
-    result = target
+    result = error instanceof SilentScript ? badScript(error.target, error.message) : target
       ? retry ? finish('invalid', `Still failing after its repair: ${error.message}.`, EXIT.malformed)
         : { ...finish('repair', error.message), repairTarget: target, unavailable: true }
       : finish('infrastructure', 'Experiment could not complete; see private execution evidence.', status);
@@ -211,16 +225,22 @@ export function executeProbe({ c, dir, retry, author, issueDigest, repairEnabled
   return result;
 
   function execute(inputs, snapshots) {
-    function command(phase, program, args, cwd, env, target = undefined) {
+    function command(phase, program, args, cwd, env, target = undefined, supervise = false) {
       const record = { phase, exit: null };
       phases.push(record);
       // Persist the pending phase before launch; a killed worker must not
       // accidentally replay an unknown execution as another repair.
       writeJson(join(round, 'phases.json'), phases);
       writeFileSync(fd, `==> ${phase}\n`);
-      const { status } = run(program, args, { cwd, env, stdio: ['ignore', fd, fd] });
+      const snapshot = join(round, `${phase}-processes.txt`);
+      const supervised = supervise ? [process.execPath, cli, 'supervise', '--file-output', '--parent-pid', String(process.pid),
+        '--snapshot', snapshot, '--idle-ms', String(idleMinutes * 60_000), '--'] : [];
+      const [executable, ...argv] = [...supervised, program, ...args];
+      const { status } = run(executable, argv, { cwd, env, stdio: ['ignore', fd, fd] });
       record.exit = status;
       writeJson(join(round, 'phases.json'), phases);
+      // Only the supervisor's own cut leaves a snapshot; a script may exit 70 too.
+      if (supervise && status === EXIT.bashIdle && lstat(snapshot)) throw new SilentScript(phase, target);
       if (unavailable.includes(status)) throw new UnavailableScript(status, `${phase} could not run (${status})`, target);
       return status;
     }
@@ -254,7 +274,7 @@ export function executeProbe({ c, dir, retry, author, issueDigest, repairEnabled
           mkdirSync(subject);
           const prefix = control ? `control-${control}-` : '';
           const shell = (phase, args, cwd, target, extra = {}) => command(`${prefix}${phase}`, 'bash', ['--noprofile', '--norc', ...args], cwd,
-            { ...env, EXPERIMENT_DIR: data, ...extra }, target);
+            { ...env, EXPERIMENT_DIR: data, ...extra }, target, true);
           const fixture = join(workspace, 'fixture.sh');
           writeFileSync(fixture, snapshots['fixture.sh']);
           if (shell('fixture', [fixture], data, 'fixture') !== 0) {
