@@ -179,7 +179,7 @@ export function previewNotice(dir, event) {
  * under the same lock so concurrent incidents cannot both start a thread.
  * An internal record-only call saves the failure without claiming a notice.
  */
-export function admit(dir, event, { recordOnly = false, deliver = undefined, packet = undefined, prepare = undefined } = {}) {
+export function admit(dir, event, { recordOnly = false, deliver = undefined, packet = undefined, prepare = undefined, observable = false } = {}) {
   const keys = eventKeys(event ?? {});
   if (!text(event?.repo) || !text(event?.runId) || !keys.length) {
     return recordDeferredIncident(dir, event, 'incomplete event');
@@ -206,7 +206,7 @@ export function admit(dir, event, { recordOnly = false, deliver = undefined, pac
     const key = runKey(event);
     const delivery = receipt.deliveries[key] ??= { event, packet };
     save();
-    if (delivery.attempted) return suppress(dir, event, { ...decision, action: 'queue', reason: 'notice delivery uncertain' });
+    if (delivery.attempted && !observable) return suppress(dir, event, { ...decision, action: 'queue', reason: 'notice delivery uncertain' });
     if (!delivery.done) {
       // Persist before crossing the process boundary. Ambiguous outcomes must
       // not cause another start or send. Preflight failures leave it retryable.

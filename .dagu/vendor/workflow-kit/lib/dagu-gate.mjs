@@ -9,6 +9,7 @@ import { gitRun } from './delivery.mjs';
 import { publicationRelease } from './kit-admission.mjs';
 import { oid } from './lane.mjs';
 import { auditLaneNotices } from './notice-audit.mjs';
+import { auditRetention } from './retention.mjs';
 import { directory, EXIT, KitError, lstat, options, pin, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
 import { kitSourceCloneUrl, kitSourceRepo } from './source-repository.mjs';
 
@@ -205,6 +206,11 @@ async function checkCandidate(root, expected, env, staged, base, jobs, allTests 
   if (!(lstat(file(`${vendor}/bin/pi`)).mode & 0o111)) fail('Vendored bin/pi is not executable');
 
   const scripts = walk('.dagu', new Set(['state', 'worktrees']));
+  const allDags = scripts.filter(path => /^\.dagu\/[^/]+\.ya?ml$/.test(path) && !/\.test\.ya?ml$/.test(path));
+  // Check every DAG, changed or not: a new one must never remove its history.
+  const retention = allDags.flatMap(path =>
+    auditRetention(readFileSync(file(path), 'utf8')).map(({ line, reason }) => `${path}:${line}: ${reason}`));
+  if (retention.length) fail(retention.join('\n'));
   const changed = changedDaguFiles(root, base);
   const changedTestFiles = [...changed.files].filter(path => path.startsWith('.dagu/tests/'));
   const changedOtherNonDocNonDag = [...changed.files].some(path =>
@@ -238,7 +244,6 @@ async function checkCandidate(root, expected, env, staged, base, jobs, allTests 
       await runTests(root, env, tests, isolated, jobs, check);
     }
   }
-  const allDags = scripts.filter(path => /^\.dagu\/[^/]+\.ya?ml$/.test(path) && !/\.test\.ya?ml$/.test(path));
   const dags = fullScope
     ? allDags
     : allDags.filter(dag =>

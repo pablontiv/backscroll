@@ -1,6 +1,7 @@
 import { constants, closeSync, fstatSync, openSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { basename, isAbsolute, join, resolve } from 'node:path';
-import { checked, directory, EXIT, identifier, locked, lstat, options, positive, requireThat } from './runtime.mjs';
+import { dagu, remoteDagu } from './dagu.mjs';
+import { directory, EXIT, identifier, locked, lstat, options, positive, requireThat } from './runtime.mjs';
 
 const limit = 1000;
 const recordName = /^dag-run_[0-9]{8}_[0-9]{6}Z?_([A-Za-z0-9_-]+)$/;
@@ -32,6 +33,10 @@ export function prune(args) {
   const { positionals: [stateArg, dag, current, ...extra] } = options(args, {}, true);
   requireThat(stateArg && dag && current && !extra.length && identifier.test(dag) && identifier.test(current),
     'prune STATE_DIR DAG_NAME CURRENT_RUN_ID');
+  if (remoteDagu()) {
+    console.log('Skipping delivery state pruning on a remote worker: authority history completeness is not verified');
+    return;
+  }
   const state = resolve(stateArg);
   if (!directory(state, { missing: true })) return;
   locked(state, () => {
@@ -42,15 +47,14 @@ export function prune(args) {
     const runs = [...entries('runs'), ...entries('pi')];
     const leases = entries('reservations');
     if (!runs.length && !leases.length) return;
-    const dagu = process.env.DAGU_BIN || process.env.DAGU_EXECUTABLE || 'dagu';
-    const history = checked(dagu, ['--context', 'local', 'history', dag, '--from', '1970-01-01', '--limit', String(limit), '--format', 'json'], EXIT.transient);
+    const history = dagu(['history', dag, '--from', '1970-01-01', '--limit', String(limit), '--format', 'json']);
     let records;
     try { records = JSON.parse(history); } catch { verify(false); }
     verify(Array.isArray(records) && records.length < limit &&
       records.every(item => typeof item?.dagRunId === 'string' && identifier.test(item.dagRunId)));
     const keep = new Set(records.map(item => item.dagRunId));
     verify(keep.has(current) && keep.size === records.length);
-    const config = checked(dagu, ['--context', 'local', 'config'], EXIT.transient);
+    const config = dagu(['config']);
     const stores = [...config.matchAll(/^DAG runs:[ \t]+([^\r\n]+)\r?$/gm)];
     verify(stores.length === 1 && isAbsolute(stores[0][1]));
     verifyRecords(join(stores[0][1], dag, 'dag-runs'), keep, current);

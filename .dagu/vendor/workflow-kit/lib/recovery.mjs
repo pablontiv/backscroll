@@ -124,6 +124,7 @@ const planInstructions = [
   'Do not repeat a kind with the same target (or repeat a kind that takes no target). In the summary, explain why omitted options are not expected to resolve this incident.',
 ].join(' ');
 
+// Older saved results can still name field-length, which is no longer a rejection.
 const rejectionCodes = ['bad-json', 'total-size', 'shape', 'unsafe-text', 'line-break', 'field-length',
   'unsupported-action', 'duplicate-action', 'invalid-target'];
 export const diagnosisRejection = code => rejectionCodes.includes(code) ? code : 'unclassified';
@@ -131,9 +132,17 @@ export const diagnosisRejection = code => rejectionCodes.includes(code) ? code :
 function publicLine(value) {
   if (typeof value !== 'string') return 'shape';
   if (/[\r\n\u0085\u2028\u2029]/.test(value)) return 'line-break';
-  if (value.length > planContract.lineLimit) return 'field-length';
   if (!value.trim()) return 'shape';
   if (unsafeText(value)) return 'unsafe-text';
+}
+
+// Cut an overlong line between words, so that no partial token is published.
+function shortened(value) {
+  const line = value.trim();
+  if (line.length <= planContract.lineLimit) return line;
+  const cut = line.slice(0, planContract.lineLimit - 1);
+  const end = cut.search(/\s\S*$/);
+  return `${(end > 0 ? cut.slice(0, end) : cut.slice(0, -1).replace(/[\ud800-\udbff]$/, '')).trimEnd()} …`;
 }
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -166,6 +175,13 @@ function parseDiagnosis(stdout) {
   if (!exactKeys(plan, Object.keys(planContract.example)) || repeatedKeys(source) || !Array.isArray(plan.actions) ||
       plan.actions.length > planContract.actionLimit) return { rejection: 'shape' };
   for (const field of planContract.textFields) {
+    const rejection = publicLine(plan[field]);
+    if (rejection) return { rejection };
+  }
+  // An overlong explanation does not invalidate the chosen actions. The total
+  // limit still bounds the response; shorten only what gets published.
+  for (const field of planContract.textFields) {
+    if (plan[field].length > planContract.lineLimit) plan[field] = shortened(plan[field]);
     const rejection = publicLine(plan[field]);
     if (rejection) return { rejection };
   }

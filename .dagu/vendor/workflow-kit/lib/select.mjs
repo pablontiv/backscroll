@@ -156,8 +156,13 @@ export function select(args) {
     positionals.length <= 1 && (!issue || positive.test(issue)),
   'select [--mode delivery|experiment] [--repo OWNER/REPO (or GH_REPO)] [--cooldown-state DIR] [ISSUE]');
   const state = mode === 'delivery' ? values['cooldown-state'] : undefined;
+  const cooldown = state && coolingDown(resolve(state), issue);
+  const excluded = JSON.parse(process.env.A4S_DISPATCH_EXCLUSIONS ?? '[]');
+  requireThat(Array.isArray(excluded) && excluded.every(n => typeof n === 'string' && positive.test(n)),
+    'Invalid dispatch exclusions', EXIT.transient);
+  const held = new Set(excluded);
   const selected = findIssue(repo, mode, issue || undefined, undefined, undefined, undefined, undefined,
-    state && coolingDown(resolve(state), issue));
+    number => held.has(String(number)) || Boolean(cooldown && cooldown(number)));
   if (selected !== undefined) process.stdout.write(`${selected}\n`);
 }
 

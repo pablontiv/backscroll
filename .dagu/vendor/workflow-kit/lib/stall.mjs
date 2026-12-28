@@ -6,9 +6,12 @@
 // that always fails is found while others complete.
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { parseEnv } from 'node:util';
+import { daguContext } from './dagu.mjs';
 import { recordCooldown } from './cooldown.mjs';
 import { cli, emit, json, notify, parseRoute, read, role, write } from './escalation.mjs';
 import { loadLane } from './lane.mjs';
+import { noticeThreadOpen } from './notify.mjs';
 import { EXIT, positive, requireThat } from './runtime.mjs';
 
 const every = 4;
@@ -27,7 +30,8 @@ export function stall([step]) {
   const work = join(state, 'stalls', RUN_ID);
   const current = () => stalls[stalls.active];
   const laneFile = join(BOOTSTRAP, 'lane.env');
-  const name = /^LANE_NAME=(\S+)$/m.exec(read(laneFile))?.[1];
+  const { LANE_NAME: name, REPO_ROOT: project } = parseEnv(read(laneFile));
+  const thread = join(state, 'stalls', 't3-thread');
 
   switch (step) {
     case 'failed': {
@@ -40,11 +44,26 @@ export function stall([step]) {
       }
       const signature = [...(FAILED_STEPS ?? '').split(/\s+/).filter(step => /^\w+:[1-9]\d*$/.test(step)),
         ...['provider-unavailable', 'attempt-unavailable'].filter(name => existsSync(join(run, name)))].join(' ') || 'unknown';
+      const open = new Map();
+      function stillOpen(stall) {
+        // Older state had only a shared pointer. Retain it with this scope
+        // once observed so a later notice cannot redirect the lookup.
+        if (stall.noticeThread === undefined) {
+          try { stall.noticeThread = read(thread).split(/\r?\n/, 1)[0]; }
+          catch { stall.noticeThread = null; }
+        }
+        const id = stall.noticeThread;
+        if (!open.has(id)) open.set(id, noticeThreadOpen(project, id));
+        return open.get(id);
+      }
       for (const scope of ['lane', issue]) {
-        if (stalls[scope]?.signature !== signature) stalls[scope] = { signature, count: 0, issues: [], runs: [], briefs: [] };
+        const previous = stalls[scope];
+        // The step can retry, but that is not a new failure after a notice.
+        if (previous?.signature === signature && previous.runs.at(-1) === RUN_ID) continue;
+        if (previous?.signature !== signature || (previous.noticed && !stillOpen(previous))) {
+          stalls[scope] = { signature, count: 0, issues: [], runs: [], briefs: [] };
+        }
         const stall = stalls[scope];
-        // The step can retry.
-        if (stall.runs.at(-1) === RUN_ID) continue;
         stall.count++;
         stall.runs = [...stall.runs, RUN_ID].slice(-every);
         if (!stall.issues.includes(issue)) stall.issues.push(issue);
@@ -73,14 +92,22 @@ export function stall([step]) {
     case 'l3': {
       const { root } = loadLane(laneFile);
       const stall = current();
-      notify({ lane: laneFile, project: root,
-        title: `Fábrica detenida: ${name} — ${stall.signature}`, thread: join(state, 'stalls', 't3-thread'), runId: RUN_ID,
+      const id = notify({ lane: laneFile, project: root,
+        title: `Fábrica detenida: ${name} — ${stall.signature}`, thread, runId: RUN_ID, trackOpen: true,
+        // Two unknown failures are not known to be the same one.
+        signature: stall.signature === 'unknown' ? undefined : stall.signature,
         message: `The ${name} lane failed ${stall.count} times in a row with the same error: ${stall.signature}\n\n` +
           `Issues: ${stall.issues.map(number => `#${number}`).join(', ')}. Last runs: ${stall.runs.join(', ')}.\n` +
           `It keeps retrying every 15 minutes and resumes by itself once the cause is fixed.\n\n` +
           `${stall.briefs.map(b => `## ${b.level.toUpperCase()}: ${b.route}\n\n${b.brief}`).join('\n\n')}\n` });
-      // One uninterrupted streak is one notice.
-      for (const scope of ['lane', issue]) if (stalls[scope]?.runs.at(-1) === RUN_ID) stalls[scope].noticed = true;
+      // Each scope remembers the notice that silenced it, not the last
+      // thread that happened to be used for the lane.
+      for (const scope of ['lane', issue]) {
+        const covered = stalls[scope];
+        if (covered?.runs.at(-1) === RUN_ID && !covered.noticed) {
+          Object.assign(covered, { noticed: true, noticeThread: id || null });
+        }
+      }
       save();
       break;
     }
@@ -102,7 +129,7 @@ export function stall([step]) {
     write(join(work, level, 'role.md'), role('stall'));
     write(join(work, level, 'case.md'), `# ${name} failed ${stall.count} times in a row\n\n` +
       `Failing steps and exit codes: ${stall.signature}\n\nIssues: ${stall.issues.map(number => `#${number}`).join(', ')}\n\n` +
-      `Last runs (\`dagu status ${name} --run-id RUN\`), newest last:\n${stall.runs.map(id => `- ${id}`).join('\n')}\n\n` +
+      `Last runs (\`dagu --context ${daguContext()} status ${name} --run-id RUN\`), newest last:\n${stall.runs.map(id => `- ${id}`).join('\n')}\n\n` +
       `## Earlier levels\n\n${stall.briefs.map(b => `### ${b.level}: ${b.route}\n${b.brief}`).join('\n\n') || 'None.'}\n`);
   }
 }
