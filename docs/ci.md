@@ -121,7 +121,11 @@ Run `bash .dagu/fixtures/remote-worker.sh` with Dagu 2.32.1, Node 26, Git,
 coordinator with a separate worker store. The fixture checks idle and
 post-reservation failure paths, dispatch replay, remote hygiene and RCA
 submission, notice relay, cleanup, and conflicting local history. It does
-not change live registrations or contact GitHub, Pi, or T3.
+not change live registrations or contact GitHub, Pi, or T3. Use real scratch
+checkout and state directories when adapting this fixture. Relocate host paths
+in one pass: a second replacement over an already relocated checkout can
+rewrite it again when `TMPDIR` is under the delivery state directory. A symlink
+back to the scratch checkout is not a fix; the kit requires a real checkout path.
 
 ### Workflow-kit pin upgrades
 
