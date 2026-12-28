@@ -94,7 +94,38 @@ The local gate does not repeat serial behavior assertions under `-race`; the com
 
 Run `bash .dagu/gate.sh verify` to check the [workflow-kit pin](../.dagu/lane.env), the checksum manifest, and the Pi shim executable. Run `bash .dagu/gate.sh dagu` to validate the candidate workflow directly on the worker with a temporary Dagu home. Keep Dagu and Node.js 26 or later on the worker PATH. `bash .dagu/gate.sh code` checks documentation parity, runs the Go gates, compiles the candidate, and smoke-tests the compiled binary in a temporary directory with synthetic fixtures. Pi steps pass `SANDBOX_MODE=none` explicitly to the vendored shim.
 
+### Dagu worker placement
+
+Delivery and standalone experiments both target `dome`. For a clone-only
+Dagu authority, merge [the lane's placements](../.dagu/placements.json) into
+its `A4S_DISPATCH_PLACEMENTS` map. The three inline delivery sub-DAGs run with
+their parent. Local dispatch is unchanged, and the experiment's existing
+suspension stays in place. This does not move delivery to PVE.
+
+On the `dome` worker only, configure a saved Dagu CLI context named `pve`
+pointing to the authority. Set `WORKFLOW_KIT_DAGU_CONTEXT=pve` in the worker
+service and include it and `DAGU_HOME` in Dagu's `env_passthrough`. Leave the
+context unset on the local dispatcher and out of `lane.env`. This is a worker
+configuration prerequisite, not a change applied by the lane.
+
+The pinned kit uses that context for status, history, and enqueue; RCA's
+registered DAGs and full run-store diagnostics remain on the authority.
+The dispatcher wake-up uses one run ID per completed lane run, even on
+handler replay. Worker pruning is disabled regardless of local history;
+normal exit cleanup still releases only the current run's checkout and
+reservation. Failure notices relay to the authority's `t3-notice` queue,
+with a worker outbox if the authority cannot accept them immediately.
+
+Run `bash .dagu/fixtures/remote-worker.sh` with Dagu 2.32.1, Node 26, Git,
+`curl`, and `jq` to exercise both lane DAGs against a disposable loopback
+coordinator with a separate worker store. The fixture checks idle and
+post-reservation failure paths, dispatch replay, remote hygiene and RCA
+submission, notice relay, cleanup, and conflicting local history. It does
+not change live registrations or contact GitHub, Pi, or T3.
+
 ### Workflow-kit pin upgrades
+
+The remote-worker kit was installed from [the Headroom-verified stable publication](https://github.com/pablontiv/a4s/commit/b049513bb8ca351120f60dcb4a8ebdf04cd15fe2). Its distribution digest is `9d59f1e2aaef8379a76173d37abe4a72fbdb19e75a6220d40a42bf4974c0a349`.
 
 The worker must admit the `kit-upgrade` issue against the operator-staged `KIT_UPGRADE_DIR` before fetching the release or opening an attempt. The grant must match the issue's full publication commit and the verified release source pin. From a checkout with the upgrade-aware kit, use the admitted local source and publication with `node .dagu/vendor/workflow-kit/cli.mjs vendor update --target REPO --state RUN_DIR --source A4S_BARE_REPO --publication SHA`. Keep `RUN_DIR` outside the checkout and reuse it for retries so they use the original publication. The running workflow keeps its frozen kit.
 

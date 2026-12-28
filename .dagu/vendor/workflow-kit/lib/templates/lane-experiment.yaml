@@ -1,7 +1,7 @@
 description: Run and independently review an eligible offline __LANE__ experiment without landing code
 type: graph
 labels: [__LANE__, experiment]
-hist_retention_runs: 50
+hist_retention_days: 36500
 shell: bash
 harness:
   provider: pi
@@ -171,11 +171,11 @@ steps:
 
 handler_on:
   success:
-    action: dag.enqueue
-    with:
-      dag: dispatch
-      params:
-        TRIGGER_DAG: "${context.dag.name}"
+    # dag.enqueue can't submit from a distributed worker.
+    id: kick_dispatch
+    env:
+      - TRIGGER_DAG: ${context.dag.name}
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" dispatch-after-run "$TRIGGER_DAG" "$RUN_ID"
 
   failure:
     id: report_failure

@@ -3,10 +3,12 @@ import { writeFileSync, constants, closeSync, fstatSync, openSync, readSync, rea
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
-import { commentOnce, gh, issueClose, issueView, confirmStop, deferRcaOutage, notifyRun, planningStop } from './delivery.mjs';
+import { commentOnce, gh, issueClose, issueView, confirmStop, deferRcaOutage, finishPostLand, notifyRun, planningStop,
+  postLandHold, postLandPending, postLandRecordName } from './delivery.mjs';
+import { dagu, remoteDagu } from './dagu.mjs';
 import { isPayloadPath } from './distribution.mjs';
 import { readReport, unsafeText } from './experiment-report.mjs';
-import { acceptanceLines, issueShapeErrors, parseSections, postLandHostSetup, postLandHostSetupHeading } from './issue-shape.mjs';
+import { acceptanceLines, issueShapeErrors, parseSections, postLandHostSetup } from './issue-shape.mjs';
 import { upgradeLabel } from './kit-admission.mjs';
 import { confirmedRcaHygiene, requestRcaHygiene, templateRolloutInput } from './issue-hygiene.mjs';
 import { emit, json, loadLane, oid, readBytes, readFile, readJson, writeJson } from './lane.mjs';
@@ -57,7 +59,7 @@ const hasValidTicket = v => text(v.ticket_title) && validTicketTitle(v.ticket_ti
 const hasFix = v => v?.fix_applied === true || (v?.classification === 'systemic-pipeline' && v.fix_branch);
 const issueOwner = url => issuePattern.exec(url ?? '')?.[1].toLowerCase();
 
-export function parseVerdict(source, evidence = {}) {
+export function parseVerdict(source, evidence = {}, kind = undefined) {
   // The contract is a flat object. Count literal top-level keys as well as
   // parsed ones so JSON.parse cannot silently accept duplicate keys.
   const v = maybe(() => JSON.parse(source));
@@ -80,6 +82,12 @@ export function parseVerdict(source, evidence = {}) {
     requireThat(text(v[key]) && safe(v[key], 1200),
       `Invalid RCA verdict contract: ${key} must be a non-empty public-safe string of at most 1200 characters`, EXIT.malformed);
   }
+  // Without a candidate diff, an infrastructure failure is in the lane, not in
+  // delivered code. An actionable cause in a repository that RCA already tracks
+  // needs no operator decision. The checks below then apply as for any owned fault.
+  if (kind === 'infrastructure' && !evidence.candidateDiff && v.fault === 'candidate' && v.task_reason === null &&
+      v.owner_repo && Object.hasOwn(evidence.repositoryIssues ?? {}, v.owner_repo.toLowerCase()) && v.cause_key &&
+      (hasValidTicket(v) || (hasFix(v) && v.ticket_title === '' && v.ticket_body === ''))) v.fault = 'owned';
   requireThat((v.fault !== 'owned' && v.classification !== 'systemic-pipeline') ||
     (v.ticket_title === '' && v.ticket_body === '') || hasValidTicket(v),
     'Invalid RCA verdict contract: provide both a non-empty ticket_title and a shape-valid ticket_body, or leave both empty', EXIT.malformed);
@@ -132,12 +140,6 @@ export function routeVerdict(e, v) {
     { route: 'requeue', reason: 'Retry the incident through its lane' };
 }
 
-function dagu(args) {
-  const binary = [process.env.DAGU_BIN, process.env.DAGU_EXECUTABLE]
-    .find(value => value && !/^\$\{[^}]+\}$/.test(value));
-  return checked(binary ?? 'dagu', ['--context', 'local', ...args], EXIT.transient,
-    { stdio: ['ignore', 'pipe', 'pipe'] });
-}
 function registration(dags, dag) {
   const files = ['yaml', 'yml'].map(ext => join(dags, `${dag}.${ext}`)).filter(path => lstat(path));
   requireThat(files.length === 1, 'DAG registration is missing or ambiguous');
@@ -163,11 +165,15 @@ function load(dags, dag, lane) {
     return { config: { name: dag, root, repo, base }, state, experimentState: state };
   }
   const raw = parseEnv(readFile(laneFile, 65536));
+  const checkout = dirname(laneDir);
+  const clones = process.env.A4S_DISPATCH_CLONES;
+  const clone = clones && dirname(checkout) === realpathSync(clones);
   requireThat(id(raw.LANE_NAME) && (!lane || lane === raw.LANE_NAME) && text(raw.REPO_ROOT) && isAbsolute(raw.REPO_ROOT) &&
-    realpathSync(raw.REPO_ROOT) === dirname(laneDir) && text(raw.GH_REPO) && repoSlug.test(raw.GH_REPO), 'Registered lane identity does not match lane.env');
-  const state = resolve(raw.REPO_ROOT, raw.STATE_DIR ?? '.dagu/state');
-  return { config: { name: raw.LANE_NAME, root: raw.REPO_ROOT, repo: raw.GH_REPO, laneFile, base: raw.BASE ?? 'main' }, state,
-    experimentState: resolve(raw.REPO_ROOT, raw.EXPERIMENT_STATE_DIR ?? join(state, 'experiment')) };
+    (clone || realpathSync(raw.REPO_ROOT) === checkout) && text(raw.GH_REPO) && repoSlug.test(raw.GH_REPO), 'Registered lane identity does not match lane.env');
+  const root = clone ? checkout : raw.REPO_ROOT;
+  const state = resolve(root, raw.STATE_DIR ?? '.dagu/state');
+  return { config: { name: raw.LANE_NAME, root, repo: raw.GH_REPO, laneFile, base: raw.BASE ?? 'main' }, state,
+    experimentState: resolve(root, raw.EXPERIMENT_STATE_DIR ?? join(state, 'experiment')) };
 }
 
 function history(dag, flags = []) {
@@ -268,7 +274,15 @@ function diagnostics(state, dag, runId, store, reportedStage = undefined, reject
   const report = maybe(() => readJson(join(dir, 'harness-block.json')));
   const active = id(ledger?.active) ? join(dir, 'attempts', ledger.active) : undefined;
   const saved = maybe(() => snapshot(store, dag, runId));
-  const status = saved?.status;
+  const remote = !saved?.status && remoteDagu() && maybe(() => {
+    const status = json(dagu(['status', dag, '--run-id', runId, '--format', 'json']));
+    if (status?.name === dag && status.dagRunId === runId && Array.isArray(status.steps)) {
+      // The CLI reports paths on the authority, not log contents. Do not
+      // interpret those paths relative to the worker's filesystem.
+      return { status: status.status, nodes: status.steps.map(({ name, status, error }) => ({ name, status, error })) };
+    }
+  });
+  const status = saved?.status || remote || undefined;
   const gaps = [];
   if (!status) gaps.push('missing Dagu run status');
   const preferred = handoffStage(reportedStage, status?.nodes ?? []);
@@ -458,7 +472,7 @@ const readEvidence = path => lstat(path) ? json(readFile(path, 4 * 1024 * 1024))
 
 function collect(c) {
   const primary = maybe(() => history(c.dag, ['--limit', '20']));
-  const store = maybe(() => dagu(['config']).match(/^DAG runs:[ \t]+([^\r\n]+)\r?$/m)?.[1]);
+  const store = remoteDagu() ? undefined : maybe(() => dagu(['config']).match(/^DAG runs:[ \t]+([^\r\n]+)\r?$/m)?.[1]);
   const handoff = maybe(() => getHandoff(c)) ?? (c.dag === 'dag-rca-canary' ?
     { stage: 'verify_notice_limit', detail: 'The scheduled RCA notice canary failed' } : undefined);
   const handlerStage = !c.config.laneFile && handoff?.stage === 'failure';
@@ -477,7 +491,7 @@ function collect(c) {
   const repositoryBases = { [c.config.repo.toLowerCase()]: c.config.base };
   const historyGaps = [];
   if (!compare.length) historyGaps.push(`${c.dag}: ${primary ? 'no comparison runs' : 'history unavailable'}`);
-  if (!store) historyGaps.push('Dagu run store location unavailable');
+  if (!store) historyGaps.push(remoteDagu() ? 'Dagu run store is on the authority; using remote run status' : 'Dagu run store location unavailable');
   // Include every other registered lane DAG: the analyzer need not guess which
   // component is shared before seeing the evidence. Deduplicate .yaml/.yml.
   for (const dag of new Set(readdirSync(c.dags).filter(name => /\.ya?ml$/.test(name)).map(name => name.replace(/\.ya?ml$/, '')))) {
@@ -597,7 +611,12 @@ function dependencyGraph(c, native = false) {
   return visit;
 }
 
-const operatorHold = c => [c.state, c.primaryState].some(state => lstat(join(state, 'rca', 'holds', `${c.issue}.json`)));
+const manualOwnerHold = c => {
+  const stop = postLandHold(c);
+  return Boolean(stop && !stop.closed);
+};
+const operatorHold = c => [c.state, c.primaryState].some(state => lstat(join(state, 'rca', 'holds', `${c.issue}.json`))) ||
+  manualOwnerHold(c);
 const blocked = issue => issue.labels.includes('blocked');
 const patchLabel = (c, operation) => gh(c, ['issue', 'edit', c.url, `--${operation}-label=blocked`]);
 
@@ -1567,7 +1586,7 @@ function retainedDeferral(c) {
     const dir = retainedDir(c);
     const snapshot = readJson(join(dir, 'issue.json'));
     if (snapshot?.url?.toLowerCase() !== c.url || snapshot.number !== Number(c.issue)) return;
-    const config = loadLane(c.config.laneFile);
+    const config = loadLane(c.config.laneFile, { REPO_ROOT: c.config.root });
     const report = readFile(join(dir, 'report.md'), config.reportLimit + 1);
     const expected = expectedDeferral({ url: c.url, runId: c.runId, base: state.baseCommit, body: snapshot.body,
       report, digest: state.digest, offline: state.offline, live: state.liveHost });
@@ -1576,7 +1595,7 @@ function retainedDeferral(c) {
 }
 
 function retainedReviewRoutes(c) {
-  const config = loadLane(c.config.laneFile);
+  const config = loadLane(c.config.laneFile, { REPO_ROOT: c.config.root });
   const state = experimentState(c);
   if (config.experimentLiveHost || state?.liveHost) return { reason: liveReviewRequired };
   try {
@@ -1608,7 +1627,7 @@ function retainedReviewRoutes(c) {
 
 function retainedReport(c, work) {
   requireThat(c.experiment && c.issue, 'Retained re-review requires an experiment issue');
-  const config = loadLane(c.config.laneFile);
+  const config = loadLane(c.config.laneFile, { REPO_ROOT: c.config.root });
   const state = experimentState(c);
   requireThat(!config.experimentLiveHost && !state?.liveHost, liveReviewRequired);
   const dir = retainedDir(c);
@@ -2003,12 +2022,31 @@ function recoverLegacyRepairs(dags, jobs, held) {
 }
 
 // Returns undefined when the evidence no longer covers the issue. The comment
-// and close are both read back first, so an interrupted run resumes safely.
-function completeDelivery(c, job, save, evidence) {
+// and closure (or the manual hold) are reconciled independently of the repair.
+export function completeDelivery(c, job, save, evidence) {
   checkReceipt(evidence, job.delivery?.evidence);
+  const finishManual = () => {
+    finishPostLand(c, { commit: evidence.commit, setup: job.delivery.setup, summary: job.delivery.comment, kind: 'rca-delivered' });
+    return true;
+  };
+  if (job.delivery?.setup) return finishManual();
+  if (manualOwnerHold(c)) {
+    finishPostLand(c); // A separate landed handoff owns closure.
+    return true;
+  }
   const issue = readIssue(c);
   if (issue.state === 'CLOSED' && !job.delivery) return true;
   if (issue.state === 'OPEN' && issue.bodyDigest !== evidence.digest) return;
+  if (!job.delivery) {
+    const { body } = issueView(c, 'body');
+    if (bodyDigest(body) !== evidence.digest) return;
+    const setup = postLandHostSetup(body);
+    // Retain the text so a retry compares the same comment.
+    job.delivery = { evidence, setup, comment: `Delivered to ${evidence.base} at ${evidence.commit} by the verified RCA repair ${evidence.pr} (Dagu run ${c.runId}). ` +
+      'Independent QA confirmed the acceptance criteria.' };
+    save();
+    if (setup) return finishManual();
+  }
   if (!job.holdChecked) {
     // Delivery places its hold before the handoff. A later hold is unrelated,
     // even when the same account added it.
@@ -2016,19 +2054,14 @@ function completeDelivery(c, job, save, evidence) {
     job.holdChecked = true;
     save();
   }
-  if (!job.delivery) {
-    const { body } = issueView(c, 'body');
-    if (bodyDigest(body) !== evidence.digest) return;
-    const setup = postLandHostSetup(body);
-    // Retain the text so a retry compares the same comment.
-    job.delivery = { evidence, comment: `Delivered to ${evidence.base} at ${evidence.commit} by the verified RCA repair ${evidence.pr} (Dagu run ${c.runId}). ` +
-      `Independent QA confirmed the acceptance criteria.${setup ? `\n\n## ${postLandHostSetupHeading}\n\nManual follow-up (not run by delivery):\n\n${setup}` : ''}` };
-    save();
-  }
   commentOnce(c, 'rca-delivered', job.delivery.comment);
   // Publishing the receipt may race an edit to the acceptance criteria.
   const current = readIssue(c);
   if (current.state === 'OPEN') {
+    if (manualOwnerHold(c)) {
+      finishPostLand(c);
+      return true;
+    }
     if (current.bodyDigest !== evidence.digest) return;
     issueClose(c);
   }
@@ -2043,9 +2076,9 @@ function completeDelivery(c, job, save, evidence) {
 }
 
 // A closed issue normally resolves an incident. If RCA closed it, its own hold
-// can still be waiting for release. Returns undefined if nothing is pending.
+// can still be waiting for release. A manual handoff also resumes while open.
 function resumeDelivery(c, job, save) {
-  if (!job.delivery || readIssue(c).state !== 'CLOSED') return;
+  if (!job.delivery || (!job.delivery.setup && readIssue(c).state !== 'CLOSED')) return;
   return locked(c.state, () => completeDelivery(c, job, save, job.delivery.evidence), true);
 }
 
@@ -2053,7 +2086,7 @@ function finishVerifiedFix(c, job, save, record, attempt) {
   resetFixedNotice(c, job, record, attempt);
   save();
   if (!c.issue || !c.config.laneFile) return true;
-  const coverage = deliveryEvidence(c, job, record, attempt);
+  const coverage = job.delivery?.setup ? { evidence: job.delivery.evidence, outstanding: undefined } : deliveryEvidence(c, job, record, attempt);
   directory(c.state, { create: true });
   // Partial repairs must respect the same incident boundary as completion.
   // Legacy incidents without an end time retain ordinary requeue checks.
@@ -3139,6 +3172,14 @@ function reconcile(dags, corrections = []) {
       planningStop(c, path);
     } catch (error) { console.error(`dag-rca planning stop: ${error.message}`); }
   }
+  for (const name of names.filter(name => postLandRecordName.test(name))) {
+    try {
+      const stop = readJson(join(queue, name));
+      if (!postLandPending(stop)) continue;
+      const c = contextFor(dags, stop.lane, stop.dag, stop.runId, stop.issue, 'delivery_escalation');
+      finishPostLand(c, undefined, { reconcile: true });
+    } catch (error) { console.error(`dag-rca manual post-land handoff: ${error.message}`); }
+  }
   // An exhausted analysis can start a diagnosis, so it must not delay intake.
   for (const { c, intake, path, finish } of exhausted) {
     try { if (stopFailedAnalysis(c, intake)) finish(); }
@@ -3222,12 +3263,12 @@ function reconcileExclusions(dags, suspended) {
           if (issue) owned.add(`https://github.com/${config.repo.toLowerCase()}/issues/${issue}`);
         }
       }
-      for (const file of readdirSync(queue).filter(name => /^(?:job|planning-stop)-[a-f0-9]{64}\.json$/.test(name))) {
+      for (const file of readdirSync(queue).filter(name => /^(?:job|planning-stop)-[a-f0-9]{64}\.json$/.test(name) || postLandRecordName.test(name))) {
         const job = readJson(join(queue, file));
         const config = activeDirs.get(registrations.get(job?.dag));
         if (!config || job.lane !== config.name || !positive.test(job.issue ?? '') ||
             job.closed || job.recoveryResolved || job.recoveryStatus === 'resolved') continue;
-        if (!job.done || job.action === 'escalate_t3' || file.startsWith('planning-stop-') ||
+        if (postLandRecordName.test(file) || !job.done || job.action === 'escalate_t3' || file.startsWith('planning-stop-') ||
             ['pending', 'reported'].includes(job.recoveryStatus)) {
           owned.add(`https://github.com/${config.repo.toLowerCase()}/issues/${job.issue}`);
         }
@@ -3264,7 +3305,7 @@ function enqueueIncident(dags, values) {
 function escalationRouteKey(config) {
   requireThat(config.laneFile, 'Technical RCA requires a registered lane.env');
   // Match the launcher's loadLane path, not the minimal registration identity.
-  const { piModel, piEffort, instanceId } = resolveEscalationRoute(loadLane(config.laneFile));
+  const { piModel, piEffort, instanceId } = resolveEscalationRoute(loadLane(config.laneFile, { REPO_ROOT: config.root }));
   return [piModel, piEffort, instanceId];
 }
 
@@ -3376,7 +3417,7 @@ export function rca(args) {
     const handoff = maybe(() => getHandoff(c));
     const incident = e?.identity === identity ? e : { stage: handoff?.stage ?? 'unknown', detail: excerpt(handoff?.detail), releasable: handoff?.releasable };
     const verdict = saved?.identity === identity ? saved.verdict : e?.identity === identity ?
-      maybe(() => parseVerdict(readFile(verdictFile, 16384), e)) : undefined;
+      maybe(() => parseVerdict(readFile(verdictFile, 16384), e, c.kind)) : undefined;
     return void apply(c, incident, verdict, work, { fallback: true });
   }
   requireThat(e?.identity === identity, 'RCA evidence is missing or belongs to another event');
@@ -3388,7 +3429,7 @@ export function rca(args) {
     if (verdict == null && e.analyze !== false) {
       // An unavailable verdict can be deferred; a readable invalid verdict must report its contract error.
       const source = maybe(() => readFile(verdictFile, 16384));
-      if (source !== undefined) verdict = parseVerdict(source, e);
+      if (source !== undefined) verdict = parseVerdict(source, e, c.kind);
     }
     const cause = pending?.cause ?? causeIdentity(c, e, verdict);
     requireThat(pending || e.issue?.state === 'CLOSED' || checkedAttempt(e, verdict) || recoveryAdmission(c)?.kind === 'operator',

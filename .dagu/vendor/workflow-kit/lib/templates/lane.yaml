@@ -1,7 +1,7 @@
 description: Deliver eligible __LANE__ issues through a standalone checkout, QA, and squash-merge PR landing
 type: graph
 labels: [__LANE__]
-hist_retention_runs: 50
+hist_retention_days: 36500
 shell: bash
 artifacts: {enabled: true}
 
@@ -192,11 +192,11 @@ steps:
 
 handler_on:
   success:
-    action: dag.enqueue
-    with:
-      dag: dispatch
-      params:
-        TRIGGER_DAG: "${context.dag.name}"
+    # dag.enqueue can't submit from a distributed worker.
+    id: kick_dispatch
+    env:
+      - TRIGGER_DAG: ${context.dag.name}
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" dispatch-after-run "$TRIGGER_DAG" "$RUN_ID"
 
   failure:
     id: report_failure
@@ -227,7 +227,7 @@ name: __LANE__-attempt
 type: graph
 max_active_steps: 2
 labels: [__LANE__]
-hist_retention_runs: 50
+hist_retention_days: 36500
 shell: bash
 working_dir: ${params.WORKTREE}
 harness:
@@ -472,7 +472,7 @@ handler_on:
 name: __LANE__-report-failure
 type: graph
 labels: [__LANE__]
-hist_retention_runs: 50
+hist_retention_days: 36500
 shell: bash
 artifacts: {enabled: true}
 harness:
@@ -585,7 +585,7 @@ steps:
 name: __LANE__-recover
 type: graph
 labels: [__LANE__]
-hist_retention_runs: 50
+hist_retention_days: 36500
 shell: bash
 artifacts: {enabled: true}
 harness:

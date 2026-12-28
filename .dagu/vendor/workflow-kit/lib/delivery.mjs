@@ -1,6 +1,7 @@
 import { mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { dagu, remoteDagu } from './dagu.mjs';
 import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, lstat, positive, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
 import { context, emit, json, oid, readFile, readJson, writeJson } from './lane.mjs';
 import { coolingDown } from './cooldown.mjs';
@@ -11,9 +12,10 @@ import { requestIssueHygiene } from './issue-hygiene.mjs';
 import { postLandHostSetup, postLandHostSetupHeading } from './issue-shape.mjs';
 import { gateDir, recordDeferredIncident } from './rca-gate.mjs';
 import { recoveryAdmission } from './rca-admission.mjs';
+import { recoveryStatusNotice } from './notify.mjs';
 import { createHash } from 'node:crypto';
 import { prune } from './prune.mjs';
-import { deliveryScratch, removeDeliveryScratch, removeRunScratch } from './delivery-scratch.mjs';
+import { deliveryScratch, removeDeliveryScratch, removeDeliveryTree, removeRunScratch, writableDirectories } from './delivery-scratch.mjs';
 
 export function gh(c, args, overrides = {}) {
   return checked('gh', args, EXIT.transient, { env: { ...process.env, GH_PROMPT_DISABLED: '1' }, ...overrides });
@@ -23,11 +25,31 @@ export function issueView(c, fields = 'number,title,body,labels,state,url,commen
 }
 const issueUrl = c => `https://github.com/${c.config.repo}/issues/${c.issue}`;
 
+const postLandQueue = () => dirname(gateDir());
+export const postLandRecordName = /^post-land-[a-f0-9]{64}\.json$/;
+const postLandPath = (c, queue = postLandQueue()) => join(queue, `post-land-${createHash('sha256')
+  .update(`${c.config.repo.toLowerCase()}#${c.issue}`).digest('hex')}.json`);
+export function postLandHold(c) {
+  return c.issue ? readJson(postLandPath(c, c.queue)) : undefined;
+}
+
+export const postLandPending = stop => Boolean(stop && !stop.closed && !(stop.holdDone && stop.commentDone && stop.noticeDone));
+
+function skipDelivery(c) {
+  const cooldown = coolingDown(c.config.state, c.issue);
+  return number => {
+    const hold = postLandHold({ ...c, issue: number });
+    // While the hold or its publication is unresolved, a missing GitHub
+    // label must not send the landed issue back to implementation.
+    return postLandPending(hold) || cooldown(number);
+  };
+}
+
 export function selectRun(c) {
   if (c.experiment && c.config.experimentLiveHost && !c.issue) return emit({ number: 0 });
   const number = findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue,
     c.experiment ? undefined : () => requestIssueHygiene(c.config), upgradeDir(c), upgrade => admitsEngine(c, upgrade),
-    undefined, c.experiment ? undefined : coolingDown(c.config.state, c.issue));
+    undefined, c.experiment ? undefined : skipDelivery(c));
   emit(number === undefined ? { number: 0 } : { number });
 }
 
@@ -79,7 +101,7 @@ function eligibleUpgrade(c, cleanStop = false) {
     }, () => {
       // A worker authorization/publication problem is not GitHub ineligibility.
       throw new KitError(EXIT.transient, 'Kit upgrade admission failed; see selector hold diagnostics');
-    }, coolingDown(c.config.state, c.issue));
+    }, c.experiment ? coolingDown(c.config.state, c.issue) : skipDelivery(c));
   if (selected !== Number(c.issue)) {
     if (cleanStop) stopIneligible(c);
     throw new KitError(EXIT.transient, ineligibleMessage);
@@ -122,7 +144,7 @@ export function reserve(c) {
 }
 
 const sameReservation = (saved, expected) => Object.keys(expected).every(key => saved[key] === expected[key]);
-export function reservation(c, optional = false) {
+function savedReservation(c, optional) {
   if (!directory(c.runState, { missing: true })) {
     requireThat(optional, 'Run has not been reserved');
     return;
@@ -132,8 +154,13 @@ export function reservation(c, optional = false) {
   requireThat(saved && (!c.issue || saved.issue === c.issue), 'Run does not own the requested issue');
   const expected = owned(c, saved.issue);
   requireThat(sameReservation(saved, expected), 'Invalid checkout reservation');
-  directory(dirname(expected.path));
   return { ...expected, upgrade: saved.upgrade };
+}
+
+export function reservation(c, optional = false) {
+  const r = savedReservation(c, optional);
+  if (r) directory(dirname(r.path));
+  return r;
 }
 
 export function gitEnv() {
@@ -156,23 +183,29 @@ export function git(cwd, args, status = EXIT.unavailable) {
 export function cleanup(c) {
   if (!directory(c.state, { missing: true })) return;
   locked(c.state, () => {
-    const r = reservation(c, true);
+    const r = savedReservation(c, true);
     if (!r) return;
     locked(join(c.runState, '.run.lock'), () => {
       const leases = join(c.state, 'reservations');
       directory(leases);
       const lease = join(leases, r.issue);
+      // The state lock excludes new reservations until cleanup exits. Release
+      // our lease first so a failed deletion leaves only run-specific state.
+      if (lstat(lease) && readFile(lease, 1024).trim() === c.runId) rmSync(lease);
+      directory(dirname(r.path), { missing: true });
       if (!c.experiment) removeRunScratch(c.runState);
       if (r.checkout === 'worktree') {
         // Use Git's registry rather than trusting candidate-controlled .git.
         const paths = git(c.config.root, ['worktree', 'list', '--porcelain', '-z']).split('\0');
-        if (paths.includes(`worktree ${r.path}`)) git(c.config.root, ['worktree', 'remove', '--force', r.path]);
+        if (paths.includes(`worktree ${r.path}`)) {
+          writableDirectories(r.path);
+          git(c.config.root, ['worktree', 'remove', '--force', r.path]);
+        }
         if (lstat(join(c.runState, 'checkout-started')) && gitRun(c.config.root, ['show-ref', '--verify', '--quiet', `refs/heads/${r.branch}`]).status === 0) {
           git(c.config.root, ['branch', '-D', '--', r.branch]);
         }
       }
-      if (lstat(join(c.runState, 'checkout-started'))) rmSync(r.path, { recursive: true, force: true });
-      if (lstat(lease) && readFile(lease, 1024).trim() === c.runId) rmSync(lease);
+      if (lstat(join(c.runState, 'checkout-started'))) removeDeliveryTree(r.path);
       rmSync(join(c.runState, 'checkout-started'), { force: true });
       rmSync(join(c.runState, 'checkout-ready.json'), { force: true });
       rmSync(join(c.runState, 'prepared.json'), { force: true });
@@ -336,6 +369,101 @@ export function commentOnce(c, kind, body) {
   if (!matches.length) gh(c, ['issue', 'comment', c.issue, '--repo', c.config.repo, '--body-file', '-'], { input: expected, stdio: ['pipe', 'pipe', 'inherit'] });
 }
 
+// A manual handoff is completion of code delivery, not a delivery wait or RCA
+// escalation. The dispatch sweep resumes the publication independently of the
+// run lease/checkout, including when the T3 response was lost.
+export function finishPostLand(c, initial = undefined, { reconcile = false } = {}) {
+  const queue = c.queue ?? postLandQueue();
+  directory(queue, { create: true });
+  const path = postLandPath(c, queue);
+  locked(`${path}.lock`, () => {
+    let stop = readJson(path);
+    // A later, explicitly reopened delivery can land a different commit. An
+    // unfinished handoff still owns the issue and must not be overwritten.
+    if (initial && (!stop || (stop.commit !== initial.commit && !postLandPending(stop)))) {
+      stop = { repo: c.config.repo.toLowerCase(), lane: c.config.name, dag: c.dag, runId: c.runId,
+        issue: String(c.issue), ...initial };
+      writeJson(path, stop);
+    }
+    requireThat(stop?.repo === c.config.repo.toLowerCase() && stop.lane === c.config.name &&
+      stop.issue === String(c.issue) && oid.test(stop.commit) && (!initial || stop.commit === initial.commit),
+    'Conflicting manual post-land handoff', EXIT.transient);
+    if ((!initial && stop.closed) || (reconcile && !postLandPending(stop))) return;
+    const save = () => writeJson(path, stop);
+    const current = () => {
+      const issue = issueView(c, 'state,labels');
+      requireThat(['OPEN', 'CLOSED'].includes(issue?.state) && Array.isArray(issue.labels) &&
+        issue.labels.every(label => text(label?.name)), 'Invalid issue state or labels', EXIT.transient);
+      return issue;
+    };
+    const blocked = issue => issue.labels.some(({ name }) => name.toLowerCase() === 'blocked');
+    const url = issueUrl(c);
+    const observeClosed = issue => {
+      if (issue.state !== 'CLOSED') return false;
+      if (!stop.closed) {
+        stop.closed = true;
+        save();
+      }
+      return true;
+    };
+    // Publication receipts are reusable, but a new completion cannot rely
+    // on the earlier label readback. Persist the pending check before GitHub
+    // I/O so a failed read or write cannot send this issue to implementation.
+    if (!reconcile && !stop.closed && stop.holdDone) {
+      stop.holdDone = false;
+      save();
+    }
+    let issue = current();
+    if (observeClosed(issue)) return;
+    if (stop.closed) {
+      // Explicit completion of a reopened issue can restore the hold without
+      // repeating the comment or notice for this commit. A sweep cannot.
+      stop.closed = false;
+      stop.holdDone = false;
+      save();
+    }
+    if (!blocked(issue)) {
+      if (stop.holdDone) {
+        stop.holdDone = false;
+        save();
+      }
+      // A failed response may already have placed the idempotent hold.
+      try { blockIssue(c); } catch { /* Read back below. */ }
+      issue = current();
+      if (observeClosed(issue)) return;
+      requireThat(blocked(issue), 'Manual post-land hold could not be confirmed', EXIT.transient);
+    }
+    if (!stop.holdDone) {
+      stop.holdDone = true;
+      save();
+    }
+    const body = `${stop.summary}\n\n## ${postLandHostSetupHeading}\n\nPending manual follow-up (not run by Delivery):\n\n${stop.setup}\n\n` +
+      'The issue owner should record the observed verification result and a link to evidence (or a non-sensitive evidence summary) on the issue, then close it. ' +
+      'Keep `blocked` in place until closure; do not remove unrelated holds.';
+    const publish = (field, action) => {
+      if (stop[field]) return;
+      try {
+        if (action() === false) return;
+        stop[field] = true;
+        save();
+      } catch (error) {
+        console.error(`workflow-kit: manual post-land ${field === 'commentDone' ? 'comment' : 'notice'} pending for ${url}: ${error.message}`);
+      }
+    };
+    publish('commentDone', () => commentOnce({ ...c, dag: stop.dag, runId: stop.runId }, stop.kind, body));
+    // Recheck for an owner who completed the work while the comment was being
+    // published. Never reopen an issue or send a new notice for closed work.
+    publish('noticeDone', () => {
+      if (observeClosed(current())) return false;
+      const identity = `manual-post-land:${url.toLowerCase()}:${stop.commit}`;
+      recoveryStatusNotice({ queue, config: c.config, identity }, 'landed',
+        `Owner follow-up for ${url}\n\nApproval: none. This notice grants no new authority to modify hosts or GitHub.\n\n${body}`,
+        { subject: identity, title: `Manual post-land setup: ${c.config.repo} #${c.issue} (${stop.commit.slice(0, 12)})`,
+          receiptLabel: 'Manual post-land informational receipt' });
+    });
+  });
+}
+
 export function issueClose(c) {
   const { state } = issueView(c, 'state');
   requireThat(['OPEN', 'CLOSED'].includes(state), 'Invalid issue state', EXIT.transient);
@@ -459,15 +587,26 @@ export function enqueueRca(c, kind, detail, stage, releasable = false) {
       (!c.issue || positive.test(c.issue)), 'Invalid RCA intake parameters');
     directory(c.runState, { create: true });
     writeJson(join(c.runState, `rca-${kind}.json`), { detail, stage, releasable, issue: c.issue, dag: c.dag, runId: c.runId, at: new Date().toISOString() });
-    const names = ['dag-rca.yaml', 'dag-rca.yml'].filter(name => lstat(join(dags, name)));
-    requireThat(names.length === 1 && lstat(realpathSync(join(dags, names[0])))?.isFile(), 'dag-rca registration is missing or ambiguous');
+    if (!remoteDagu()) {
+      const names = ['dag-rca.yaml', 'dag-rca.yml'].filter(name => lstat(join(dags, name)));
+      requireThat(names.length === 1 && lstat(realpathSync(join(dags, names[0])))?.isFile(), 'dag-rca registration is missing or ambiguous');
+    }
     const params = `LANE=${c.config.name} DAG=${c.dag} RUN_ID=${c.runId} ISSUE=${c.issue ?? ''} KIND=${kind}`;
-    const result = run(process.env.DAGU_BIN || process.env.DAGU_EXECUTABLE || 'dagu',
-      ['--context', 'local', 'enqueue', 'dag-rca', '--params', params]);
-    if (result.status === 0) return true;
-    failure = `dagu enqueue exited ${result.status}`;
+    dagu(['enqueue', 'dag-rca', '--params', params]);
+    return true;
   } catch (error) { failure = error.message; }
 
+  if (remoteDagu()) {
+    // Only the authority reconciles deferred incidents. Keep the caller retryable
+    // and use the worker notice outbox even when the authority is offline.
+    const identity = `rca-enqueue:${c.config.repo}:${c.dag}:${c.runId}:${kind}`;
+    const message = `Remote dag-rca enqueue unconfirmed for ${c.config.repo} ${c.dag}/${c.runId} (${kind}): ${failure}`;
+    try {
+      recoveryStatusNotice({ queue: dirname(gateDir(dags)), config: c.config, identity }, 'unconfirmed', message,
+        { subject: identity, title: `RCA submission unconfirmed: ${c.dag} ${c.runId}` });
+    } catch (error) { console.error(`workflow-kit: could not persist RCA notice: ${error.message}`); }
+    throw new KitError(EXIT.transient, message);
+  }
   deferRcaOutage(c, gateDir(dags), kind, detail, stage, releasable, failure);
   // A durable handoff is sufficient for callers. The enqueue failure is logged
   // by the gate and reconciliation retries from the saved incident.
@@ -528,12 +667,15 @@ export function delivery(args) {
       // Use the prepared snapshot so retries generate the same comment even if the issue was edited.
       const issue = readJson(join(r.runState, 'issue.json'));
       const setup = postLandHostSetup(issue?.body ?? '');
-      const pending = setup ? `\n\n## ${postLandHostSetupHeading}\n\nManual follow-up (not run by delivery):\n\n${setup}` : '';
       const verifiedAt = ledger.result.verified_at;
       requireThat(verifiedAt === undefined || oid.test(verifiedAt), 'Invalid verified base');
-      commentOnce(r, 'delivered', verifiedAt
-        ? `Already delivered to ${r.config.base} at ${commit}. Independent QA confirmed the acceptance criteria on ${verifiedAt} (Dagu run ${r.runId}); no new change was needed.${pending}`
-        : `Delivered to ${r.config.base} at ${commit} via Dagu run ${r.runId}.${pending}`);
+      const summary = verifiedAt
+        ? `Already delivered to ${r.config.base} at ${commit}. Independent QA confirmed the acceptance criteria on ${verifiedAt} (Dagu run ${r.runId}); no new change was needed.`
+        : `Delivered to ${r.config.base} at ${commit} via Dagu run ${r.runId}.`;
+      if (setup) return finishPostLand(r, { commit, setup, summary, kind: 'delivered' });
+      const hold = postLandHold(r);
+      if (hold && !hold.closed && hold.commit === commit) return finishPostLand(r);
+      commentOnce(r, 'delivered', summary);
       issueClose(r);
     });
     case 'escalate': return withRun(c, r => {

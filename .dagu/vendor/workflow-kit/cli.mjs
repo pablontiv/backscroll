@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { main, requireThat } from './lib/runtime.mjs';
 import { select } from './lib/select.mjs';
+import { placement } from './lib/placement.mjs';
 import { notify } from './lib/notify.mjs';
 import { prune } from './lib/prune.mjs';
 import { freeze } from './lib/freeze.mjs';
@@ -8,7 +9,9 @@ import { agentTelemetry } from './lib/agent-telemetry.mjs';
 import { harnessReport } from './lib/harness-report.mjs';
 import { experimentReport } from './lib/experiment-report.mjs';
 import { supervise } from './lib/process-supervisor.mjs';
+import { dispatchAfterRun } from './lib/dagu.mjs';
 import { daguGate } from './lib/dagu-gate.mjs';
+import { dagRetention } from './lib/retention.mjs';
 import { vendor } from './lib/vendor.mjs';
 import { kitReconcile } from './lib/kit-reconcile.mjs';
 import { setup } from './lib/setup.mjs';
@@ -25,10 +28,10 @@ import { recover } from './lib/recover.mjs';
 import { stall } from './lib/stall.mjs';
 import { piScratch } from './lib/delivery-scratch.mjs';
 
-const commands = new Map(Object.entries({ select, notify, route, prune, freeze, delivery, attempt, experiment, rca, vendor, setup, render,
+const commands = new Map(Object.entries({ select, placement, notify, route, prune, freeze, delivery, attempt, experiment, rca, vendor, setup, render,
   'issue-hygiene': issueHygiene, 'pr-ci': prCi, 'kit-reconcile': kitReconcile,
   'agent-telemetry': agentTelemetry, 'harness-report': harnessReport, 'experiment-report': experimentReport, 'dagu-gate': daguGate,
-  'pi-scratch': piScratch, supervise, recover, stall }));
+  'dispatch-after-run': dispatchAfterRun, 'dag-retention': dagRetention, 'pi-scratch': piScratch, supervise, recover, stall }));
 await main(() => {
   const [command, ...args] = process.argv.slice(2);
   const usage = `Usage: workflow-kit ${[...commands.keys()].join('|')} [ARGS]`;

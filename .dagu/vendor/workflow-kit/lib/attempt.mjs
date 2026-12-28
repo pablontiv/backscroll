@@ -5,7 +5,7 @@ import { atomicWrite, directory, EXIT, finalLine, identifier, KitError, lstat, p
 import { context, emit, json, oid, readBytes, readFile, readJson, rolePrompt, writeJson } from './lane.mjs';
 import { git, gitRun, hook, requireReservedUpgrade, reservedRun, withRun } from './delivery.mjs';
 import { parseDelivered, recordHarnessBlock } from './harness-report.mjs';
-import { ciDeadline, land, startCI, waitForBranchCI } from './pr-ci.mjs';
+import { ciDeadline, land, RepeatedBuildkiteFailure, startCI, waitForBranchCI } from './pr-ci.mjs';
 import { deliveryRoutes } from './routing.mjs';
 import { executeProbe, probeEvidence, probeInstructions, probeQaFiles, reuseFile, stageProbeAuthor } from './experiment-probe.mjs';
 import { acceptancePlan } from './acceptance-plan.mjs';
@@ -45,6 +45,7 @@ function rejectionDiagnostics(summary, sections) {
 }
 // The recovery ladder reads this stage from the ledger.
 export const probeStage = 'probe';
+export const repeatedBuildkiteStage = 'buildkite_infrastructure';
 const requirePhase = (a, phase) => requireThat(a.phase === phase, `Step requires ${phase}; current phase: ${a.phase}`);
 const branch = c => git(c.path, ['branch', '--show-current']).trim();
 const head = c => git(c.path, ['rev-parse', 'HEAD']).trim();
@@ -369,6 +370,7 @@ function advance(c, id) {
     const implementationDir = join(c.sessions, 'implement');
     const stagedGateLog = join(implementationDir, 'gate.log');
     rmSync(stagedGateLog, { force: true });
+    rmSync(join(implementationDir, 'proposal.patch'), { force: true });
     if (implement) {
       const priorGate = ledger.result?.stage === 'gate' && identifier.test(ledger.active);
       const prior = ledger.diagnostics ? `\nPrevious rejection\n${ledger.diagnostics}\n` : '';
@@ -391,8 +393,20 @@ function advance(c, id) {
         release = `\nVerified worker release: ${c.upgrade.version}. Review and commit the staged update. If lane patches need repair, use the same installer after editing the lane patches; do not fetch private sources or substitute another pin.\n${staging}${[process.execPath, ...args].map(value => "'" + value.replaceAll("'", "'\\''") + "'").join(' ')}\n`;
       }
       const gateLogNote = priorGate ? '\nThe full rejected attempt log is staged alongside this brief as `gate.log`.\n' : '';
-      const brief = `${c.config.repo}#${c.issue} against origin/${c.config.base}.\n\n${issue}${release}\nImplementation attempt ${ledger.count + 1} of ${c.config.max}. Commit the candidate in this checkout.\n${prior}${gateLogNote}`;
-      begin.implementation_dir = stageHandoff(c, prepared.base_commit, implementationDir, 'impl', 'Read implementation.md and commit your candidate. Report unavailable prerequisites with a structured BLOCKED verdict.', { 'implementation.md': brief });
+      const { l2Proposal } = ledger;
+      const proposal = l2Proposal && readBytes(join(c.sessions, 'l2', 'proposal.patch'), artifactLimit);
+      const base = l2Proposal?.base;
+      if (base) {
+        requireThat(oid.test(base) && branch(c) === c.branch, 'Cannot start the whole L2 candidate on the reserved branch', EXIT.unavailable);
+        git(c.path, ['reset', '--hard', base]);
+        git(c.path, ['clean', '-fd']);
+      }
+      const proposalNote = !proposal ? '' : '\nL2 proved `proposal.patch`, staged next to this brief. ' +
+        (base ? `This checkout was reset to the proof base ${base} (origin/${c.config.base} at L2 staging). ` : '') +
+        'Apply the patch from the issue worktree, review it against the issue, and commit the candidate.\n';
+      const brief = `${c.config.repo}#${c.issue} against origin/${c.config.base}.\n\n${issue}${release}\nImplementation attempt ${ledger.count + 1} of ${c.config.max}. Commit the candidate in this checkout.\n${proposalNote}${prior}${gateLogNote}`;
+      begin.implementation_dir = stageHandoff(c, base ?? prepared.base_commit, implementationDir, 'impl', 'Read implementation.md and commit your candidate. Report unavailable prerequisites with a structured BLOCKED verdict.',
+        { 'implementation.md': brief, ...(proposal && { 'proposal.patch': proposal }) });
       if (priorGate) copyFileSync(join(c.runState, 'attempts', ledger.active, 'gate.log'), stagedGateLog);
     }
     a = { phase: 'begun', begin, revalidateFrom: (c.config.deliverIntegrated || c.config.gateReuse) && ledger.revalidate ? ledger.active : undefined };
@@ -403,7 +417,7 @@ function advance(c, id) {
       put('diagnostics', hold ?? ledger.diagnostics ?? a.rejection.summary);
     }
     save();
-    writeJson(ledgerFile, { ...ledger, active: id, result: undefined });
+    writeJson(ledgerFile, { ...ledger, active: id, result: undefined, l2Proposal: undefined });
     return emit(begin);
   }
   requireThat(a && ledger.active === id, 'Not the active child attempt');
@@ -721,6 +735,7 @@ function advance(c, id) {
       } catch (error) {
         append('ci.log', `\n${error.message}\n`);
         if (error instanceof KitError) {
+          if (error instanceof RepeatedBuildkiteFailure) return reject(repeatedBuildkiteStage, error.message, read('ci.log'), true);
           if (error.status === EXIT.reject) return reject('deliver', error.message, read('ci.log'));
           if (error.status === EXIT.baseMoved) { progress('base_moved', { base_moved: true }); return EXIT.baseMoved; }
           if (error.status === EXIT.deadline) ciDeadline(c);

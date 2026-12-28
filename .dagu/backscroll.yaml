@@ -198,11 +198,11 @@ steps:
 
 handler_on:
   success:
-    action: dag.enqueue
-    with:
-      dag: dispatch
-      params:
-        TRIGGER_DAG: "${context.dag.name}"
+    # Native dag.enqueue cannot submit from a distributed worker.
+    id: kick_dispatch
+    env:
+      - TRIGGER_DAG: ${context.dag.name}
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" dispatch-after-run "$TRIGGER_DAG" "$RUN_ID"
 
   failure:
     id: report_failure

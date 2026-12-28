@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acceptanceLines, issueBodyLimit, issueShapeErrors, parseSections } from './issue-shape.mjs';
 import { acceptancePlan } from './acceptance-plan.mjs';
+import { dagu, remoteDagu } from './dagu.mjs';
 import { emit, json, loadLane, readFile, readJson, writeJson } from './lane.mjs';
 import { checked, directory, EXIT, identifier, locked, lstat, options, requireThat, text } from './runtime.mjs';
 
@@ -20,8 +21,6 @@ const priorities = ['Urgent', 'High', 'Medium', 'Low'];
 const ghEnv = { ...process.env, GH_PROMPT_DISABLED: '1' };
 const gh = (args, input = undefined, quiet = false) => checked('gh', args, EXIT.transient, { env: ghEnv, input,
   stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', quiet ? 'pipe' : 'inherit'] });
-const dagu = args => checked(process.env.DAGU_BIN || process.env.DAGU_EXECUTABLE || 'dagu', ['--context', 'local', ...args], EXIT.transient,
-  { stdio: ['ignore', 'pipe', 'pipe'] });
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const revision = issue => digest([issue.number, issue.title, issue.body, issue.updatedAt]);
 const urlFor = (config, number) => `https://github.com/${config.repo}/issues/${number}`;
@@ -297,8 +296,10 @@ function registration(name) {
 }
 
 function enqueue(config) {
-  const dag = registration('issue-hygiene');
-  if (!dag || !lstat(dag)?.isFile()) return false;
+  if (!remoteDagu()) {
+    const dag = registration('issue-hygiene');
+    if (!dag || !lstat(dag)?.isFile()) return false;
+  }
   directory(stateDir(config), { create: true });
   locked(join(stateDir(config), 'enqueue.lock'), () => {
     const prefix = `hygiene-${digest(config.name).slice(0, 12)}-`;
@@ -364,7 +365,8 @@ export function requestRcaHygiene(c, reason, claim = () => {}, diagnosed = false
   }
   // Older jobs may lack the claim yet still have a retained run.
   if (prior) requireThat(!targetedRun(id), 'Targeted issue hygiene did not confirm an edit');
-  const dag = registration('issue-hygiene') ?? fileURLToPath(new URL('../../factory/dags/issue-hygiene.yaml', import.meta.url));
+  const dag = remoteDagu() ? 'issue-hygiene' :
+    registration('issue-hygiene') ?? fileURLToPath(new URL('../../factory/dags/issue-hygiene.yaml', import.meta.url));
   directory(dirname(path), { create: true });
   writeJson(path, { id, reason });
   claim();

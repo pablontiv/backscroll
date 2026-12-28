@@ -2,11 +2,12 @@
 // implementation, gate or QA engine: L1 and L2 only add a diagnosis and budget.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { probeStage } from './attempt.mjs';
+import { probeStage, repeatedBuildkiteStage } from './attempt.mjs';
 import { recordCooldown } from './cooldown.mjs';
+import { git, gitEnv, gitRun } from './delivery.mjs';
 import { command, emit, json, notify, parseRoute, read, role, write } from './escalation.mjs';
 import { EXIT, requireThat } from './runtime.mjs';
 
@@ -26,10 +27,14 @@ export function recover([step]) {
   const saved = json(incidentFile);
   const incident = saved?.digest === digest ? saved : { digest, count: 0, history: [] };
   const ledger = json(ledgerFile);
+  // CI already performed L1's intervention on the unchanged candidate.
+  // No model RETRY may turn the same infrastructure failure into a new edit.
+  const pastL1 = LEVEL === 'l1' && ledger?.result?.stage === repeatedBuildkiteStage;
   const save = () => write(incidentFile, incident);
   const lane = Object.fromEntries(read(join(DAGU_DIR, 'lane.env')).split('\n').filter(l => /^\w+=/.test(l)).map(l => l.split(/=(.*)/s)));
 
   const brief = (last, rejection = '') => `${last.level.toUpperCase()} diagnosis\n${last.brief}\n\nLatest rejection\n${rejection}`;
+  const historyBrief = h => h.proofFailure ? `${h.brief}\n\nProof failed: ${h.proofFailure}` : h.brief;
 
   switch (step) {
     // A new run of the same unchanged issue continues its budget.
@@ -52,29 +57,47 @@ export function recover([step]) {
     }
     case 'stage': {
       const spent = ledger.count >= Number(MAX_ATTEMPTS);
-      emit({ investigate: !spent });
-      if (spent) break;
+      emit({ investigate: !spent && !pastL1 });
+      if (spent || pastL1) break;
       const dir = join(SESSIONS, LEVEL);
       write(join(dir, 'role.md'), role(LEVEL));
+      let proofInputs = '';
+      if (LEVEL === 'l2' && ledger.result.stage !== probeStage) {
+        const ref = `origin/${lane.BASE || 'main'}`;
+        const base = git(WORKTREE, ['rev-parse', '--verify', `refs/remotes/${ref}^{commit}`]).trim();
+        write(join(dir, 'proof-base.json'), { base });
+        proofInputs = `## Proof checkout\n\nIssue worktree: \`${WORKTREE}\` (including uncommitted changes).\n` +
+          `Whole candidate: a clean checkout of \`${ref}\` at \`${base}\`, from the same repository.\n\n`;
+      }
       write(join(dir, 'case.md'), `# ${lane.GH_REPO}#${number}\n\n${issue.title}\n\n${issue.body}\n\n` +
         `## Last result\n\n${ledger.result.outcome} at ${ledger.result.stage} after ${ledger.count} attempts\n\n${ledger.diagnostics ?? ledger.summary}\n\n` +
-        `## Earlier interventions\n\n${incident.history.map(h => `### ${h.level}: ${h.route}\n${h.brief}`).join('\n\n') || 'None.'}\n`);
+        proofInputs +
+        `## Earlier interventions\n\n${incident.history.map(h => `### ${h.level}: ${h.route}\n${historyBrief(h)}`).join('\n\n') || 'None.'}\n`);
       break;
     }
     case 'route': {
+      if (pastL1) { emit({ retry: false }); break; }
       const answer = read(ANSWER).trim();
-      let { route, reason } = parseRoute(answer, ['RETRY', 'WAIT', 'HUMAN']);
+      const { route: requested, reason } = parseRoute(answer, ['RETRY', 'WAIT', 'HUMAN']);
+      let route = requested;
       let on;
       // A probe proves itself: its controls run before it judges the candidate.
       const probe = ledger.result.stage === probeStage;
-      if (LEVEL === 'l2' && route === 'RETRY' && !probe && !proven(SESSIONS, WORKTREE)) route = 'UNPROVEN';
+      let l2Proposal, proofFailure;
+      if (LEVEL === 'l2' && route === 'RETRY' && !probe) {
+        const dir = join(SESSIONS, 'l2');
+        const base = reason.startsWith('whole candidate: ') ? json(join(dir, 'proof-base.json')).base : undefined;
+        proofFailure = proven(dir, WORKTREE, base);
+        if (proofFailure) route = 'UNPROVEN';
+        else l2Proposal = { base };
+      }
       if (route === 'WAIT') {
         on = blocker(reason, lane, number);
         if (on === false) route = 'STALE';
         else if (!on && (incident.waits = (incident.waits ?? 0) + 1) >= maxWaits) route = 'STALLED';
       }
       if (on || !['WAIT', 'STALLED'].includes(route)) incident.waits = 0;
-      incident.history.push({ run: RUN_ID, level: LEVEL, route, reason, on, brief: answer });
+      incident.history.push({ run: RUN_ID, level: LEVEL, route, reason, proofFailure, on, brief: answer });
       incident.count = ledger.count;
       const retry = route === 'RETRY';
       const diagnostics = brief(incident.history.at(-1), ledger.diagnostics);
@@ -82,7 +105,7 @@ export function recover([step]) {
       save();
       if (retry) {
         // Same ledger, same counters: Delivery sees one more rejection to fix.
-        write(ledgerFile, { ...ledger, revalidate: probe, probe: incident.probe, result: { ...ledger.result, outcome: 'retry' }, diagnostics });
+        write(ledgerFile, { ...ledger, l2Proposal, revalidate: probe, probe: incident.probe, result: { ...ledger.result, outcome: 'retry' }, diagnostics });
       }
       emit({ retry });
       break;
@@ -99,6 +122,7 @@ export function recover([step]) {
         // Reopening the issue starts a new budget.
         rmSync(incidentFile, { force: true });
       }
+      else if (pastL1) next = 'l2';
       else if (last?.route === 'WAIT') next = 'wait';
       else if (last?.route === 'HUMAN') next = 'l3';
       else next = LEVEL === 'l1' ? 'l2' : 'l3';
@@ -120,14 +144,14 @@ export function recover([step]) {
           title: `Bloqueado: ${lane.LANE_NAME} #${number} — ${issue.title}`, thread: join(state, `t3-thread-issue-${number}`), runId: RUN_ID, issue: number,
           message: `${lane.GH_REPO}#${number} needs Pones: ${last?.route === 'HUMAN' ? last.reason : 'L1 and L2 did not resolve it.'}\n\n` +
             `Implementation attempts: ${incident.count}. Remove the \`blocked\` label to give it a new budget.\n\n` +
-            `${incident.history.map(h => `## ${h.level.toUpperCase()}: ${h.route}\n\n${h.brief}`).join('\n\n')}\n\nRun artifacts: ${run}\n` });
+            `${incident.history.map(h => `## ${h.level.toUpperCase()}: ${h.route}\n\n${historyBrief(h)}`).join('\n\n')}\n\nRun artifacts: ${run}\n` });
         incident.noticed = true;
         save();
       }
       command('gh', ['issue', 'edit', number, '--repo', lane.GH_REPO, '--add-label', 'blocked']);
       // dispatch's census of blocked issues reads this receipt.
       write(receiptFile, { runId: RUN_ID });
-      write(incidentFile, { digest, count: 0, history: [], diagnostics: incident.history.map(h => h.brief).join('\n\n') });
+      write(incidentFile, { digest, count: 0, history: [], diagnostics: incident.history.map(historyBrief).join('\n\n') });
       break;
     }
     default: requireThat(false, 'recover resume|record|stage|route|finish|settle|wait|l3', EXIT.usage);
@@ -144,19 +168,33 @@ function blocker(reason, lane, number) {
   return status === 'OPEN' && url;
 }
 
-// L2 must show its proposal working: repro.sh fails on the checkout as it is
-// and passes with proposal.patch. The script decides, not another model.
-function proven(sessions, worktree) {
-  const dir = join(sessions, 'l2');
-  if (!['repro.sh', 'proposal.patch'].every(name => existsSync(join(dir, name)))) return false;
+// Return the failed check, or undefined when the proposal passes both controls.
+function proven(dir, worktree, base) {
+  for (const name of ['repro.sh', 'proposal.patch']) {
+    if (!existsSync(join(dir, name))) return `Missing ${name}`;
+  }
   const scratch = mkdtempSync(join(tmpdir(), 'l2-'));
   try {
     const copy = join(scratch, 'repo');
-    cpSync(worktree, copy, { recursive: true });
-    rmSync(join(copy, '.git'), { recursive: true, force: true });
-    const repro = () => spawnSync('bash', [join(dir, 'repro.sh')], { cwd: copy, stdio: 'ignore' }).status;
-    if (repro() !== 1) return false;
-    if (spawnSync('git', ['apply', join(dir, 'proposal.patch')], { cwd: copy }).status !== 0) return false;
-    return repro() === 0;
+    if (base) {
+      mkdirSync(copy);
+      // Materialize the pinned tree without changing the live index or branch.
+      const env = { ...gitEnv(), GIT_INDEX_FILE: join(scratch, 'index') };
+      for (const args of [['read-tree', base], ['checkout-index', '--all', `--prefix=${copy}/`]]) {
+        const result = gitRun(worktree, args, { env });
+        requireThat(result.status === 0, `Could not materialize the L2 proof checkout: git ${args[0]} failed`, EXIT.unavailable);
+      }
+    } else {
+      cpSync(worktree, copy, { recursive: true, verbatimSymlinks: true });
+      rmSync(join(copy, '.git'), { recursive: true, force: true });
+    }
+    const repro = () => spawnSync('bash', [join(dir, 'repro.sh')], { cwd: copy, stdio: 'ignore' });
+    const exit = result => result.status === null ? (result.signal ?? result.error?.message ?? 'no exit code') : `exit ${result.status}`;
+    const before = repro();
+    if (before.status !== 1) return `repro.sh before patch: expected exit 1, got ${exit(before)}`;
+    const apply = gitRun(copy, ['apply', join(dir, 'proposal.patch')], { stdio: ['ignore', 'pipe', 'pipe'] });
+    if (apply.status !== 0) return `git apply failed: ${apply.stderr.toString('utf8').trim() || `exit ${apply.status}`}`;
+    const after = repro();
+    if (after.status !== 0) return `repro.sh after patch: expected exit 0, got ${exit(after)}`;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
