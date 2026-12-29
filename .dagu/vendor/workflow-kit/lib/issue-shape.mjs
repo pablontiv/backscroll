@@ -57,7 +57,9 @@ export function postLandHostSetup(body) {
 
 export function issueShapeErrors(body) {
   const errors = [];
-  if (body.length > issueBodyLimit) errors.push(`body has ${body.length} characters; maximum is ${issueBodyLimit}`);
+  // Publication metadata is not part of the authored body limit.
+  const length = body.replace(/^(?:<!-- a4s-(?:issue-create: [0-9a-f]{64}|(?:split-source|inherited-prerequisite): https:\/\/github\.com\/[^\s]+) -->\r?\n)+/, '').length;
+  if (length > issueBodyLimit) errors.push(`body has ${length} characters; maximum is ${issueBodyLimit}`);
 
   const parsed = parseSections(body);
   const { sections, unknown, duplicates } = parsed;

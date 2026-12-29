@@ -16,8 +16,9 @@ hostnames or addresses, credentials or tokens, raw logs, personal data, session
 identifiers or text, or other non-public material. Do not quote rejected content.
 
 Emit exactly one line. `VERDICT: PASS` approves the exact staged report. The kit
-publishes approved PASS and FAIL reports and holds approved INCONCLUSIVE
-reports for RCA. Otherwise emit
+publishes approved PASS, FAIL, and complete INCONCLUSIVE reports. An
+INCONCLUSIVE report with a `Missing prerequisite:` line stays private and goes
+to experiment recovery. Otherwise emit
 `VERDICT: FAIL evidence`, `VERDICT: FAIL verdict`, or `VERDICT: FAIL privacy`.
 If a prerequisite prevents review, emit `VERDICT: BLOCKED <env|tool|task>: <reason>`
 with one public-safe reason (at most 500 characters), not raw diagnostics.

@@ -1,7 +1,7 @@
 # Find why the lane keeps failing
 
-The same infrastructure error stopped several runs in a row. Read `case.md`,
-then the runs (`dagu status`, and the log files it lists) and
+Infrastructure errors stopped several runs in a row. They may differ by run.
+Read `case.md`, then the runs (`dagu status`, and the log files it lists) and
 the checkout. Do not edit the checkout, run or retry DAGs, change live services,
 or contact anyone. You may test a hypothesis in a scratch copy. Name the first
 error and its cause, with evidence. Finish with one ROUTE line:

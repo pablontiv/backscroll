@@ -49,7 +49,7 @@ export function selectRun(c) {
   if (c.experiment && c.config.experimentLiveHost && !c.issue) return emit({ number: 0 });
   const number = findIssue(c.config.repo, c.experiment ? 'experiment' : 'delivery', c.issue,
     c.experiment ? undefined : () => requestIssueHygiene(c.config), upgradeDir(c), upgrade => admitsEngine(c, upgrade),
-    undefined, c.experiment ? undefined : skipDelivery(c));
+    undefined, c.experiment ? coolingDown(c.state, c.issue) : skipDelivery(c));
   emit(number === undefined ? { number: 0 } : { number });
 }
 
@@ -101,7 +101,7 @@ function eligibleUpgrade(c, cleanStop = false) {
     }, () => {
       // A worker authorization/publication problem is not GitHub ineligibility.
       throw new KitError(EXIT.transient, 'Kit upgrade admission failed; see selector hold diagnostics');
-    }, c.experiment ? coolingDown(c.config.state, c.issue) : skipDelivery(c));
+    }, c.experiment ? coolingDown(c.state, c.issue) : skipDelivery(c));
   if (selected !== Number(c.issue)) {
     if (cleanStop) stopIneligible(c);
     throw new KitError(EXIT.transient, ineligibleMessage);
@@ -117,9 +117,11 @@ export function requireReservedUpgrade(c, cleanStop = false) {
 
 export function reserve(c) {
   const r = owned(c, c.issue);
-  const upgrade = eligibleUpgrade(c, true);
   directory(c.state, { create: true });
   locked(c.state, () => {
+    // Hygiene takes the same lock when publishing a split claim. Check
+    // eligibility here so it cannot publish a claim between selection and lease.
+    const upgrade = eligibleUpgrade(c, true);
     directory(c.runState, { create: true });
     directory(c.sessions, { create: true });
     directory(dirname(r.path), { create: true });
@@ -621,8 +623,6 @@ export function deferRcaOutage(c, gate, kind, detail, stage, releasable, failure
 
 const escalationKinds = new Map([
   ['delivery escalation', 'delivery_escalation'],
-  ['experiment escalation', 'experiment_escalation'],
-  ['experiment inconclusive', 'experiment_inconclusive'],
 ]);
 
 export function notifyEscalation(c, kind, detail, stage = undefined, releasable = false) {
@@ -638,10 +638,7 @@ export function infrastructure(c, stage = c.values.stage ?? 'unknown') {
   const block = r && readJson(join(c.runState, 'harness-block.json'));
   const issue = c.issue ?? r?.issue;
   const affected = { ...c, issue };
-  if (r && readJson(join(c.runState, 'ci-deadline-alert.json'))) return true;
-  const ci = r && stage === 'CI deadline (124)' && readJson(join(c.runState, 'pr-ci.json'));
-  const remote = ci?.pr ? `PR: https://github.com/${c.config.repo}/pull/${ci.pr} (${ci.head})\nConfirm remote merge state before recovery.\n` : '';
-  const detail = `Stage: ${stage}\n${remote}${block ? `${block.kind}: ${block.summary}\n` : ''}Run artifacts: ${c.runState}`;
+  const detail = `Stage: ${stage}\n${block ? `${block.kind}: ${block.summary}\n` : ''}Run artifacts: ${c.runState}`;
   enqueueRca(affected, 'infrastructure', detail, stage);
   return true;
 }

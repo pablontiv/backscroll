@@ -17,6 +17,8 @@ env:
   - RUN_ID: ${context.run.id}
   - DAGU_DIR: /home/shared/harness/.backscroll-delivery/experiment/runs/${context.run.id}/dagu
   - ENGINE: experiment
+  - SESSIONS: ${env.DAGU_DIR}/../recovery-sessions
+  - KIT: ${env.DAGU_DIR}/vendor/workflow-kit/cli.mjs
   - PATH: /home/pones/bin:/home/pones/.local/bin:/run/current-system/sw/bin:/home/pones/.local/opt/dagu:/usr/local/bin:/usr/bin:/bin
 
 steps:
@@ -148,30 +150,155 @@ steps:
       verdict: {from: stdout, decode: json, select: .verdict}
 
   - id: publish_verdict
+    continue_on: {skipped: true}
     depends: [decide]
     preconditions:
       - condition: ${decide.output.verdict}
-        expected: 're:^(PASS|FAIL)$'
+        expected: 're:^(PASS|FAIL|INCONCLUSIVE)$'
     retry_policy: *network_retry
-    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" experiment publish --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
+    run: node "$KIT" experiment publish --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
 
   - id: notify_pass
-    # The kit records a per-run receipt for this decision-only Research notice.
-    # Publishing the report does not authorize Research to file an issue.
+    continue_on: {skipped: true}
     depends: [publish_verdict]
     preconditions:
       - condition: ${decide.output.verdict}
         expected: PASS
     retry_policy: *network_retry
+    # Only PASS sends the decision-only Research notice.
     run: bash "$DAGU_DIR/root-handler.sh" notify
 
-  - id: escalate
+  - id: recovery_start
     depends: [decide]
+    retry_policy: *network_retry
     preconditions:
       - condition: ${decide.output.verdict}
-        expected: 're:^(exhausted|INCONCLUSIVE)$'
+        expected: exhausted
+    continue_on: {skipped: true}
+    run: node "$KIT" recover experiment-start
+    output:
+      next: {from: stdout, decode: json, select: .next}
+
+  - id: stage_l1
+    depends: [recovery_start]
+    preconditions: &l1_ready
+      - condition: ${recovery_start.output.next}
+        expected: l1
+    continue_on: {skipped: true}
+    env:
+      - LEVEL: l1
+    run: node "$KIT" recover experiment-stage
+
+  - id: l1
+    depends: [stage_l1]
+    preconditions: *l1_ready
+    action: harness.run
+    continue_on: {skipped: true, failure: true, mark_success: true}
+    working_dir: ${prepare_worktree.output.path}
+    env:
+      - PATH: ${env.DAGU_DIR}/vendor/workflow-kit/bin:${env.PATH}
+      - SANDBOX_MODE: none
+    with:
+      prompt: Read ${env.SESSIONS}/l1/case.md and follow your role brief. End with one ROUTE line.
+      model: openai-codex/gpt-6.3-astra
+      thinking: medium
+      tools: read,grep,find,ls,bash
+      append_system_prompt: ${env.SESSIONS}/l1/role.md
+      session_dir: ${env.SESSIONS}/l1
+      no_session: false
+      no_extensions: true
+      no_mcp: true
+      no_skills: true
+    stdout: {artifact: l1.log}
+
+  - id: route_l1
+    depends: [l1]
+    preconditions: &recovering
+      - condition: ${decide.output.verdict}
+        expected: exhausted
+    continue_on: {skipped: true}
     retry_policy: *network_retry
-    run: bash "$DAGU_DIR/root-handler.sh" escalate
+    env:
+      - LEVEL: l1
+      - NEXT: ${recovery_start.output.next}
+      - ANSWER: ${context.paths.artifacts_dir}/l1.log
+    run: |
+      if [[ $NEXT == "$LEVEL" ]]; then exec node "$KIT" recover experiment-route; fi
+      printf '{"next":"%s"}\n' "$NEXT"
+    output:
+      next: {from: stdout, decode: json, select: .next}
+
+  - id: stage_l2
+    depends: [route_l1]
+    preconditions: &l2_ready
+      - condition: ${route_l1.output.next}
+        expected: l2
+    continue_on: {skipped: true}
+    env:
+      - LEVEL: l2
+    run: node "$KIT" recover experiment-stage
+
+  - id: l2
+    depends: [stage_l2]
+    preconditions: *l2_ready
+    action: harness.run
+    continue_on: {skipped: true, failure: true, mark_success: true}
+    working_dir: ${prepare_worktree.output.path}
+    env:
+      - PATH: ${env.DAGU_DIR}/vendor/workflow-kit/bin:${env.PATH}
+      - SANDBOX_MODE: none
+    with:
+      prompt: Read ${env.SESSIONS}/l2/case.md and follow your role brief. End with one ROUTE line.
+      model: anthropic/claude-fable-5-2
+      thinking: medium
+      tools: read,grep,find,ls,bash
+      append_system_prompt: ${env.SESSIONS}/l2/role.md
+      session_dir: ${env.SESSIONS}/l2
+      no_session: false
+      no_extensions: true
+      no_mcp: true
+      no_skills: true
+    stdout: {artifact: l2.log}
+
+  - id: route_l2
+    depends: [l2]
+    preconditions: *recovering
+    continue_on: {skipped: true}
+    retry_policy: *network_retry
+    env:
+      - LEVEL: l2
+      - NEXT: ${route_l1.output.next}
+      - ANSWER: ${context.paths.artifacts_dir}/l2.log
+    run: |
+      if [[ $NEXT == "$LEVEL" ]]; then exec node "$KIT" recover experiment-route; fi
+      printf '{"next":"%s"}\n' "$NEXT"
+    output:
+      next: {from: stdout, decode: json, select: .next}
+
+  - id: wait
+    depends: [route_l2]
+    preconditions:
+      - condition: ${route_l2.output.next}
+        expected: wait
+    continue_on: {skipped: true}
+    retry_policy: *network_retry
+    run: node "$KIT" recover wait
+
+  - id: l3
+    depends: [route_l2]
+    preconditions:
+      - condition: ${route_l2.output.next}
+        expected: l3
+    continue_on: {skipped: true}
+    retry_policy: *network_retry
+    run: node "$KIT" recover l3
+
+  - id: clear_stall
+    depends: [notify_pass, wait, l3]
+    preconditions: *selected
+    env:
+      - SELECTED_ISSUE: ${select_issue.output.number}
+    run: node "$KIT" stall clear
 
 handler_on:
   success:
@@ -183,16 +310,140 @@ handler_on:
 
   failure:
     id: report_failure
-    env:
-      - REQUESTED_ISSUE: ${params.ISSUE}
-      - FAILED_STEPS: |
+    action: dag.run
+    with:
+      dag: backscroll-report-failure
+      params:
+        BOOTSTRAP: ${env.BOOTSTRAP}
+        DAGU_DIR: ${env.DAGU_DIR}
+        RUN_ID: ${context.run.id}
+        PATH: ${env.PATH}
+        REQUESTED_ISSUE: ${params.ISSUE}
+        SELECTED_ISSUE: ${select_issue.output.number}
+        FAILED_STEPS: >-
           prune_state:${prune_state.exit_code} select_issue:${select_issue.exit_code} reserve:${reserve.exit_code}
           freeze_dagu:${freeze_dagu.exit_code} prepare_worktree:${prepare_worktree.exit_code} render_issue:${render_issue.exit_code}
           run_experiment:${run_experiment.exit_code} check_report:${check_report.exit_code} offline_checks:${offline_checks.exit_code}
           review_report:${review_report.exit_code} decide:${decide.exit_code} publish_verdict:${publish_verdict.exit_code}
-          notify_pass:${notify_pass.exit_code} escalate:${escalate.exit_code}
-    run: bash "$BOOTSTRAP/root-handler.sh" infrastructure --stage "$FAILED_STEPS"
+          notify_pass:${notify_pass.exit_code} recovery_start:${recovery_start.exit_code} stage_l1:${stage_l1.exit_code}
+          l1:${l1.exit_code} route_l1:${route_l1.exit_code} stage_l2:${stage_l2.exit_code} l2:${l2.exit_code}
+          route_l2:${route_l2.exit_code} wait:${wait.exit_code} l3:${l3.exit_code} clear_stall:${clear_stall.exit_code}
 
   exit:
     id: remove_worktree
     run: bash "$BOOTSTRAP/root-handler.sh" cleanup
+---
+# Dagu resolves inline child names only within this file. The reporter uses
+# the same stall commands as the delivery DAG; it needs no separate registration.
+name: backscroll-report-failure
+type: graph
+labels: [infrastructure]
+hist_retention_days: 36500
+shell: bash
+artifacts: {enabled: true}
+harness:
+  provider: pi
+  exclude_tools: codemode
+
+params:
+  - BOOTSTRAP: ""
+  - DAGU_DIR: ""
+  - RUN_ID: ""
+  - REQUESTED_ISSUE: ""
+  - SELECTED_ISSUE: ""
+  - PATH: ""
+  - FAILED_STEPS: ""
+
+steps:
+  - id: record
+    retry_policy: {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30}
+    run: |
+      # The vendored kit can be what is broken; the host copy still counts.
+      kit="$BOOTSTRAP/vendor/workflow-kit/cli.mjs"
+      bash "$BOOTSTRAP/gate.sh" verify >&2 || kit=/home/shared/harness/a4s/packages/workflow-kit/cli.mjs
+      exec node "$kit" stall failed
+    output:
+      level: {from: stdout, decode: json, select: .level}
+      dir: {from: stdout, decode: json, select: .dir}
+      kit: {from: stdout, decode: json, select: .kit}
+      bin: {from: stdout, decode: json, select: .bin}
+
+  - id: l1
+    depends: [record]
+    preconditions:
+      - condition: ${record.output.level}
+        expected: l1
+    action: harness.run
+    working_dir: ${params.BOOTSTRAP}/..
+    # Without an answer, the next level takes over.
+    continue_on: {skipped: true, failure: true, mark_success: true}
+    env:
+      - PATH: ${record.output.bin}:${params.PATH}
+      - SANDBOX_MODE: none
+    with:
+      prompt: Read ${record.output.dir}/l1/case.md and follow your role brief. End with one ROUTE line.
+      model: openai-codex/gpt-6.3-astra
+      thinking: medium
+      tools: read,grep,find,ls,bash
+      append_system_prompt: ${record.output.dir}/l1/role.md
+      session_dir: ${record.output.dir}/l1
+      no_session: false
+    stdout: {artifact: l1.log}
+
+  - id: route_l1
+    depends: [l1]
+    env:
+      - LEVEL: l1
+      - NEXT: ${record.output.level}
+      - ANSWER: ${context.paths.artifacts_dir}/l1.log
+      - KIT: ${record.output.kit}
+    run: |
+      if [[ $NEXT == "$LEVEL" ]]; then exec node "$KIT" stall route; fi
+      printf '{"next":"%s"}\n' "$NEXT"
+    output:
+      next: {from: stdout, decode: json, select: .next}
+
+  - id: l2
+    depends: [route_l1]
+    preconditions:
+      - condition: ${route_l1.output.next}
+        expected: l2
+    action: harness.run
+    working_dir: ${params.BOOTSTRAP}/..
+    # Without an answer, the next level takes over.
+    continue_on: {skipped: true, failure: true, mark_success: true}
+    env:
+      - PATH: ${record.output.bin}:${params.PATH}
+      - SANDBOX_MODE: none
+    with:
+      prompt: Read ${record.output.dir}/l2/case.md and follow your role brief. End with one ROUTE line.
+      model: anthropic/claude-fable-5-2
+      thinking: medium
+      tools: read,grep,find,ls,bash
+      append_system_prompt: ${record.output.dir}/l2/role.md
+      session_dir: ${record.output.dir}/l2
+      no_session: false
+    stdout: {artifact: l2.log}
+
+  - id: route_l2
+    depends: [l2]
+    env:
+      - LEVEL: l2
+      - NEXT: ${route_l1.output.next}
+      - ANSWER: ${context.paths.artifacts_dir}/l2.log
+      - KIT: ${record.output.kit}
+    run: |
+      if [[ $NEXT == "$LEVEL" ]]; then exec node "$KIT" stall route; fi
+      printf '{"next":"%s"}\n' "$NEXT"
+    output:
+      next: {from: stdout, decode: json, select: .next}
+
+  - id: l3
+    depends: [route_l2]
+    preconditions:
+      - condition: ${route_l2.output.next}
+        expected: l3
+    retry_policy: {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [75]}
+    env:
+      - KIT: ${record.output.kit}
+    run: node "$KIT" stall l3

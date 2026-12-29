@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { checked, directory, EXIT, lstat, options, requireThat, text } from './runtime.mjs';
 
 export function freeze(args) {
-  const { values } = options(args, { repo: { type: 'string' }, output: { type: 'string' } });
+  const { values } = options(args, { repo: { type: 'string' }, output: { type: 'string' }, 'include-source-kit': { type: 'boolean' } });
   const repo = values.repo ?? process.env.REPO_ROOT;
   const output = values.output ?? process.env.DAGU_DIR;
   requireThat(text(repo) && text(output), 'freeze [--repo DIR (or REPO_ROOT)] [--output DIR (or DAGU_DIR)]');
@@ -27,6 +27,14 @@ export function freeze(args) {
     const env = { ...process.env, TAR_OPTIONS: '' };
     checked('tar', ['-C', source, '--anchored', '--exclude=./state', '--exclude=./worktrees', '-cf', archive, '.'], EXIT.unavailable, { env });
     checked('tar', ['-C', snapshot, '-xf', archive], EXIT.unavailable, { env });
+    // A4S can use its own trusted source before that code has a published pin.
+    if (values['include-source-kit']) {
+      const destKit = join(snapshot, 'workflow-kit-source');
+      mkdirSync(destKit);
+      for (const entry of ['cli.mjs', 'lib', 'bin']) {
+        cpSync(resolve(repo, 'packages/workflow-kit', entry), join(destKit, entry), { recursive: true });
+      }
+    }
     try { renameSync(snapshot, dest); }
     catch (error) { if (error.code !== 'ENOTEMPTY' || !lstat(dest)?.isDirectory()) throw error; }
   } finally { rmSync(stage, { recursive: true, force: true }); }

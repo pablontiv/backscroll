@@ -4,7 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { parseEnv } from 'node:util';
 import { probeStage, repeatedBuildkiteStage } from './attempt.mjs';
 import { recordCooldown } from './cooldown.mjs';
 import { git, gitEnv, gitRun } from './delivery.mjs';
@@ -13,14 +14,18 @@ import { EXIT, requireThat } from './runtime.mjs';
 
 /** @param {string[]} args Dagu passes everything but the step in the environment. */
 export function recover([step]) {
-  const { DAGU_DIR, RUN_ID, LEVEL, SESSIONS, WORKTREE, MAX_ATTEMPTS, ANSWER } = process.env;
+  const { DAGU_DIR, RUN_ID, LEVEL, SESSIONS, WORKTREE, MAX_ATTEMPTS, ANSWER, ENGINE } = process.env;
+  const experiment = ENGINE === 'experiment';
   const run = dirname(DAGU_DIR);
   const state = dirname(dirname(run));
   // Four waits of 15 minutes for something that is not an issue.
   const maxWaits = 4;
   const ledgerFile = join(run, 'attempt-ledger.json');
   const issue = json(join(run, 'issue.json'));
-  const number = json(join(run, 'reservation.json')).issue;
+  const reservation = json(join(run, 'reservation.json'));
+  const replay = !reservation && step === 'l3' && json(join(run, 'cleaned.json')) === true;
+  const number = reservation?.issue ?? (replay && issue?.number);
+  requireThat(/^[1-9]\d*$/.test(String(number)) && typeof issue?.body === 'string', 'Missing recovery issue snapshot');
   const digest = createHash('sha256').update(issue.body).digest('hex');
   const incidentFile = join(state, 'incidents', `${number}.json`);
   const receiptFile = join(state, 'incidents', `${number}.l3.json`);
@@ -31,15 +36,53 @@ export function recover([step]) {
   // No model RETRY may turn the same infrastructure failure into a new edit.
   const pastL1 = LEVEL === 'l1' && ledger?.result?.stage === repeatedBuildkiteStage;
   const save = () => write(incidentFile, incident);
-  const lane = Object.fromEntries(read(join(DAGU_DIR, 'lane.env')).split('\n').filter(l => /^\w+=/.test(l)).map(l => l.split(/=(.*)/s)));
+  const laneFile = join(DAGU_DIR, 'lane.env');
+  const lane = parseEnv(read(laneFile));
+  if (replay) requireThat(issue.url?.toLowerCase() === `https://github.com/${lane.GH_REPO.toLowerCase()}/issues/${number}`,
+    'Invalid recovery issue snapshot');
 
   const brief = (last, rejection = '') => `${last.level.toUpperCase()} diagnosis\n${last.brief}\n\nLatest rejection\n${rejection}`;
   const historyBrief = h => h.proofFailure ? `${h.brief}\n\nProof failed: ${h.proofFailure}` : h.brief;
 
   switch (step) {
+    case 'experiment-start': {
+      const result = json(join(run, 'experiment.json'));
+      requireThat(experiment && result?.phase === 'rejected', 'No rejected experiment to investigate');
+      recordCooldown(state, String(number), RUN_ID);
+      // Finish a pending L3 before paying for another diagnosis.
+      const receipt = json(receiptFile);
+      emit({ next: incident.l3 || receipt?.runId === RUN_ID ? 'l3' : 'l1' });
+      break;
+    }
+    case 'experiment-stage': {
+      const result = json(join(run, 'experiment.json'));
+      requireThat(experiment && result?.phase === 'rejected' && ['l1', 'l2'].includes(LEVEL), 'No experiment recovery level to stage');
+      const dir = join(SESSIONS, LEVEL);
+      write(join(dir, 'role.md'), role(`experiment-${LEVEL}`));
+      const draft = result.digest ? `\nPrivate staged draft: ${join(run, 'report.md')}\n` : '';
+      write(join(dir, 'case.md'), `# ${lane.GH_REPO}#${number}\n\n${issue.title}\n\n${issue.body}\n\n` +
+        `## Rejected experiment\n\n${result.step}: ${result.reason}\n${draft}\n` +
+        `## Earlier interventions\n\n${incident.history.map(h => `### ${h.level}: ${h.route}\n${historyBrief(h)}`).join('\n\n') || 'None.'}\n`);
+      break;
+    }
+    case 'experiment-route': {
+      requireThat(experiment && ['l1', 'l2'].includes(LEVEL), 'Missing experiment recovery level');
+      let entry = incident.history.find(h => h.run === RUN_ID && h.level === LEVEL);
+      if (!entry) {
+        const answer = existsSync(ANSWER) ? read(ANSWER).trim() : '';
+        const { route, reason } = parseRoute(answer, ['WAIT', 'HUMAN']);
+        const on = route === 'WAIT' && blocker(reason, lane, number);
+        entry = { run: RUN_ID, level: LEVEL, route: route === 'WAIT' && !on ? 'STALE' : route,
+          reason, on: on || undefined, brief: answer };
+        incident.history.push(entry);
+        save();
+      }
+      emit({ next: entry.route === 'WAIT' ? 'wait' : entry.route === 'HUMAN' || LEVEL === 'l2' ? 'l3' : 'l2' });
+      break;
+    }
     // A new run of the same unchanged issue continues its budget.
     case 'resume':
-      rmSync(receiptFile, { force: true });
+      if (json(receiptFile)?.runId !== RUN_ID) rmSync(receiptFile, { force: true });
       if (incident.diagnostics && !ledger) {
         write(ledgerFile, { count: incident.count, revalidate: false, summary: incident.summary, diagnostics: incident.diagnostics, probe: incident.probe });
       }
@@ -66,8 +109,8 @@ export function recover([step]) {
         const ref = `origin/${lane.BASE || 'main'}`;
         const base = git(WORKTREE, ['rev-parse', '--verify', `refs/remotes/${ref}^{commit}`]).trim();
         write(join(dir, 'proof-base.json'), { base });
-        proofInputs = `## Proof checkout\n\nIssue worktree: \`${WORKTREE}\` (including uncommitted changes).\n` +
-          `Whole candidate: a clean checkout of \`${ref}\` at \`${base}\`, from the same repository.\n\n`;
+        proofInputs = `## Proof checkout\n\nIssue worktree: \`${WORKTREE}\` (including dirty and untracked files).\n` +
+          `Whole candidate: the files from \`${ref}\` at pinned commit \`${base}\`.\n\n`;
       }
       write(join(dir, 'case.md'), `# ${lane.GH_REPO}#${number}\n\n${issue.title}\n\n${issue.body}\n\n` +
         `## Last result\n\n${ledger.result.outcome} at ${ledger.result.stage} after ${ledger.count} attempts\n\n${ledger.diagnostics ?? ledger.summary}\n\n` +
@@ -137,24 +180,46 @@ export function recover([step]) {
       break;
     }
     case 'l3': {
+      const reset = () => write(incidentFile, { digest, count: 0, history: [], diagnostics: incident.history.map(historyBrief).join('\n\n') });
+      const receipt = json(receiptFile);
+      if (receipt?.runId === RUN_ID || (incident.l3 && receipt?.noticeRun === incident.l3.runId)) {
+        if (incident.l3 || incident.noticed) reset();
+        break;
+      }
       const last = incident.history.at(-1);
-      // Notify before the label: a labeled issue is never selected again.
-      if (!incident.noticed) {
-        notify({ lane: join(DAGU_DIR, 'lane.env'), project: lane.REPO_ROOT,
-          title: `Bloqueado: ${lane.LANE_NAME} #${number} — ${issue.title}`, thread: join(state, `t3-thread-issue-${number}`), runId: RUN_ID, issue: number,
+      if (replay) requireThat(incident.l3?.runId === RUN_ID || last?.run === RUN_ID, 'No pending L3 for this run');
+      // Retain the identity and exact text across a lost reply or another run.
+      if (!incident.l3) {
+        const budget = experiment ? 'Experiment did not produce a publishable verdict.' : `Implementation attempts: ${incident.count}.`;
+        incident.l3 = { runId: RUN_ID, title: `Bloqueado: ${lane.LANE_NAME} #${number} — ${issue.title}`,
           message: `${lane.GH_REPO}#${number} needs Pones: ${last?.route === 'HUMAN' ? last.reason : 'L1 and L2 did not resolve it.'}\n\n` +
-            `Implementation attempts: ${incident.count}. Remove the \`blocked\` label to give it a new budget.\n\n` +
-            `${incident.history.map(h => `## ${h.level.toUpperCase()}: ${h.route}\n\n${historyBrief(h)}`).join('\n\n')}\n\nRun artifacts: ${run}\n` });
+            `${budget} Remove the \`blocked\` label to retry.\n\n` +
+            `${incident.history.map(h => `## ${h.level.toUpperCase()}: ${h.route}\n\n${historyBrief(h)}`).join('\n\n')}\n\nRun artifacts: ${run}\n` };
+        save();
+      }
+      // Confirm the notice before the label: a labeled issue is never selected again.
+      if (!incident.noticed) {
+        const { runId, title, message } = incident.l3;
+        notify({ lane: laneFile, project: lane.REPO_ROOT, title, message, runId, issue: number,
+          thread: join(state, `t3-thread-issue-${number}`), receipt: join(state, 'runs', runId, 'l3-notice.json') });
         incident.noticed = true;
         save();
       }
-      command('gh', ['issue', 'edit', number, '--repo', lane.GH_REPO, '--add-label', 'blocked']);
+      const held = () => {
+        const { labels } = JSON.parse(command('gh', ['issue', 'view', number, '--repo', lane.GH_REPO, '--json', 'labels']));
+        requireThat(Array.isArray(labels) && labels.every(label => typeof label?.name === 'string'), 'Cannot confirm issue labels', EXIT.transient);
+        return labels.some(label => label.name.toLowerCase() === 'blocked');
+      };
+      if (!held()) {
+        command('gh', ['issue', 'edit', number, '--repo', lane.GH_REPO, '--add-label', 'blocked']);
+        requireThat(held(), 'Could not confirm the L3 hold', EXIT.transient);
+      }
       // dispatch's census of blocked issues reads this receipt.
-      write(receiptFile, { runId: RUN_ID });
-      write(incidentFile, { digest, count: 0, history: [], diagnostics: incident.history.map(historyBrief).join('\n\n') });
+      write(receiptFile, { runId: RUN_ID, noticeRun: incident.l3.runId });
+      reset();
       break;
     }
-    default: requireThat(false, 'recover resume|record|stage|route|finish|settle|wait|l3', EXIT.usage);
+    default: requireThat(false, 'recover resume|record|stage|route|finish|settle|experiment-start|experiment-stage|experiment-route|wait|l3', EXIT.usage);
   }
 }
 
@@ -185,10 +250,13 @@ function proven(dir, worktree, base) {
         requireThat(result.status === 0, `Could not materialize the L2 proof checkout: git ${args[0]} failed`, EXIT.unavailable);
       }
     } else {
-      cpSync(worktree, copy, { recursive: true, verbatimSymlinks: true });
-      rmSync(join(copy, '.git'), { recursive: true, force: true });
+      // A .git file in a linked worktree can point back to the live repository.
+      cpSync(worktree, copy, { recursive: true, verbatimSymlinks: true, filter: path => basename(path) !== '.git' });
     }
-    const repro = () => spawnSync('bash', [join(dir, 'repro.sh')], { cwd: copy, stdio: 'ignore' });
+    // Supply a local Git root without checking out or staging over the proof files.
+    git(copy, ['init', '--quiet', '--template=']);
+    const env = gitEnv();
+    const repro = () => spawnSync('bash', [join(dir, 'repro.sh')], { cwd: copy, env, stdio: 'ignore' });
     const exit = result => result.status === null ? (result.signal ?? result.error?.message ?? 'no exit code') : `exit ${result.status}`;
     const before = repro();
     if (before.status !== 1) return `repro.sh before patch: expected exit 1, got ${exit(before)}`;

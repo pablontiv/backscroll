@@ -47,6 +47,39 @@ export function t3Binary({ T3_BIN, PATH, HOME } = process.env) {
   return newest;
 }
 
+// Every thread this file starts is an operational escalation. The prefix gives
+// it to Pones's second in command. Pones takes a thread back by removing it.
+const prefix = '[SIC] ';
+const sicTitle = title => prefix + title.replace(/^(?:\[SIC\] )+/, '');
+const isSic = title => typeof title === 'string' && title.startsWith(prefix);
+// One empty file for each thread that was seen with the prefix, by thread ID.
+const sicRecord = id => join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'a4s/sic-threads', id);
+
+function rememberSic(id) {
+  const path = sicRecord(id);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, '');
+}
+
+/** Whether Pones removed the prefix of this listed thread. Never read it, reuse it or send to it. */
+function takenBack({ threadId: id, title }) {
+  if (!isSic(title)) return Boolean(lstat(sicRecord(id)));
+  rememberSic(id);
+  return false;
+}
+
+/**
+ * The threads that may hold a start whose reply was lost: first those with its
+ * title, then renamed ones. Without the prefix, a thread is only a candidate if
+ * the start had none either (an older kit).
+ */
+function startCandidates(threads, title) {
+  const candidates = threads.filter(row => threadId.test(row?.threadId ?? '') && !takenBack(row) &&
+    (isSic(row.title) || (!isSic(title) && row.title === title)));
+  const sameTitle = row => sicTitle(row.title) === sicTitle(title);
+  return [candidates.filter(sameTitle), candidates.filter(row => !sameTitle(row))].map(rows => rows.map(row => row.threadId));
+}
+
 // Suppress recurrences only when T3 confirms the exact notice is still open.
 export function noticeThreadOpen(project, id) {
   if (!project || typeof id !== 'string' || !threadId.test(id)) return false;
@@ -136,6 +169,7 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
       if (state.pendingStart === key) {
         state.thread = id;
         state.project = state.pendingProject ?? project;
+        if (isSic(state.pendingTitle)) rememberSic(id);
       }
       state.deliveries[key] = id;
       clear(key);
@@ -146,8 +180,10 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
       return shown?.thread?.threadId === id && Array.isArray(shown.messages) && shown.messages.some(message =>
         message.role === 'user' && typeof message.text === 'string' && message.text.split('\n').includes(marker(key)));
     });
-    const observe = (key, candidates) => {
-      const matches = receipts(key, candidates);
+    const firstReceipts = (key, groups) => groups.reduce((found, group) => found.length ? found : receipts(key, group), []);
+    const sentTo = (id, root) => list(root).filter(row => row?.threadId === id && !takenBack(row)).map(row => row.threadId);
+    const observe = (key, ...groups) => {
+      const matches = firstReceipts(key, groups);
       // Neither an attempted call nor a title alone is a delivery receipt.
       // An ambiguous write is observed, never repeated.
       requireThat(matches.length === 1, unconfirmed, EXIT.transient);
@@ -157,12 +193,12 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
     if (state.pendingStart) {
       const pending = state.pendingStart;
       if (observeOnly && pending !== messageId) return false;
-      observe(pending, list(state.pendingProject).filter(thread => thread.title === (state.pendingTitle ?? title)).map(thread => thread.threadId));
+      observe(pending, ...startCandidates(list(state.pendingProject), state.pendingTitle ?? title));
       if (pending === messageId) return true;
     }
     const pendingUpdate = state.pendingUpdates[messageId];
     if (pendingUpdate) {
-      observe(messageId, [pendingUpdate === true ? state.thread : pendingUpdate]);
+      observe(messageId, sentTo(pendingUpdate === true ? state.thread : pendingUpdate, state.project));
       return true;
     }
     // Project-scoped receipts predate subject-scoped threads. Acknowledge
@@ -176,9 +212,8 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
     }
     const update = legacy?.pendingUpdates?.[legacyKey];
     if (legacy?.pendingStart === legacyKey || update) {
-      const candidates = update ? [update === true ? legacy.thread : update] :
-        list().filter(thread => thread.title === legacyTitle).map(thread => thread.threadId);
-      const matches = receipts(legacyKey, candidates);
+      const matches = firstReceipts(legacyKey, update ? [sentTo(update === true ? legacy.thread : update, undefined)] :
+        startCandidates(list(), legacyTitle));
       requireThat(matches.length === 1, unconfirmed, EXIT.transient);
       confirm(matches[0], messageId);
       return true;
@@ -187,13 +222,14 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
     let id = state.thread;
     if (id) {
       const threads = list(state.project).filter(thread => thread.threadId === id);
+      const taken = threads.length === 1 && takenBack(threads[0]);
       // A scheduled digest can wait for the next census without interrupting
       // an input request. No send has been attempted for this message.
-      if (subject === 'digest:stranded-exclusions' && threads.length === 1 &&
+      if (!taken && subject === 'digest:stranded-exclusions' && threads.length === 1 &&
           threads[0].waitingForInput === true && !threads[0].archived && !threads[0].readOnly) return 'waiting';
-      requireThat(threads.length === 1 && threads[0].waitingForInput === false && !threads[0].archived &&
-        !threads[0].readOnly, 'T3 recovery backlog cannot receive an update', EXIT.transient);
-      if (threads[0].settled === true) {
+      requireThat(taken || (threads.length === 1 && threads[0].waitingForInput === false && !threads[0].archived &&
+        !threads[0].readOnly), 'T3 recovery backlog cannot receive an update', EXIT.transient);
+      if (taken || threads[0].settled === true) {
         // This notice has not been submitted. Open a successor without losing
         // where to look for the receipts of any older, ambiguous sends.
         for (const key of Object.keys(state.pendingUpdates)) {
@@ -205,7 +241,7 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
     if (id) state.pendingUpdates[messageId] = id;
     else {
       state.pendingStart = messageId;
-      state.pendingTitle = title;
+      state.pendingTitle = sicTitle(title);
       state.pendingProject = project;
     }
     save();
@@ -213,7 +249,7 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
     let response;
     try {
       const input = `${body}\n\n${marker(messageId)}\n`;
-      response = run(t3, ['thread', id ? 'send' : 'start', '--json', ...(id ? [id] : ['--title', title, project]), '-'],
+      response = run(t3, ['thread', id ? 'send' : 'start', '--json', ...(id ? [id] : ['--title', state.pendingTitle, project]), '-'],
         { input, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (error) {
       if (['ENOENT', 'EACCES', 'ENOEXEC'].includes(error.cause?.code)) reset();
@@ -341,6 +377,7 @@ function sendRelayed() {
 function sendNotice(args, input, relayed = undefined) {
   const { values } = options(args, { project: { type: 'string' }, title: { type: 'string' },
     'state-file': { type: 'string' }, 'untracked-start-file': { type: 'string' }, 'track-open-thread': { type: 'boolean' }, signature: { type: 'string' },
+    'receipt-file': { type: 'string' },
     lane: { type: 'string' }, purpose: { type: 'string' }, required: { type: 'boolean' },
     'gate-dir': { type: 'string' }, cause: { type: 'string' }, 'run-id': { type: 'string' },
     dag: { type: 'string' }, issue: { type: 'string' }, repo: { type: 'string' }, 'operator-reason': { type: 'string' },
@@ -365,11 +402,14 @@ function sendNotice(args, input, relayed = undefined) {
   requireThat(purpose === undefined || (decisionOnly && !rcaNotice) || (purpose === rcaRecovery && rcaNotice),
     'Invalid notice purpose or conflicting RCA label');
   const decision = classifyNotice(purpose, rcaNotice ? noticeLabel : undefined, process.env.T3_NOTIFY_LEGACY_CLASSIFIER === '1');
+  const localReceipt = values['receipt-file'];
+  requireThat(!localReceipt || (state && localReceipt !== state && !untracked && required && !rcaNotice && !relayed),
+    'An L3 notice receipt needs its own file, a thread state file and --required');
   if (!relayed && remoteDagu()) return relay();
-  /** @type {{ thread?: string, sent?: { input: string, project: string, title?: string, id?: string } }} */
-  const receipt = (relayed && readJson(relayed.file)) || {};
-  if (receipt.thread) { console.log(receipt.thread); return; }
-  const saveReceipt = () => { if (relayed) writeJson(relayed.file, receipt); };
+  const receiptFile = relayed?.file ?? localReceipt;
+  /** @type {{ thread?: string, sent?: { input: string, project: string, title?: string, id?: string, at?: string, until?: string } }} */
+  let receipt = {};
+  const saveReceipt = () => { if (receiptFile) writeJson(receiptFile, receipt); };
   const decisionReceipt = `${experimentDecision}:`;
   const t3 = t3Binary();
   const send = (command, body) => run(t3, command, { input: body, stdio: ['pipe', 'pipe', 'inherit'] });
@@ -380,7 +420,7 @@ function sendNotice(args, input, relayed = undefined) {
 
   function relay() {
     const fields = Object.fromEntries([...message.matchAll(/^[\t ]*(run_id|cause_key):[\t ]*(\S+)/gm)].map(match => match.slice(1)));
-    const { lane, required: _required, 'gate-dir': _gate, ...rest } = values;
+    const { lane, required: _required, 'gate-dir': _gate, 'receipt-file': _receipt, ...rest } = values;
     if (state) rest['state-file'] = state;
     if (untracked) rest['untracked-start-file'] = untracked;
     if (!rcaNotice) {
@@ -388,10 +428,11 @@ function sendNotice(args, input, relayed = undefined) {
       rest.issue ??= process.env.ISSUE_NUM;
     }
     const runId = rest['run-id'] ?? fields.run_id ?? process.env.DAG_RUN_ID;
-    relayNotice(noticeId([runId ?? message, runAttempt(), project, title, purpose, rest.cause ?? fields.cause_key]), {
+    const id = noticeId([runId ?? message, localReceipt ? localReceipt : runAttempt(), project, title, purpose, rest.cause ?? fields.cause_key]);
+    relayNotice(id, {
       args: Object.entries(rest).filter(([, value]) => value !== undefined)
         .map(([key, value]) => value === true ? `--${key}` : `--${key}=${value}`),
-      message, lane: lane && readFileSync(lane, 'utf8') });
+      message, lane: lane && readFileSync(lane, 'utf8') }, Boolean(localReceipt));
   }
 
   const readT3 = command => JSON.parse(checked(t3, command, EXIT.transient, { stdio: ['ignore', 'pipe', 'inherit'] }));
@@ -403,11 +444,15 @@ function sendNotice(args, input, relayed = undefined) {
     `last-${createHash('sha256').update(JSON.stringify([project, state ?? title])).digest('hex').slice(0, 32)}.json`) : undefined;
   /** @type {{ id: string, signatures: string[] }[]} */
   let known = [];
-  function openThreads() {
-    const threads = readT3(['thread', 'list', '--project', project, '--json']);
+  function listThreads(root) {
+    const threads = readT3(['thread', 'list', '--project', root, '--json']);
     requireThat(Array.isArray(threads), 'Cannot read the T3 threads', EXIT.transient);
+    return threads;
+  }
+  function openThreads() {
+    const threads = listThreads(project);
     return known.flatMap(entry => {
-      const thread = threads.find(row => row?.threadId === entry.id && row.settled === false);
+      const thread = threads.find(row => row?.threadId === entry.id && row.settled === false && !takenBack(row));
       return thread ? [{ ...entry, waiting: thread.waitingForInput === true }] : [];
     });
   }
@@ -416,18 +461,31 @@ function sendNotice(args, input, relayed = undefined) {
   function alreadySent() {
     const { sent } = receipt;
     if (!sent) return;
-    const threads = readT3(['thread', 'list', '--project', sent.project, '--json']);
-    requireThat(Array.isArray(threads), 'Cannot read the T3 threads', EXIT.transient);
-    return threads.filter(thread => threadId.test(thread?.threadId ?? '') &&
-      (sent.id ? thread.threadId === sent.id : thread.title === sent.title)).map(thread => thread.threadId)
-      .find(id => readT3(['thread', 'show', '--json', '--messages', '100', id]).messages
-        ?.some(({ role, text: body }) => role === 'user' && body?.includes(sent.input.trim())));
+    const threads = listThreads(sent.project);
+    const hasInput = id => readT3(['thread', 'show', '--json', '--messages', '100', id]).messages
+      ?.some(({ role, text: body }) => role === 'user' && body?.includes(sent.input.trim()));
+    if (sent.id) {
+      const thread = threads.find(row => row?.threadId === sent.id);
+      requireThat(!thread || !takenBack(thread), `Unconfirmed notice: Pones took back T3 thread ${sent.id}`, EXIT.transient);
+      return thread && hasInput(sent.id) ? sent.id : undefined;
+    }
+    // The start ended before this first look, so a later thread is not its own.
+    sent.until ??= new Date().toISOString();
+    saveReceipt();
+    const found = startCandidates(threads, sent.title).flat().find(hasInput);
+    if (found) return found;
+    // Pones may have removed the prefix already. Do not read those threads, and do not start a second one.
+    const doubtful = threads.filter(row => !isSic(row?.title) && row?.createdBy !== 'user' && !row?.parentThreadId &&
+      row?.createdAt >= sent.at && row.createdAt <= sent.until).map(row => row.threadId);
+    requireThat(!doubtful.length, `Unconfirmed notice: it may be in a T3 thread without the ${prefix.trim()} prefix (${doubtful.join(', ')})`, EXIT.transient);
   }
   function aboutToSend(sent) {
     receipt.sent = sent;
     saveReceipt();
   }
   function deliver() {
+    if (receiptFile) receipt = readJson(receiptFile) ?? {};
+    if (receipt.thread) { console.log(receipt.thread); return; }
     if (rca) message = rca.packet.message;
     let notice = message;
     const addContext = line => {
@@ -479,9 +537,10 @@ function sendNotice(args, input, relayed = undefined) {
         return confirmed(target.id);
       }
     }
-    if (threadId.test(id ?? '')) {
+    const previousThread = threadId.test(id ?? '') && listThreads(project).find(row => row?.threadId === id);
+    if (previousThread && !takenBack(previousThread)) {
       if (!lastFile && !decisionOnly && previousRoute === routeKey && counter.test(count ?? '') && Number(count) < Number(cap) &&
-          (!trackOpen || noticeThreadOpen(project, id)) && sendAgain(id)) {
+          (!trackOpen || previousThread.settled === false) && sendAgain(id)) {
         receipt.thread = id;
         saveReceipt();
         atomicWrite(state, `${id}\n${Number(count) + 1}\n${routeKey}\n`);
@@ -501,11 +560,12 @@ function sendNotice(args, input, relayed = undefined) {
       rcaLabel: rcaNotice ? noticeLabel : undefined, decision, notice, fallback });
     // Recurrence tracking needs the ID even for callers that never reuse a thread.
     const tracked = state || rca || trackOpen || relayed;
-    aboutToSend({ input, project: rca?.packet.project ?? project, title: rca?.packet.title ?? title });
+    const startTitle = sicTitle(rca?.packet.title ?? title);
+    aboutToSend({ input, project: rca?.packet.project ?? project, title: startTitle, at: new Date().toISOString() });
     rca?.reserve();
     let result;
     try {
-      result = run(t3, ['thread', 'start', ...(tracked ? ['--json'] : []), '--title', rca?.packet.title ?? title,
+      result = run(t3, ['thread', 'start', ...(tracked ? ['--json'] : []), '--title', startTitle,
         '--provider', route.instanceId, '--model', route.model,
         ...Object.entries(route.options).flatMap(([key, value]) => ['--option', `${key}=${value}`]), rca?.packet.project ?? project, '-'],
         { input, stdio: ['pipe', 'pipe', tracked ? 'pipe' : 'inherit'] });
@@ -522,6 +582,7 @@ function sendNotice(args, input, relayed = undefined) {
       if (unsupportedJson || result.status === EXIT.usage || /\b(?:ECONNREFUSED|connection refused)\b/i.test(diagnostics) ||
           (relayed && diagnostics.includes('No running T3 Code server uses '))) {
         rca?.reserve(false);
+        aboutToSend(undefined);
       }
       requireThat(!unsupportedJson, 'T3 thread start requires a CLI supporting --json');
       requireThat(result.status !== EXIT.usage, 'Invalid T3 thread start arguments');
@@ -538,10 +599,11 @@ function sendNotice(args, input, relayed = undefined) {
       // thread or let this incident's fallback perform another start.
       const limit = 1024;
       console.error(`workflow-kit notify: T3 started a thread but returned no usable thread ID; stdout: ${JSON.stringify(stdout.slice(0, limit))}${stdout.length > limit ? ' (truncated)' : ''}`);
-      requireThat(!rca && !relayed, `${rca ? 'RCA' : 'T3'} start returned no confirmed thread ID`, EXIT.transient);
+      requireThat(!rca && !receiptFile, `${rca ? 'RCA' : 'T3'} start returned no confirmed thread ID`, EXIT.transient);
       if (untracked) atomicWrite(untracked, decisionOnly ? `${decisionReceipt} started\n` : 'started\n');
       return;
     }
+    rememberSic(startedId);
     confirmed(startedId);
 
     function confirmed(id) {
@@ -558,7 +620,7 @@ function sendNotice(args, input, relayed = undefined) {
     }
     function sendAgain(id) {
       aboutToSend({ input: message, project, id });
-      return send(['thread', 'send', id, '-'], message).status === 0 || (relayed && alreadySent());
+      return send(['thread', 'send', id, '-'], message).status === 0 || (receiptFile && alreadySent());
     }
   }
   function deliverLocked() {
@@ -577,6 +639,7 @@ function sendNotice(args, input, relayed = undefined) {
     try { threads = result.status === 0 && JSON.parse(result.stdout.toString('utf8')); } catch { /* Unknown. */ }
     const matches = Array.isArray(threads) ? threads.filter(row => row?.threadId === owner.id) : [];
     const [thread] = matches;
+    requireThat(!thread || !takenBack(thread), `Pones took back RCA thread ${owner.id}`, EXIT.transient);
     requireThat(matches.length === 1 && ['idle', 'completed'].includes(thread.status) &&
       thread.settled === false && thread.snoozed === false && thread.archived !== true && !thread.readOnly &&
       thread.parentThreadId === null && thread.waitingForInput === false && thread.blockedOnThreadWait === false &&
@@ -613,6 +676,8 @@ function sendNotice(args, input, relayed = undefined) {
     let attempt;
     try { attempt = JSON.parse(values['attempt-record'] ?? 'null'); } catch { /* Rejected below. */ }
     const checked = validateAttemptRecord(attempt).valid;
+    if (receiptFile) receipt = readJson(receiptFile) ?? {};
+    if (receipt.thread) { console.log(receipt.thread); return; }
     const complete = text(event.dag) && (!text(issue) || Number.isSafeInteger(event.issue));
     const laneFile = values.lane && resolve(values.lane);
     // Keep the audited dispatch shape used by the pinned Dagu gate.

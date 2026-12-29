@@ -108,8 +108,8 @@ service and include it and `DAGU_HOME` in Dagu's `env_passthrough`. Leave the
 context unset on the local dispatcher and out of `lane.env`. This is a worker
 configuration prerequisite, not a change applied by the lane.
 
-The pinned kit uses that context for status, history, and enqueue; RCA's
-registered DAGs and full run-store diagnostics remain on the authority.
+The pinned kit uses that context for status, history, and enqueue. Lane
+failures use inline recovery or stall reporting, not an RCA DAG on the authority.
 The dispatcher wake-up uses one run ID per completed lane run, even on
 handler replay. Worker pruning is disabled regardless of local history;
 normal exit cleanup still releases only the current run's checkout and
@@ -119,9 +119,9 @@ with a worker outbox if the authority cannot accept them immediately.
 Run `bash .dagu/fixtures/remote-worker.sh` with Dagu 2.32.1, Node 26, Git,
 `curl`, and `jq` to exercise both lane DAGs against a disposable loopback
 coordinator with a separate worker store. The fixture checks idle and
-post-reservation failure paths, dispatch replay, remote hygiene and RCA
-submission, notice relay, cleanup, and conflicting local history. It does
-not change live registrations or contact GitHub, Pi, or T3. Use real scratch
+delivery clean stops, post-reservation failure paths, dispatch replay, remote
+hygiene, L3 notice relay without RCA, cleanup, and conflicting local history.
+It does not change live registrations or contact GitHub, Pi, or T3. Use real scratch
 checkout and state directories when adapting this fixture. Relocate host paths
 in one pass: a second replacement over an already relocated checkout can
 rewrite it again when `TMPDIR` is under the delivery state directory. A symlink
@@ -129,7 +129,9 @@ back to the scratch checkout is not a fix; the kit requires a real checkout path
 
 ### Workflow-kit pin upgrades
 
-The remote-worker kit was installed from [the Headroom-verified stable publication](https://github.com/pablontiv/a4s/commit/b049513bb8ca351120f60dcb4a8ebdf04cd15fe2). Its distribution digest is `9d59f1e2aaef8379a76173d37abe4a72fbdb19e75a6220d40a42bf4974c0a349`.
+The current [stable publication](https://github.com/pablontiv/a4s/commit/592c81b9b3b5224aad60cea1651fbaef42dd1f75) pins [the source delivery for a4s#2648](https://github.com/pablontiv/a4s/commit/15b5026335e8b98b0d7053561375df746d469ba0). Its distribution digest is `6a361c3978b606ee48dc6f96e687c0e9257e5da2d36a4f61bae4e534912f9544`.
+
+The delivery root treats reserve and prepare exit 12 as a clean stop: it skips implementation, settlement, stall clearing, and immediate redispatch, but retains exit cleanup. The standalone DAG instead uses private recovery sessions and an inline stall reporter. `bash .dagu/fixtures/no-rca.sh` verifies that both retired experiment commands are rejected and that a simulated CI deadline retains exit 124 and reaches the stall recorder once without an RCA submission or GitHub mutation.
 
 The worker must admit the `kit-upgrade` issue against the operator-staged `KIT_UPGRADE_DIR` before fetching the release or opening an attempt. The grant must match the issue's full publication commit and the verified release source pin. From a checkout with the upgrade-aware kit, use the admitted local source and publication with `node .dagu/vendor/workflow-kit/cli.mjs vendor update --target REPO --state RUN_DIR --source A4S_BARE_REPO --publication SHA`. Keep `RUN_DIR` outside the checkout and reuse it for retries so they use the original publication. The running workflow keeps its frozen kit.
 
@@ -141,7 +143,7 @@ The delivery run evaluates the reviewed PR head with workflow-kit's protected-br
 
 - `ACCEPTANCE_PLANNING=hold-v1` checks the prepared issue snapshot before implementation. Write each acceptance check with an observable `Expected:` result. Complete criteria need no planning agent. Recognizable gaps hold the issue for the owner to clarify and release; delivery does not rewrite the issue, spend an attempt, or route this ownership hold to RCA.
 - `EXPERIMENT_PROTOCOL=split-v1` uses the shared executor, not the lane's legacy inline hook. It preflights `fixture.sh` and `experiment.sh` and runs them with fresh data and a disposable candidate checkout. Only a setup failure permits one edit to `fixture.sh`; the assertion is byte-checked before replay. Assertion exit 10 returns to implementation. Evidence stays in the run archive; QA gets the original issue, original and repaired script pairs and log previews, and the execution manifest. The shared executor has no silence deadline; the legacy `EXPERIMENT_IDLE_SECONDS` control does not apply. The Pi Bash watchdog still applies to its configured agent roles. The legacy hook remains for the pinned gate's hook-presence check and rollback.
-- Inline authoring and repair use the implementation provider. The kit selects QA from a different provider family, excluding any configured parent; missing independent routing stops before a harness starts. Standalone experiments keep their separate reservations, state, and reviewer. `EXPERIMENT_LIVE_HOST=false` remains in effect, so live-host review seals and teardown do not apply. Factory retained RCA review and custom integrated delivery are not lane actions; Backscroll uses the kit's RCA intake and default protected PR landing.
+- Inline authoring and repair use the implementation provider. The kit selects QA from a different provider family, excluding any configured parent; missing independent routing stops before a harness starts. Standalone experiments keep their separate reservations, state, and reviewer. `EXPERIMENT_LIVE_HOST=false` remains in effect, so live-host review seals and teardown do not apply. Factory RCA intake and custom integrated delivery are not lane actions; Backscroll uses the kit's default protected PR landing and inline failure handler.
 - After a standalone `PASS` is published, the kit stages a decision-only handoff to Research with `Approval: none` and a per-run receipt. Research recommends whether implementation is warranted; it does not file an issue. The lane owns publication, and any implementation handoff needs separate operator approval. Backscroll does not transfer an outstanding result to a second orchestrator or use a watcher or shared ownership ledger. `FAIL` and `INCONCLUSIVE` do not send the PASS notice.
 
 To rehearse rollback, clone the repository into a disposable checkout and revert the adoption commit there. Run `bash .dagu/gate.sh` with the pre-adoption base available as `origin/main` or supplied as `VALIDATED_BASE` for the docs-parity check. Restore the lane config, DAGs, roles, and tests together; do not mix a previous kit pin with new role prompts. To test the previous pin directly, check out the pre-upgrade revision (`a0833be`) in that same temporary clone and run `bash .dagu/gate.sh dagu`. Do not touch existing run directories, holds, or notice receipts. The worker uses each active run's frozen workflow; only new runs see a change to the stable checkout. The hosted `candidate` check runs after the delivery workflow pushes the reviewed commit.

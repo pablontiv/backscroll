@@ -38,14 +38,22 @@ export function submitNotice(id, request) {
 
 const outbox = () => join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'a4s/t3-notices');
 
-/** Succeeds once the notice is on this disk. If the authority is away, dispatch collects it later. */
-export function relayNotice(id, request) {
+/** Queue the notice durably; required callers also check that the authority delivered it. */
+export function relayNotice(id, request, confirm = false) {
   const dir = outbox();
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${id}.json`);
   if (!existsSync(file)) atomicWrite(file, JSON.stringify({ ...request, host: hostname() }));
   try { send(file); }
-  catch (error) { console.error(`workflow-kit notify: ${error.message}. The notice stays in ${file} until dispatch collects it`); }
+  catch (error) {
+    if (confirm) throw error;
+    console.error(`workflow-kit notify: ${error.message}. The notice stays in ${file} until dispatch collects it`);
+  }
+  if (confirm) {
+    const run = JSON.parse(dagu(['status', 't3-notice', '--run-id', id, '--format', 'json']));
+    requireThat(run?.name === 't3-notice' && run.dagRunId === id &&
+      (run.statusLabel ?? run.status) === 'succeeded', 'The authority has not confirmed the T3 notice yet', EXIT.transient);
+  }
 }
 
 /** Dispatch runs this on each worker. */

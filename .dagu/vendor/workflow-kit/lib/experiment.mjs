@@ -1,13 +1,12 @@
 import { readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { atomicWrite, directory, EXIT, KitError, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
+import { atomicWrite, directory, EXIT, KitError, locked, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
 import { context, emit, readBytes, readFile, readJson, writeJson } from './lane.mjs';
-import { cleanup, commentOnce, holdIssueForRca, hook, gh, infrastructure, issueClose, issueView, notifyEscalation, notifyRun, prepareRun, pruneRun, reserve, selectRun, withRun } from './delivery.mjs';
+import { cleanup, commentOnce, hook, issueClose, notifyRun, prepareRun, pruneRun, reserve, selectRun, withRun } from './delivery.mjs';
 import { readBlock, stageHandoff } from './attempt.mjs';
 import { readReport, unsafeText } from './experiment-report.mjs';
 import { deliveryRoutes } from './routing.mjs';
 import { checkDecision, evidenceDigest, matchesEvidence } from './review.mjs';
-import { expectedDeferral, reconcileEffect, sameDeferral } from './recovery.mjs';
 
 const reasons = new Map([
   ['VERDICT: FAIL evidence', 'Evidence or method does not address the success criterion.'],
@@ -24,14 +23,27 @@ export function experiment(args) {
     case 'reserve': return reserve(c);
     case 'prepare': return withRun(c, prepareRun);
     case 'cleanup': return cleanup(c);
-    case 'infrastructure': infrastructure(c); return;
+    case 'publish':
+    case 'notify': {
+      // Dagu can retry after its exit handler has removed the checkout and lease.
+      // Only sealed publication operations can use the retained run snapshot.
+      if (readJson(join(c.runState, 'cleaned.json')) !== true) return withRun(c, advance);
+      return locked(join(c.runState, '.run.lock'), () => {
+        const issue = readJson(join(c.runState, 'issue.json'));
+        const number = String(issue?.number);
+        requireThat(Number.isSafeInteger(issue?.number) && issue.number > 0 && (!c.issue || c.issue === number) &&
+          issue.url?.toLowerCase() === `https://github.com/${c.config.repo.toLowerCase()}/issues/${number}`,
+        'Missing retained experiment issue identity');
+        return advance({ ...c, issue: number }, true);
+      });
+    }
     default: return withRun(c, advance);
   }
 }
 
-function advance(c) {
+function advance(c, replay = false) {
   const prepared = readJson(join(c.runState, 'prepared.json'));
-  requireThat(prepared, 'Experiment has not been prepared');
+  requireThat(prepared || replay, 'Experiment has not been prepared');
   const review = join(c.runState, 'review');
   const runner = join(c.sessions, 'runner');
   directory(review);
@@ -69,14 +81,16 @@ function advance(c) {
       }
       const snapshot = readFile(join(c.runState, 'issue.json'));
       const files = { 'issue.json': snapshot };
-      stageHandoff(c, prepared.base_commit, runner, 'experiment-runner', 'Run the requested experiment only within lane authorization. Write report.md in the runner session, not the checkout. Start with VERDICT: PASS, FAIL, or INCONCLUSIVE; then Summary:, a blank line, and evidence. Include BINARY EVIDENCE: where the lane requests it. For an anticipated INCONCLUSIVE, list each missing prerequisite on a Missing prerequisite: line using the exact wording of the issue’s Expected INCONCLUSIVE if missing: lines.', files);
+      stageHandoff(c, prepared.base_commit, runner, 'experiment-runner', 'Run the requested experiment only within lane authorization. Write report.md in the runner session, not the checkout. Start with VERDICT: PASS, FAIL, or INCONCLUSIVE; then Summary:, a blank line, and evidence. Include BINARY EVIDENCE: where the lane requests it. Distinguish a completed measurement that could not discriminate between outcomes from an incomplete run. List each missing input on a Missing prerequisite: line.', files);
       const seal = c.config.experimentLiveHost ? ' Complete the lane-required live checks, including teardown verification, before approving; file review is not a substitute. Include REPORT SHA256: <hex> before your final verdict.' : '';
       stageHandoff(c, prepared.base_commit, review, 'experiment-reviewer', `Independently review the staged report and offline check status. Use flags.txt as a hint, not a verdict; check the whole report for unsafe public disclosure. Reject contradictory evidence, including any Missing prerequisite: list that omits another actual blocker or contradicts the observations. Never run candidate files on the host. Give VERDICT: PASS, VERDICT: FAIL [evidence|verdict|privacy], or a structured BLOCKED verdict.${seal}`, files);
       return transition('rendered', { models, liveHost: c.config.experimentLiveHost }, { runner_dir: runner, review_dir: review, reviewer_session: join(c.sessions, 'reviewer'),
         runner_model: models.impl_model, reviewer_model: models.qa_model });
     }
     case 'check-report': {
-      phase('rendered');
+      phase('rendered', 'staged', 'rejected');
+      if (state.phase === 'staged') return emit({ status: 'ready' });
+      if (state.phase === 'rejected') return emit({ status: 'rejected', verdict: 'exhausted' });
       response();
       const block = readBlock(c, 'run_experiment', artifact);
       if (block) return reject(block.summary, block.step);
@@ -92,7 +106,8 @@ function advance(c) {
       return transition('staged', { digest: evidenceDigest(report), verdict: report.split('\n')[0].slice('VERDICT: '.length) }, { status: 'ready' });
     }
     case 'offline': {
-      phase('staged');
+      phase('staged', 'offline_checked');
+      if (state.phase === 'offline_checked') return emit({ status: state.offline });
       directory(c.path);
       let status = 'skipped';
       let log = '';
@@ -120,8 +135,9 @@ function advance(c) {
       return transition('offline_checked', { offline: status }, { status });
     }
     case 'decide': {
-      phase('offline_checked', 'rejected', 'deferring', 'deferred');
+      phase('offline_checked', 'rejected', 'approved', 'published');
       if (state.phase === 'rejected') return emit({ verdict: 'exhausted' });
+      if (state.phase !== 'offline_checked') return emit({ verdict: state.verdict });
       const output = response();
       const block = readBlock(c, 'review_report', artifact);
       if (block) return reject(block.summary, block.step);
@@ -134,36 +150,15 @@ function advance(c) {
       requireThat(matchesEvidence(readBytes(join(review, 'report.md'), stagedLimit), state.digest),
         'Staged report changed during review', EXIT.unavailable);
       const report = approved();
-      if (state.verdict === 'INCONCLUSIVE') {
-        const snapshot = readJson(join(c.runState, 'issue.json'));
-        const url = `https://github.com/${c.config.repo.toLowerCase()}/issues/${c.issue}`;
-        const expected = snapshot?.url?.toLowerCase() === url && snapshot.number === Number(c.issue) && typeof snapshot.body === 'string' &&
-          expectedDeferral({ url, runId: c.runId, base: prepared.base_commit, body: snapshot.body, report, digest: state.digest,
-            offline: state.offline, live });
-        if (state.phase === 'deferring' || state.phase === 'deferred') {
-          requireThat(sameDeferral(state.deferral, expected), 'Retained expected outcome no longer matches', EXIT.reject);
-          if (state.phase === 'deferred') return emit({ verdict: 'deferred' });
-        }
-        if (expected) {
-          const identity = { url, runId: c.runId, base: prepared.base_commit, digest: state.digest, issueDigest: expected.issueDigest };
-          reconcileEffect(identity, state.deferClaim, () => {
-            const issue = issueView(c, 'number,url,state,body,labels');
-            requireThat(issue?.number === Number(c.issue) && issue.url?.toLowerCase() === url && issue.state === 'OPEN' &&
-              issue.body === snapshot.body && Array.isArray(issue.labels) && issue.labels.every(label => typeof label?.name === 'string'),
-            'Issue changed before expected outcome could be deferred', EXIT.reject);
-            return issue.labels.some(label => label.name.toLowerCase() === 'deferred') ? 'done' : 'missing';
-          }, receipt => writeJson(stateFile, { ...state, phase: 'deferring', deferral: expected, deferClaim: receipt }),
-          () => gh(c, ['issue', 'edit', url, '--add-label=deferred']));
-          return transition('deferred', { baseCommit: prepared.base_commit, deferral: expected }, { verdict: 'deferred' });
-        }
-        return transition('inconclusive', { reason: 'Approved INCONCLUSIVE experiment routed to RCA', step: 'inconclusive' },
-          { verdict: 'INCONCLUSIVE' });
+      if (state.verdict === 'INCONCLUSIVE' && /^\s*Missing prerequisite:/im.test(report)) {
+        return reject('The INCONCLUSIVE report identifies missing prerequisites.', 'inconclusive');
       }
       return transition('approved', {}, { verdict: state.verdict });
     }
     case 'publish': {
       phase('approved', 'published');
-      requireThat(['PASS', 'FAIL'].includes(state.verdict), 'Only PASS and FAIL experiment reports can be published');
+      if (state.phase === 'published') return emit({ verdict: state.verdict });
+      requireThat(['PASS', 'FAIL', 'INCONCLUSIVE'].includes(state.verdict), 'Invalid approved experiment verdict');
       const report = approved();
       // An approved report may contain fences; keep all report bytes literal.
       let fenceLength = 4;
@@ -180,20 +175,6 @@ function advance(c) {
       notifyRun(c, 'experiment PASS', `Experiment verdict: PASS\n${summary}\nhttps://github.com/${c.config.repo}/issues/${c.issue}\nOperator decision: whether to file an implementation issue.\n`,
         false, { purpose: 'experiment-decision', required: true });
       return transition('published', { notified: true }, { notified: true });
-    }
-    case 'escalate': {
-      phase('rejected', 'inconclusive');
-      const releasable = holdIssueForRca(c);
-      const detail = `${state.step}: ${state.reason}`;
-      const handoff = `${detail}\nRun artifacts: ${c.runState}`;
-      if (state.phase === 'inconclusive') {
-        commentOnce(c, 'experiment-inconclusive', `Experiment held for root-cause analysis (Dagu run ${c.runId}).\n\n${detail}`);
-        notifyEscalation(c, 'experiment inconclusive', handoff, 'inconclusive', releasable);
-      } else {
-        commentOnce(c, 'experiment-rejected', `Experiment blocked without publishing the draft (Dagu run ${c.runId}).\n\n${detail}`);
-        notifyEscalation(c, 'experiment escalation', handoff, state.step, releasable);
-      }
-      return;
     }
     default: throw new KitError(EXIT.usage, 'Unknown experiment operation');
   }
