@@ -17,6 +17,7 @@ import { admit, gateDir, LIMIT, hasKitPrerequisiteEvidence, markFixed, noticeAtt
 import { recoveryAdmission, recoveryEvidencePath } from './rca-admission.mjs';
 import { recoveryStatusNotice } from './notify.mjs';
 import { missingFixGate, resolveFixGate, runFixGate } from './rca-fix-gate.mjs';
+import { finishRcaWorkspace, latestRcaSnapshot, rcaEvidenceDir, rcaWorkPath, restoreRcaWorkspace, withRcaSnapshot } from './rca-workspace.mjs';
 import { atomicWrite, checked, directory, EXIT, identifier, KitError, locked, lstat, options, pin, positive, repoSlug, requireThat, run, text } from './runtime.mjs';
 import { independentReviewRoute, loadRouting, resolveEscalationRoute, resolveRoute } from './routing.mjs';
 import { checkDecision, evidenceDigest, matchesEvidence } from './review.mjs';
@@ -965,17 +966,25 @@ const recordedFix = (job, attempt) => job?.fixPr || attempt?.fixPr || attempt?.f
 const needsNewFix = (c, job, work) => job?.action === 'fix_pr' && !job.done && job.work !== work &&
   !recordedFix(job, jobAttempt(c, job));
 
-function failedFixEvidence(c, job, work) {
-  const saved = maybe(() => readJson(join(work, 'plan.json')));
+function failedFixEvidence(c, job, work, artifacts = job?.work === work ? job?.artifacts : undefined) {
+  const files = rcaEvidenceDir(work, artifacts);
+  const saved = maybe(() => readJson(join(files, 'plan.json')));
   const planned = saved?.identity === c.identity && saved.route === 'fix_pr' ? saved : undefined;
   const pending = job?.action === 'fix_pr' && job.work === work && !job.done ? job : undefined;
   if (!planned && !pending) return;
+  // A failed review may not have reached the workspace copy step.
+  const qaFindings = maybe(() => {
+    const current = artifacts && files === work ? join(artifacts, 'qa.txt') : undefined;
+    return tail(current && lstat(current)?.isFile() ? current : join(files, 'qa.txt'), 8192).trim();
+  });
   return {
     verdict: pending?.verdict ?? planned?.verdict,
     checkout: join(work, 'checkout'),
+    artifacts,
+    snapshot: latestRcaSnapshot(artifacts),
     error: jobAttempt(c, pending)?.error || planned?.failure || 'The earlier fix run failed before recording a PR',
-    qaFindings: maybe(() => tail(join(work, 'qa.txt'), 8192))?.trim() || undefined,
-    gateLogTail: maybe(() => tail(join(work, 'gate.log'), 8192))?.trim() || undefined,
+    qaFindings: qaFindings || undefined,
+    gateLogTail: maybe(() => tail(join(files, 'gate.log'), 8192))?.trim() || undefined,
   };
 }
 
@@ -1636,9 +1645,11 @@ function retainedReport(c, work) {
   requireThat(retained, 'No retained experiment report');
   const source = readReport(retained, config.reportLimit, { preserveBytes: true });
   requireThat(state?.digest === undefined || matchesEvidence(source, state.digest), 'Original retained experiment bytes changed');
-  const draft = join(work, 'retained-report.md');
-  const path = lstat(draft) ? draft : retained;
-  const report = path === retained ? source : readReport(path, config.reportLimit, { preserveBytes: true });
+  const draft = 'retained-report.md';
+  // Identify a draft relative to the workspace so restoring it for
+  // reconciliation does not invalidate the planned input.
+  const path = lstat(join(work, draft)) ? draft : retained;
+  const report = path === retained ? source : readReport(join(work, draft), config.reportLimit, { preserveBytes: true });
   return { path, report, digest: evidenceDigest(report), sourceDigest: evidenceDigest(source), outcome: report.split('\n')[0].slice('VERDICT: '.length) };
 }
 
@@ -1646,7 +1657,8 @@ function approvedRetained(c, work, input) {
   const candidate = retainedReport(c, work);
   const { report, outcome, digest, path, sourceDigest } = candidate;
   requireThat(['PASS', 'FAIL'].includes(outcome) && !unsafeText(report), 'Retained review requires a publishable experiment result');
-  requireThat(input?.path === path && input.digest === digest && input.outcome === outcome &&
+  const samePath = input?.path === path || (path === 'retained-report.md' && input?.path === join(work, path));
+  requireThat(samePath && input.digest === digest && input.outcome === outcome &&
     (input.sourceDigest === undefined || input.sourceDigest === sourceDigest), 'Retained review evidence changed after planning');
   const approval = readFile(join(work, 'retained-review.txt'));
   requireThat(!checkDecision(approval, { marker: 'APPROVE ', accepted: [`APPROVE ${outcome}`],
@@ -1876,8 +1888,8 @@ function lockedReturn(c, state, action) {
 }
 
 // The approved review as written. Any seal line means this is not a legacy review.
-function retainedReview({ work, mergeReceipt }) {
-  const review = (maybe(() => readFile(join(work, 'qa.txt'))) ?? '').trim().replaceAll('\r\n', '\n');
+function retainedReview({ work, artifacts, mergeReceipt }) {
+  const review = (maybe(() => readFile(join(rcaEvidenceDir(work, artifacts), 'qa.txt'))) ?? '').trim().replaceAll('\r\n', '\n');
   const lines = review.split('\n');
   return lines.at(-1) === `APPROVE ${mergeReceipt.head}` && lines.slice(0, -1).some(text) &&
     !lines.some(line => /^(?:REJECT|DELIVERS|AWAITS|OUTSTANDING)\b/.test(line)) ? review : undefined;
@@ -1910,7 +1922,7 @@ function legacyRepair(c, jobs) {
   if (heldIncidents(c.queue).has(incidentHash(job)) || job.delivery || job.evidenceHold || !verifiedRepair(job, attempt) ||
     !Number.isFinite(Date.parse(attempt.at)) || receipt.issue !== c.url || receipt.incident !== incidentKey(context) ||
     !oid.test(receipt.commit) || receipt.commit !== attempt.fixCommit || receipt.pr !== attempt.fixPr) return;
-  const criteria = maybe(() => readJson(join(job.work, 'delivery-issue.json')));
+  const criteria = maybe(() => readJson(join(rcaEvidenceDir(job.work, job.artifacts), 'delivery-issue.json')));
   if (criteria?.url !== c.url || criteria.evidenceHandoff || !text(criteria.body) || bodyDigest(criteria.body) !== criteria.digest) return;
   const review = retainedReview(job);
   return review ? { context, receipt, criteria, review, digest: criteria.digest, at: Date.parse(attempt.at) } : undefined;
@@ -2450,14 +2462,21 @@ function terminalJob(job, attempt, reason) {
   job.done = false;
 }
 
-function processJob(c, job, { phase = 'action', nonBlocking = false, diagnosisSweep = undefined } = {}) {
+function processJob(c, job, opts = {}) {
+  if (opts.phase === 'reconcile' && job.artifacts && !lstat(job.work)) {
+    return withRcaSnapshot(job, work => processWorkJob(c, { ...job, work }, opts, job.work));
+  }
+  return processWorkJob(c, job, opts);
+}
+
+function processWorkJob(c, job, { phase = 'action', nonBlocking = false, diagnosisSweep = undefined }, durableWork = job.work) {
   if (job.done) return true;
   const { record, save: saveCause } = causeState(c, job.cause);
   const attempt = record.attempts.find(attempt => attempt.incident === incidentKey(c));
   requireThat(attempt, 'Missing RCA attempt for pending action');
   const save = () => {
     saveCause();
-    writeJson(jobPath(c), job);
+    writeJson(jobPath(c), { ...job, work: durableWork });
     withQueue(c.queue, () => saveHistory(c, { cause: job.cause, attempt, done: !!job.done }));
   };
   const externalRetry = () => job.action === 'requeue' && job.verdict?.fault === 'external';
@@ -2525,7 +2544,7 @@ function processJob(c, job, { phase = 'action', nonBlocking = false, diagnosisSw
     if (error instanceof DependencyStop) {
       terminalJob(job, attempt, attempt.error);
       save();
-      return processJob(c, job, { phase, nonBlocking, diagnosisSweep });
+      return processWorkJob(c, job, { phase, nonBlocking, diagnosisSweep }, durableWork);
     }
     const nativeCriteria = !job.criteriaStopped && criteriaInput(c, job) &&
       (job.action === 'issue_hygiene' || job.previousAction === 'issue_hygiene');
@@ -2536,7 +2555,7 @@ function processJob(c, job, { phase = 'action', nonBlocking = false, diagnosisSw
         if (nativeCriteria) job.criteriaStopped = true;
         terminalJob(job, attempt, `Reconciliation failed ${reconciliationLimit} times: ${attempt.error}`);
         save();
-        return processJob(c, job, { phase, nonBlocking, diagnosisSweep });
+        return processWorkJob(c, job, { phase, nonBlocking, diagnosisSweep }, durableWork);
       }
     }
     save();
@@ -2643,7 +2662,7 @@ function applyLocked(c, e, v, work, { fallback, path, retainedInput, terminal, p
       missingIncident: e.missingIncident, incidentGaps: e.incidentGaps,
       causeCandidates: (e.repositoryIssues?.[cause.owner] ?? []).slice(0, 12).map(issue => ({ url: issue.url.toLowerCase(), title: excerpt(issue.title) })),
     };
-    const job = { action, reason: planned.reason, evidence, verdict: v, cause, work, retainedInput,
+    const job = { action, reason: planned.reason, evidence, verdict: v, cause, work, artifacts: c.artifacts, retainedInput,
       analysisExhausted: terminal?.analysisExhausted, recoveryStatus: pending?.recoveryStatus,
       reviewerModel: action === 'rereview_retained' ? e.retainedReview?.reviewer : undefined,
       lane: c.config.name, dag: c.dag, runId: c.runId, issue: c.issue, kind: c.kind };
@@ -2731,11 +2750,12 @@ function deferAnalysisFailure(c, child, outage, work) {
     if (job?.done || recordedFix(job, jobAttempt(c, job))) return;
     const intake = readJson(intakePath(c));
     if (outage && (intake?.lastOutage === child || (intake?.runId && intake.runId !== child))) return;
-    const previousFix = !outage ? failedFixEvidence(c, job, work) : undefined;
+    const previousFix = !outage ? failedFixEvidence(c, job, work, c.artifacts) : undefined;
     // Persist the failure before changing intake so reconciliation can finish
     // either write after an interruption.
     recordDeferredIncident(c.gate, { dag, runId, issue, retry: { lane: c.config.name, kind },
-      analysisFailure: child, analysisOutage: outage, analysisWork: previousFix ? work : undefined },
+      analysisFailure: child, analysisOutage: outage, analysisWork: previousFix ? work : undefined,
+      analysisArtifacts: previousFix?.artifacts },
       outage ? 'The dag-rca analysis is temporarily unavailable' : 'The dag-rca analysis run failed');
     return recordAnalysisFailure(c, child, outage, previousFix);
   });
@@ -3133,7 +3153,7 @@ function reconcile(dags, corrections = []) {
         }
         if (job?.action === 'escalate_t3') continue;
         let intake = event.analysisFailure ? recordAnalysisFailure(c, event.analysisFailure, event.analysisOutage === true,
-          event.analysisWork ? failedFixEvidence(c, job, event.analysisWork) : undefined) : readJson(intakePath(c));
+          event.analysisWork ? failedFixEvidence(c, job, event.analysisWork, event.analysisArtifacts) : undefined) : readJson(intakePath(c));
         if (intake?.enqueued && intake.runId) {
           // Older handoffs can already have an intake receipt for a child that
           // failed without writing an incident-scoped failure record.
@@ -3249,18 +3269,20 @@ function reconcileExclusions(dags, suspended) {
       // RCA job, but cannot activate or duplicate their repository's census.
       if (dag !== basename(dirname(dir)) || suspended.includes(dag) ||
           (!lstat(join(dir, 'lane.env')) && !lstat(join(dir, 'next-issue.sh')))) continue;
-      const { config, state } = load(dags, dag);
-      activeDirs.set(dir, { ...config, state });
+      const { config, state, experimentState } = load(dags, dag);
+      activeDirs.set(dir, { ...config, state, experimentState });
       if (!lanes.has(config.repo.toLowerCase())) lanes.set(config.repo.toLowerCase(), config);
     }
     const ownedIssues = withQueue(queue, () => {
       const owned = new Set();
       // A lane that escalates by itself keeps a receipt for each issue it handed to Pones.
       for (const config of activeDirs.values()) {
-        const receipts = join(config.state, 'incidents');
-        for (const name of lstat(receipts) ? readdirSync(receipts) : []) {
-          const issue = /^([1-9]\d*)\.l3\.json$/.exec(name)?.[1];
-          if (issue) owned.add(`https://github.com/${config.repo.toLowerCase()}/issues/${issue}`);
+        for (const state of new Set([config.state, config.experimentState])) {
+          const receipts = join(state, 'incidents');
+          for (const name of lstat(receipts) ? readdirSync(receipts) : []) {
+            const issue = /^([1-9]\d*)\.l3\.json$/.exec(name)?.[1];
+            if (issue) owned.add(`https://github.com/${config.repo.toLowerCase()}/issues/${issue}`);
+          }
         }
       }
       for (const file of readdirSync(queue).filter(name => /^(?:job|planning-stop)-[a-f0-9]{64}\.json$/.test(name) || postLandRecordName.test(name))) {
@@ -3311,12 +3333,13 @@ function escalationRouteKey(config) {
 
 export function rca(args) {
   const { values, positionals: [cmd, ...extra] } = options(args, {
-    work: { type: 'string' }, repo: { type: 'string' }, lane: { type: 'string' }, dag: { type: 'string' },
+    work: { type: 'string' }, artifacts: { type: 'string' }, snapshot: { type: 'string' }, repo: { type: 'string' }, lane: { type: 'string' }, dag: { type: 'string' },
     'run-id': { type: 'string' }, issue: { type: 'string' }, kind: { type: 'string' }, stage: { type: 'string' },
     detail: { type: 'string' }, releasable: { type: 'boolean' }, 'route-review': { type: 'boolean' }, corrections: { type: 'string' }, suspended: { type: 'string' },
   }, true);
   requireThat(!extra.length && ['enqueue', 'hold-retained', 'reconcile', 'reconcile-exclusions', 'check-escalation', 'checkout', 'collect', 'plan', 'requeue', 'file-issue', 'issue-hygiene',
-    'enroll-credential', 'escalate-t3', 'fix-pr', 'verify', 'rereview-retained', 'fallback'].includes(cmd), 'rca COMMAND [--work DIR]');
+    'enroll-credential', 'escalate-t3', 'fix-pr', 'verify', 'rereview-retained', 'fallback',
+    'workspace-init', 'workspace-finish', 'restore'].includes(cmd), 'rca COMMAND [--work DIR]');
   const dags = process.env.DAGU_DAGS_DIR || join(process.env.DAGU_HOME || join(process.env.HOME ?? '', '.dagu'), 'dags');
   if (cmd === 'enqueue') return void enqueueIncident(dags, values);
   if (cmd === 'hold-retained') return holdRetained(dags);
@@ -3333,7 +3356,19 @@ export function rca(args) {
     const [model, effort, instanceId] = escalationRouteKey(config);
     return emit({ dag: values.dag, lane: config.name, model, effort, instanceId });
   }
-  const work = resolve(values.work ?? '.');
+  const artifacts = values.artifacts ? resolve(values.artifacts) : undefined;
+  if (cmd === 'restore') {
+    const snapshot = values.snapshot ? resolve(values.snapshot) : latestRcaSnapshot(artifacts);
+    requireThat(snapshot && values.work && !lstat(resolve(values.work)), 'Use rca restore --snapshot DIR (or --artifacts DIR) --work NEW_DIR');
+    return restoreRcaWorkspace(resolve(values.work), snapshot);
+  }
+  const work = artifacts ? rcaWorkPath(resolve(dags), artifacts) : resolve(values.work ?? '.');
+  if (cmd === 'workspace-init' || cmd === 'workspace-finish') {
+    requireThat(artifacts && !values.work, 'RCA workspace lifecycle requires --artifacts DIR');
+    if (cmd === 'workspace-init') return restoreRcaWorkspace(work, latestRcaSnapshot(artifacts));
+    return finishRcaWorkspace(work, artifacts, process.env.RCA_VERDICT_FILE);
+  }
+  if (artifacts) process.env.RCA_WORK = work;
   const evidence = join(work, 'evidence.json');
   const plan = join(work, 'plan.json');
   if (cmd === 'checkout') return emit(checkout(work, readEvidence(evidence), values.repo));
@@ -3350,7 +3385,7 @@ export function rca(args) {
           analysisOutage: outage }, 'The failing RCA incident registration is unavailable');
         return;
       }
-      const intake = deferAnalysisFailure(c, child, outage, work);
+      const intake = deferAnalysisFailure({ ...c, artifacts }, child, outage, work);
       if (!outage && intake?.failedRuns?.length >= analysisLimit) stopFailedAnalysis(c, intake);
     } else deferSelfFailure(dags, values);
     return;
@@ -3374,6 +3409,7 @@ export function rca(args) {
       { dag, runId, issue: issue ? Number(issue) : undefined, retry: { lane, kind } }, error.message);
   }
   const { identity } = c;
+  c = { ...c, artifacts };
   const retained = retainedDeferral(c);
   if (retained) {
     withQueue(c.queue, () => saveHistory(c, { diagnosis: 'expected INCONCLUSIVE; deferred', deferral: retained }));
@@ -3390,7 +3426,8 @@ export function rca(args) {
     if (e.analyze) {
       const earlier = readJson(intakePath(c))?.previousFix;
       e.previousFix = retryFix && earlier?.checkout !== join(pending.work, 'checkout') ?
-        failedFixEvidence(c, pending, pending.work) : earlier;
+        failedFixEvidence(c, pending, pending.work) : earlier && { ...earlier,
+          snapshot: latestRcaSnapshot(earlier.artifacts ?? (retryFix ? pending.artifacts : undefined)) ?? earlier.snapshot };
     }
     if (e.analyze && !resolveFixGate(e.owningRepo)) {
       const reason = missingFixGate(e.owningRepo.repo);

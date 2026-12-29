@@ -32,10 +32,10 @@ export function parseRoute(answer, verbs) {
 }
 
 /** Start or reuse the issue's T3 thread. This is the only way to reach Pones. */
-export function notify({ lane, project, title, thread, runId, issue = undefined, trackOpen = false, signature = undefined, message }) {
+export function notify({ lane, project, title, thread, runId, issue = undefined, trackOpen = false, signature = undefined, receipt = undefined, message }) {
   return command(process.execPath, [cli, 'notify', '--project', project, '--lane', lane, '--title', title,
     '--state-file', thread, '--run-id', runId,
-    ...(trackOpen ? ['--track-open-thread'] : ['--untracked-start-file', `${thread}.untracked`]),
+    ...(receipt ? ['--required', '--receipt-file', receipt] : trackOpen ? ['--track-open-thread'] : ['--untracked-start-file', `${thread}.untracked`]),
     ...(signature ? ['--signature', signature] : []),
     ...(issue ? ['--issue', String(issue)] : [])], message).trim();
 }

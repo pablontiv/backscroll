@@ -35,7 +35,10 @@ outside the checkout. Keep it within 12 KiB, with LF line endings. First line:
 a blank line and the minimal evidence: method, observed results against each
 criterion, and limitations. PASS means verified criteria were met; FAIL means
 observations demonstrated failure; INCONCLUSIVE means the available evidence
-cannot decide the result. Fix and rerun probe errors before drawing conclusions.
+cannot decide the result. Distinguish a completed measurement that could not
+resolve the criterion from an incomplete run: include one `Missing prerequisite:`
+line per unavailable required input. Fix and rerun probe errors before drawing
+conclusions.
 
 Use public fixture identifiers, sanitized commands, counts, or aggregate
 measurements. Never put private paths, hostnames or addresses, credentials or

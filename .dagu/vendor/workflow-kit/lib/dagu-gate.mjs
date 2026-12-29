@@ -211,6 +211,25 @@ async function checkCandidate(root, expected, env, staged, base, jobs, allTests 
   const retention = allDags.flatMap(path =>
     auditRetention(readFileSync(file(path), 'utf8')).map(({ line, reason }) => `${path}:${line}: ${reason}`));
   if (retention.length) fail(retention.join('\n'));
+  for (const path of allDags.filter(path => /-experiment\.ya?ml$/.test(path))) {
+    const [dag, ...children] = readFileSync(file(path), 'utf8').split(/^---[\t ]*\r?$/m);
+    const steps = new Map(dag.split(/^  - id: /m).slice(1).map(block => {
+      const newline = block.indexOf('\n');
+      return [block.slice(0, newline).trim(), block.slice(newline)];
+    }));
+    const runs = (id, cmd) => steps.get(id)?.includes(`recover ${cmd}`);
+    const models = ['l1', 'l2'].every(id => /^    action: harness\.run\s*$/m.test(steps.get(id) ?? '') &&
+      runs(`stage_${id}`, 'experiment-stage') && runs(`route_${id}`, 'experiment-route'));
+    const handler = dag.split(/^  failure:\s*$/m)[1]?.split(/^  \w+:/m)[0] ?? '';
+    const report = /^      dag: ([\w-]+-report-failure)\s*$/m.exec(handler)?.[1];
+    const failureChild = report && children.some(doc =>
+      new RegExp(`^name: ${report}$`, 'm').test(doc) && /stall failed\b/.test(doc));
+    if (!models || !runs('recovery_start', 'experiment-start') || !runs('wait', 'wait') || !runs('l3', 'l3') ||
+        !steps.get('publish_verdict')?.includes('PASS|FAIL|INCONCLUSIVE') || !failureChild ||
+        !/^    action: dag\.run\s*$/m.test(handler) || /\bexperiment (?:escalate|infrastructure)\b/.test(dag)) {
+      fail(`${path}: port the experiment ladder and stall failure handler from lib/templates/lane-experiment.yaml`);
+    }
+  }
   const changed = changedDaguFiles(root, base);
   const changedTestFiles = [...changed.files].filter(path => path.startsWith('.dagu/tests/'));
   const changedOtherNonDocNonDag = [...changed.files].some(path =>

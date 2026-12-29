@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { coolingDown } from './cooldown.mjs';
 import { checked, EXIT, options, positive, repoSlug, requireThat, text } from './runtime.mjs';
 import { issueShapeErrors } from './issue-shape.mjs';
+import { prerequisiteProblem } from './prerequisites.mjs';
 import { kitUpgradeDir, upgradeAdmission, upgradeLabel } from './kit-admission.mjs';
 
 export const POLICY_VERSION = 1;
@@ -102,7 +103,7 @@ export function openIssueCensus(pages, repo) {
  * admitted at most once, so callers see one admission callback per issue.
  * @param {(release: {source: string, publication: string, version: string}, number: number) => void | boolean} [onUpgrade]
  * @param {() => void} [onUpgradeHold]
- * @param {(number: number) => boolean} [skip]
+ * @param {(number: number, candidate: {number: number, id: string, body: string | null}) => boolean} [skip]
  * @param {false|'legacy'|'original'} [legacyHold] Original pins hold even for blocked Urgents.
  */
 export function chooseIssue(pages, repo, mode, explicit, upgradeDir = undefined, onUpgrade = undefined, onUpgradeHold = undefined, skip = undefined, legacyHold = false) {
@@ -115,8 +116,9 @@ export function chooseIssue(pages, repo, mode, explicit, upgradeDir = undefined,
     !issue.labels.includes('blocked') && !issue.labels.includes('deferred') &&
     issue.labels.includes('experiment') === experiment && (!hold || urgent(issue)))
     .sort((a, b) => rank(a.priority) - rank(b.priority) || a.number - b.number);
-  const admit = ({ number, labels, body }) => {
-    if (skip?.(number)) return false;
+  const admit = candidate => {
+    const { number, labels, body } = candidate;
+    if (skip?.(number, candidate)) return false;
     if (experiment) return !labels.includes(upgradeLabel);
     if (!labels.includes(upgradeLabel)) return true;
     const result = upgradeAdmission(upgradeDir, repo, number, body);
@@ -155,8 +157,8 @@ export function select(args) {
   requireThat((mode === 'delivery' || mode === 'experiment') && typeof repo === 'string' && repoSlug.test(repo) &&
     positionals.length <= 1 && (!issue || positive.test(issue)),
   'select [--mode delivery|experiment] [--repo OWNER/REPO (or GH_REPO)] [--cooldown-state DIR] [ISSUE]');
-  const state = mode === 'delivery' ? values['cooldown-state'] : undefined;
-  const cooldown = state && coolingDown(resolve(state), issue);
+  const state = values['cooldown-state'];
+  const cooldown = state && coolingDown(resolve(state, mode === 'experiment' ? 'experiment' : '.'), issue);
   const excluded = JSON.parse(process.env.A4S_DISPATCH_EXCLUSIONS ?? '[]');
   requireThat(Array.isArray(excluded) && excluded.every(n => typeof n === 'string' && positive.test(n)),
     'Invalid dispatch exclusions', EXIT.transient);
@@ -184,8 +186,13 @@ export function fetchOpenIssuePages(repo, includeBody = true) {
  * @param {false|'legacy'|'original'} [legacyHold]
  */
 export function findIssue(repo, mode, issue, onInvalidShape, upgradeDir = kitUpgradeDir(), onUpgrade, onUpgradeHold, skip, legacyHold) {
-  const pages = fetchOpenIssuePages(repo, mode === 'delivery');
-  const selected = chooseIssue(pages, repo, mode, issue, upgradeDir, onUpgrade, onUpgradeHold, skip, legacyHold);
+  const pages = fetchOpenIssuePages(repo);
+  const selected = chooseIssue(pages, repo, mode, issue, upgradeDir, onUpgrade, onUpgradeHold, (number, candidate) => {
+    if (skip?.(number)) return true;
+    const problem = prerequisiteProblem(repo, candidate);
+    if (problem) console.error(`workflow-kit: ${problem}`);
+    return Boolean(problem);
+  }, legacyHold);
   // Routine body shape is advisory; the publication marker is only for upgrades.
   if (onInvalidShape && pages.some(({ data }) => data.repository.issues.nodes.some(({ body }) =>
     (typeof body === 'string' || body === null) && issueShapeErrors(body ?? '').length))) onInvalidShape();

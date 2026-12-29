@@ -64,8 +64,7 @@ printf 'auth: {mode: none}\npeer: {token: fixture}\nenv_passthrough: [WORKFLOW_K
 printf 'worker_selector: local\nparams: [{TRIGGER_DAG: ""}]\nsteps: [{id: wake, run: "echo dispatch"}]\n' >"$authority/dags/dispatch.yaml"
 printf 'worker_selector: local\nparams: [{ID: ""}, {NOTICE: ""}]\nsteps: [{id: receive, run: "echo notice"}]\n' >"$authority/dags/t3-notice.yaml"
 printf 'worker_selector: local\nparams: [{LANE: ""}]\nsteps: [{id: inspect, run: "echo hygiene"}]\n' >"$authority/dags/issue-hygiene.yaml"
-# Intentionally no authority dag-rca: the experiment failure must relay an
-# unconfirmed RCA enqueue through t3-notice rather than use the worker store.
+# Neither lane should attempt to enqueue dag-rca, even at the L3 threshold.
 
 local_cli() { DAGU_HOME="$1" "$dagu" --context local "${@:2}"; }
 remote_cli() { DAGU_HOME="$worker" "$dagu" --context pve "$@"; }
@@ -93,7 +92,16 @@ cat >"$root/bin/gh" <<'SH'
 #!/usr/bin/env bash
 set -eu
 case "$*" in
-  'api graphql '*) exec jq -c . "${0%/*}/issues.json" ;;
+  'api graphql '*)
+    bin=${0%/*}
+    if [[ -f $bin/stop-at-reserve ]]; then
+      # Return the selected issue once, then make it disappear on reserve.
+      rm -- "$bin/stop-at-reserve"
+      jq -c . "$bin/issues.json"
+      cp -- "$bin/idle.json" "$bin/issues.json"
+    else
+      exec jq -c . "$bin/issues.json"
+    fi ;;
   'api --hostname github.com --paginate --slurp repos/pablontiv/backscroll/issues?state=open&per_page=100')
     printf '%s\n' '[[{"state":"open","number":43,"title":"Fixture","body":"short","updated_at":"2026-01-01T00:00:00Z","user":{"login":"fixture"}}]]' ;;
   *) printf 'Unexpected fixture gh call: %s\n' "$*" >&2; exit 69 ;;
@@ -174,6 +182,26 @@ git init -q -b main "$root/origin"
 git -C "$root/origin" -c user.name=Fixture -c user.email=fixture@example.test commit -q --allow-empty -m Fixture
 git init -q -b main "$checkout"
 git -C "$checkout" remote add origin "$root/origin"
+write_issues idle >"$root/bin/idle.json"
+write_issues selected >"$root/bin/issues.json"
+touch "$root/bin/stop-at-reserve"
+# The remaining prepare hook fixture makes the issue disappear after checkout.
+rm -- "$checkout/.dagu/hooks/install.sh"
+printf '#!/usr/bin/env bash\ncp -- %q %q\n' "$root/bin/idle.json" "$root/bin/issues.json" >"$checkout/.dagu/hooks/preflight.sh"
+for stop in reserve prepare_worktree; do
+  id="backscroll-stop-$stop"
+  start backscroll "$id" -- ISSUE=41
+  remote_cli status backscroll --run-id "$id" --format json | jq -e '
+    .status == "succeeded" and
+    (.steps | map({key: .name, value: .status}) | from_entries |
+      .implement == "skipped" and .settle == "skipped" and .clear_stall == "skipped" and
+      .onSuccess == "skipped" and .onFailure == "not_started" and .onExit == "succeeded")' >/dev/null
+  jq -e --arg step "${stop%_worktree}" '.step == $step' "$state/runs/$id/selection-stop.json" >/dev/null
+  test ! -e "$state/reservations/41"
+  test ! -e "$checkout/.dagu/worktrees/issue-41-$id"
+  dispatch_count backscroll 1
+  write_issues selected >"$root/bin/issues.json"
+done
 cat >"$checkout/.dagu/hooks/preflight.sh" <<'SH'
 #!/usr/bin/env bash
 set -eu
@@ -181,21 +209,20 @@ printf '%s\n' "$PWD" >"${BASH_SOURCE[0]%/dagu/hooks/preflight.sh}/preflight.cwd"
 exit 69
 SH
 write_issues selected >"$root/bin/issues.json"
-# Exercise Delivery's existing L3 threshold without firing eleven prior runs.
-printf '%s\n' '{"lane":{"signature":"prepare_worktree:69","count":11,"runs":["earlier"],"issues":["41"],"briefs":[]}}' >"$state/stalls.json"
+# Exercise both L3 reporters without firing eleven prior runs per DAG.
 for dag in backscroll backscroll-experiment; do
-  issue=41 run_state=$state prefix=issue failure_handler=succeeded
+  issue=41 run_state=$state prefix=issue
   if [[ $dag == backscroll-experiment ]]; then
-    # An unconfirmed RCA enqueue stays retryable even after the notice relays.
-    issue=42 run_state=$state/experiment prefix=experiment failure_handler=failed
+    issue=42 run_state=$state/experiment prefix=experiment
   fi
+  jq -n --arg issue "$issue" '{lane:{signature:"prepare_worktree:69",count:11,runs:["earlier"],issues:[$issue],briefs:[]}}' >"$run_state/stalls.json"
   id="$dag-fail"
   if start "$dag" "$id" -- "ISSUE=$issue"; then echo "Expected $dag preflight to fail" >&2; exit 1; fi
-  remote_cli status "$dag" --run-id "$id" --format json | jq -e --arg failure "$failure_handler" '
+  remote_cli status "$dag" --run-id "$id" --format json | jq -e '
     .status == "failed" and
     (.steps | map({key: .name, value: .status}) | from_entries |
       .reserve == "succeeded" and .freeze_dagu == "succeeded" and .prepare_worktree == "failed" and
-      .onFailure == $failure and .onSuccess == "not_started" and .onExit == "succeeded")' >/dev/null
+      .onFailure == "succeeded" and .onSuccess == "not_started" and .onExit == "succeeded")' >/dev/null
   worktree="$checkout/.dagu/worktrees/$prefix-$issue-$id"
   test "$(<"$run_state/runs/$id/preflight.cwd")" = "$worktree"
   test -f "$run_state/runs/$id/cleaned.json"
@@ -210,8 +237,7 @@ done
 grep -q '^--context pve status dispatch ' "$root/calls"
 grep -q '^--context pve history issue-hygiene ' "$root/calls"
 grep -q '^--context pve enqueue issue-hygiene ' "$root/calls"
-grep -q '^--context pve enqueue dag-rca ' "$root/calls"
-if grep -Eqv '^--context pve (status |history |enqueue )' "$root/calls" ||
+if grep -Eq '\bdag-rca\b' "$root/calls" || grep -Eqv '^--context pve (status |history |enqueue )' "$root/calls" ||
    grep -Eq '^--context pve history backscroll' "$root/calls"; then exit 1; fi
 test ! -e "$root/bin/t3-called"
 remote_cli history t3-notice --format json >"$root/notices.json"
@@ -239,4 +265,4 @@ for _ in first repeat; do
 done
 dispatch_count backscroll 2
 dispatch_count backscroll-experiment 1
-printf '%s\n' 'Both worker DAGs: idle, one dispatch per completion, failed preflight with cleanup and notice relay, no pruning.'
+printf '%s\n' 'Both worker DAGs: idle, dispatch replay, failed preflight with cleanup and L3 notice relay, no RCA or pruning. Delivery clean stops verified at reserve and prepare.'

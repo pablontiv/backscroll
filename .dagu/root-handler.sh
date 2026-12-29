@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+case ${ENGINE:?}:${1:-} in
+  delivery:cleanup|experiment:cleanup|experiment:notify) ;;
+  *) exit 64 ;;
+esac
+
 # Handlers must work before a snapshot exists and without any step outputs.
 # Use the frozen kit when possible. Cleanup recovers the reservation by run ID.
 lane="$DAGU_DIR"
@@ -9,9 +14,6 @@ if [[ ! -f $lane/vendor/workflow-kit/cli.mjs ]]; then
   bash "$lane/gate.sh" verify
 fi
 unset ISSUE_NUM
-if [[ $1 == infrastructure && ${REQUESTED_ISSUE:-} =~ ^[1-9][0-9]*$ && ! -f ${DAGU_DIR%/*}/reservation.json ]]; then
-  export ISSUE_NUM="$REQUESTED_ISSUE"
-fi
 if [[ -f $lane/t3-env.sh ]]; then
   source "$lane/t3-env.sh"
 elif [[ -f $BOOTSTRAP/t3-env.sh ]]; then

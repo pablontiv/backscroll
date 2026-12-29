@@ -111,8 +111,8 @@ function production(config, dir) {
     planner() {
       const helper = installedTool(config, 'KIT_UPGRADE_PLANNING_HELPER');
       return (intent, priority, check) => checked(process.execPath, [helper, ...(check ? ['--check'] : []), '--repo', repo,
-        '--priority', priority, '--title', `Update workflow-kit to ${intent.version}`, '--label', 'blocked',
-        '--blocked-reason', 'kit-bootstrap', '--label', upgradeLabel, '--body-file', '-'], EXIT.transient,
+        '--priority', priority, '--title', `Update workflow-kit to ${intent.version}`,
+        '--label', upgradeLabel, '--body-file', '-'], EXIT.transient,
       { cwd: config.root, stdio: ['pipe', 'pipe', 'inherit'], input: draft(intent) });
     },
     release: n => gh(null, ['issue', 'edit', `https://github.com/${repo}/issues/${n}`, '--remove-label=blocked']),
@@ -126,7 +126,7 @@ function records(path) {
     assert(value?.schemaVersion === 1 && uuid.test(value.id ?? '') && commit(value.publication) && version(value.version) &&
       name === `${value.publication}.json` && login(value.actor) &&
       (value.issue === undefined || number(value.issue)) && (value.hold === undefined || number(value.hold)) &&
-      (value.hold === undefined) === (value.issue === undefined) &&
+      (value.hold === undefined || value.issue !== undefined) &&
       (value.releaseClaimed === undefined || (value.releaseClaimed === true && number(value.hold))), 'Invalid retained workflow-kit intent');
     return value;
   });
@@ -227,21 +227,25 @@ function reconciled(config, dir, requestId, ops) {
   const n = issue.number;
   const hasPlanning = issue => issue.labels.includes(upgradeLabel) &&
     priorities.some(priority => priority.toLowerCase() === issue.priority);
-  const matches = issue.body === draft(intent) && hasPlanning(issue) &&
+  const authored = body => body?.replace(/^<!-- a4s-issue-create: [0-9a-f]{64} -->\r?\n/, '');
+  const matches = authored(issue.body) === draft(intent) && hasPlanning(issue) &&
     (intent.issue === undefined || intent.issue === n);
   if (!matches || !isDeepStrictEqual(grantFor(intent), target)) return status('awaiting-issue');
   const grantPath = join(grants, `${n}.json`);
   if (intent.releaseClaimed) return status(issue.labels.includes('blocked') ? 'awaiting-release' : 'released', n);
   if (ops.actor() !== intent.actor) return status('awaiting-owner', n);
 
-  function owned() {
+  function ownedIssue() {
     const snapshot = census();
     const current = snapshot?.[0];
-    if (snapshot?.length !== 1 || current.number !== n || current.body !== draft(intent) ||
-        !hasPlanning(current) || !current.labels.includes('blocked') ||
-        current.labels.some(label => ['deferred', 'experiment'].includes(label)) || activeHold(config, n)) return;
+    if (snapshot?.length !== 1 || current.number !== n || authored(current.body) !== draft(intent) ||
+        !hasPlanning(current) || current.labels.some(label => ['deferred', 'experiment'].includes(label)) || activeHold(config, n)) return;
     const detail = ops.issue(n);
-    if (detail.state !== 'open' || detail.actor !== intent.actor || detail.body !== current.body) return;
+    if (detail.state === 'open' && detail.actor === intent.actor && detail.body === current.body) return current;
+  }
+  function owned() {
+    const current = ownedIssue();
+    if (!current?.labels.includes('blocked') || current.body !== draft(intent)) return;
     const { events, comments } = holds(ops, n);
     const event = events[0];
     if (events.length !== 1 || event?.event !== 'labeled' || event.actor.login !== intent.actor ||
@@ -251,6 +255,21 @@ function reconciled(config, dir, requestId, ops) {
   }
   const grant = readJson(grantPath);
   if (grant !== undefined && (intent.issue !== n || !isDeepStrictEqual(grant, target))) return status('foreign-grant', n);
+  // New requests remain ineligible until a grant exists. Only old receipts
+  // and verified bootstrap issues may use the legacy label release below.
+  if (intent.hold === undefined && !issue.labels.includes('blocked')) {
+    if (!authorized()) return status('ineligible', n);
+    const current = ownedIssue();
+    if (!current || current.labels.includes('blocked') || reserved(config)) return status('ineligible', n);
+    if (grant === undefined) {
+      intent = { ...intent, issue: n };
+      writeJson(receipt, intent);
+      directory(grants, { create: true });
+      writeJson(grantPath, target);
+    }
+    return status(authorized(n) && isDeepStrictEqual(upgradeAdmission(dir, config.repo, n, issue.body).release, release)
+      ? 'released' : 'awaiting-worker', n);
+  }
   const hold = owned();
   if (!hold) return status('awaiting-hold', n);
   if (grant === undefined) {

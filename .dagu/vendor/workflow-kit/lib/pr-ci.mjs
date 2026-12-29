@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { EXIT, KitError, positive, requireThat, text } from './runtime.mjs';
 import { context, emit, json, oid, readJson, writeJson } from './lane.mjs';
-import { gitEnv, infrastructure, withRun } from './delivery.mjs';
+import { gitEnv, withRun } from './delivery.mjs';
 import { emitProgress } from './progress.mjs';
 
 const pending = ['EXPECTED', 'PENDING', 'QUEUED', 'IN_PROGRESS', 'REQUESTED', 'WAITING'];
@@ -703,25 +703,8 @@ function runCI(c, candidate, base, log, io, branchOnly) {
   return confirmed(snapshot);
 }
 
-export function ciDeadline(c) {
-  // The failure handler also handles deadline exits from overrides. Record
-  // the alert so it does not send a second one for this run.
-  const marker = join(c.runState, 'ci-deadline-alert.json');
-  try {
-    if (!readJson(marker) && infrastructure(c, 'CI deadline (124)')) writeJson(marker, true);
-  } catch (error) {
-    console.error(`workflow-kit CI deadline notification: ${error.message}`);
-  }
-}
-
 export function prCi(args) {
   const c = context(args, 'pr-ci');
   requireThat(c.step === 'land', 'pr-ci land --commit SHA --base-commit SHA');
-  return withRun(c, r => {
-    try { emit({ commit: land(r, r.values.commit, r.values['base-commit'], log => process.stderr.write(log)) }); }
-    catch (error) {
-      if (error instanceof KitError && error.status === EXIT.deadline) ciDeadline(r);
-      throw error;
-    }
-  });
+  return withRun(c, r => emit({ commit: land(r, r.values.commit, r.values['base-commit'], log => process.stderr.write(log)) }));
 }

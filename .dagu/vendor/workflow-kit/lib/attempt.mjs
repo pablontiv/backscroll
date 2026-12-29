@@ -5,7 +5,7 @@ import { atomicWrite, directory, EXIT, finalLine, identifier, KitError, lstat, p
 import { context, emit, json, oid, readBytes, readFile, readJson, rolePrompt, writeJson } from './lane.mjs';
 import { git, gitRun, hook, requireReservedUpgrade, reservedRun, withRun } from './delivery.mjs';
 import { parseDelivered, recordHarnessBlock } from './harness-report.mjs';
-import { ciDeadline, land, RepeatedBuildkiteFailure, startCI, waitForBranchCI } from './pr-ci.mjs';
+import { land, RepeatedBuildkiteFailure, startCI, waitForBranchCI } from './pr-ci.mjs';
 import { deliveryRoutes } from './routing.mjs';
 import { executeProbe, probeEvidence, probeInstructions, probeQaFiles, reuseFile, stageProbeAuthor } from './experiment-probe.mjs';
 import { acceptancePlan } from './acceptance-plan.mjs';
@@ -208,7 +208,17 @@ export function attempt(args) {
     try { return startCI(r, a.candidate, a.base, log); }
     catch (error) { log(`\n${error.message}\n`); throw error; }
   }
-  return withRun(c, r => advance(r, id));
+  return withRun(c, r => {
+    const marker = join(r.runState, 'attempt-ci-deadline');
+    if (r.step === 'begin') rmSync(marker, { force: true });
+    try { return advance(r, id); }
+    catch (error) {
+      if (error instanceof KitError && error.status === EXIT.deadline && ['branch-ci', 'deliver', 'deliver-integrated'].includes(r.step)) {
+        atomicWrite(marker, `${r.step.replaceAll('-', '_')}:${EXIT.deadline}\n`);
+      }
+      throw error;
+    }
+  });
 }
 
 function advance(c, id) {
@@ -594,7 +604,6 @@ function advance(c, id) {
         if (error instanceof KitError) {
           if (error.status === EXIT.reject) return reject('branch-ci', error.message, read('ci.log'));
           if (error.status === EXIT.baseMoved) { progress('base_moved', { passed: false }); return EXIT.baseMoved; }
-          if (error.status === EXIT.deadline) ciDeadline(c);
         }
         throw error;
       }
@@ -738,7 +747,6 @@ function advance(c, id) {
           if (error instanceof RepeatedBuildkiteFailure) return reject(repeatedBuildkiteStage, error.message, read('ci.log'), true);
           if (error.status === EXIT.reject) return reject('deliver', error.message, read('ci.log'));
           if (error.status === EXIT.baseMoved) { progress('base_moved', { base_moved: true }); return EXIT.baseMoved; }
-          if (error.status === EXIT.deadline) ciDeadline(c);
         }
         throw error;
       }

@@ -38,9 +38,12 @@ steps:
 
   - id: reserve
     depends: [select_issue]
-    preconditions: &selected
-      - condition: ${select_issue.output.number}
+    preconditions:
+      - &selected
+        condition: ${select_issue.output.number}
         expected: 're:^[1-9][0-9]*$'
+    # The kit records selection-stop.json before returning 12 (ineligible).
+    continue_on: &clean_stop {exit_code: [12], mark_success: true}
     retry_policy: *network_retry
     env:
       - ISSUE_NUM: ${select_issue.output.number}
@@ -52,24 +55,36 @@ steps:
 
   - id: freeze_dagu
     depends: [reserve]
-    preconditions: *selected
+    preconditions:
+      - *selected
+      - &not_reserve_stop
+        condition: ${reserve.exit_code}
+        expected: '12'
+        negate: true
     run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" freeze --repo "$REPO_ROOT" --output "$DAGU_DIR"
 
   - id: prepare_worktree
     depends: [freeze_dagu]
-    preconditions: *selected
+    preconditions: [*selected]
+    continue_on: *clean_stop
     retry_policy: *network_retry
     # Fetch, checkout, and issue snapshot.
     run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" delivery prepare --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
 
   - id: resume_budget
     depends: [prepare_worktree]
-    preconditions: *selected
+    preconditions: &delivery_ready
+      - *selected
+      - *not_reserve_stop
+      - &not_prepare_stop
+        condition: ${prepare_worktree.exit_code}
+        expected: '12'
+        negate: true
     run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" recover resume
 
   - id: implement
     depends: [resume_budget]
-    preconditions: *selected
+    preconditions: [*selected]
     output: IMPLEMENT_RUN
     action: dag.run
     working_dir: ${reserve.output.path}
@@ -146,7 +161,8 @@ steps:
   - id: settle
     depends: [l2]
     continue_on: {skipped: true}
-    preconditions: *selected
+    # The ladder can fall through skipped steps; never settle a clean stop.
+    preconditions: *delivery_ready
     run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" recover settle
     output:
       next: {from: stdout, decode: json, select: .next}
@@ -185,13 +201,15 @@ steps:
 
   - id: clear_stall
     depends: [land, wait, l3]
-    preconditions: *selected
+    preconditions: *delivery_ready
     env:
       - SELECTED_ISSUE: ${select_issue.output.number}
     run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" stall clear
 
 handler_on:
   success:
+    # Let scheduled dispatch reconsider an ineligible issue, not this run.
+    preconditions: [*not_reserve_stop, *not_prepare_stop]
     # dag.enqueue can't submit from a distributed worker.
     id: kick_dispatch
     env:
@@ -471,7 +489,7 @@ handler_on:
 ---
 name: __LANE__-report-failure
 type: graph
-labels: [__LANE__]
+labels: [infrastructure]
 hist_retention_days: 36500
 shell: bash
 artifacts: {enabled: true}
