@@ -13,6 +13,7 @@ import { checkDecision, evidenceDigest, matchesEvidence, qaVerdictCorrection } f
 import { deliveryScratch, removeAttemptScratch, removeDeliveryScratch } from './delivery-scratch.mjs';
 import { vendorEngineCli } from './vendor-engine.mjs';
 import { planGateReuse } from './gate-reuse.mjs';
+import { retainControlEvidence } from './control-evidence.mjs';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const logs = ['gate.log', 'diff.md', 'qa.log', 'ci.log', 'experiment.log'];
@@ -132,6 +133,7 @@ function runCandidateGates(c, a, call, append, env, control = false, reuse = und
     const result = run(process.execPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     const log = Buffer.concat([result.stdout, result.stderr]);
     append('gate.log', log);
+    if (control) append('gate.log', `\nDagu gate: exit ${result.status}\n`);
     requireThat(result.status === 0 || result.status === EXIT.reject, 'Dagu gate could not run', result.status);
     gates.push({ name: 'Dagu gate', failed: result.status !== EXIT.pass, log });
   }
@@ -203,7 +205,7 @@ export function attempt(args) {
     const dir = join(r.runState, 'attempts', id);
     const a = readJson(join(dir, 'state.json'));
     requireThat(ledger?.active === id && !ledger.result && a?.gatePassed, 'CI publication requires the active gated candidate');
-    if (a.delivered || r.config.branchCI || lstat(join(r.config.lanePath, 'hooks', 'deliver.sh'))) return;
+    if (a.delivered || r.config.deliverIntegrated || r.config.branchCI || lstat(join(r.config.lanePath, 'hooks', 'deliver.sh'))) return;
     const log = message => writeFileSync(join(dir, 'ci.log'), message ?? '', { flag: 'a' });
     try { return startCI(r, a.candidate, a.base, log); }
     catch (error) { log(`\n${error.message}\n`); throw error; }
@@ -250,7 +252,7 @@ function advance(c, id) {
     put('diagnostics', rejectionDiagnostics(summary, sections));
     a.rejection = { stage, blocked, summary };
     progress('rejected', { passed: false, validate: false, valid: false, mode: 'rejected', author_experiment: false, repair: false,
-      ...(c.step === 'gate' ? { branch_ci: false } : {}), ...noCorrection, stage });
+      ...(c.step === 'gate' ? { branch_ci: false, run_experiment: false } : {}), ...noCorrection, stage });
     return EXIT.reject;
   }
   const artifact = c.values.artifact && resolve(c.values.artifact);
@@ -263,15 +265,16 @@ function advance(c, id) {
     TOUCHES_DAGU: String(Boolean(a.diff?.touches_dagu)), TOUCHES_CODE: String(Boolean(a.diff?.touches_code)), HARNESS_ARTIFACT: artifact ?? '',
     // A gate nested in another gate must not inherit its split.
     GATE_CHECK: '', GATE_SEPARATE_CHECKS: '' });
-  function callHook(ctx, name, log, env, phase) {
+  function callHook(ctx, name, record, env, phase) {
     const liveStderr = name === 'experiment' && c.config.repair && phase !== 'plan';
-    const result = hook(ctx, name, { phase, liveStderr, required: name === 'gate-code' || name === 'experiment', env });
-    append(log, result.log);
+    const check = name === 'gate-code' || name === 'experiment';
+    const result = hook(ctx, name, { phase, liveStderr, required: check, temporaryDaguHome: name === 'experiment', env });
+    record(result);
     requireThat(result.status === 0 || result.status === EXIT.reject, `${name} hook failed`, result.status === EXIT.baseMoved ? EXIT.unavailable : result.status);
     return result;
   }
   const call = (name, log, extra = {}, phase = c.step) =>
-    callHook(c, name, log, { ...hookEnv(), TMPDIR: tmp(), ...extra }, phase);
+    callHook(c, name, result => append(log, result.log), { ...hookEnv(), TMPDIR: tmp(), ...extra }, phase);
 
   function rejectWithControl(stage, summary, gateDetails) {
     const note = message => {
@@ -290,11 +293,10 @@ function advance(c, id) {
       }
       const { base, tmp, artifacts } = control;
       const baseEnv = { ...hookEnv(), CANDIDATE: a.base, TMPDIR: tmp, ATTEMPT_DIR: artifacts, ARTIFACTS: artifacts };
-      const replayHook = (name, phase) => {
-        const result = callHook(base, name, controlLog, baseEnv, phase);
+      const replayHook = (name, phase) => callHook(base, name, result => {
+        append(controlLog, result.log);
         append(controlLog, `\n${name}: exit ${result.status}\n`);
-        return result;
-      };
+      }, baseEnv, phase);
       try {
         // A gate needs the dependencies of its own checkout. An install
         // rejection, by contrast, is compared only with the base install.
@@ -307,6 +309,8 @@ function advance(c, id) {
         }
       } catch (error) {
         append(controlLog, `Replay failed: ${error.message}\n`);
+        try { append(controlLog, retainControlEvidence(artifacts, dir)); }
+        catch { /* Evidence retention must not override the replay verdict. */ }
         throw new KitError(EXIT.unavailable, `${note('failed on the unchanged base; no attempt charged')} ${join(dir, controlLog)}`);
       }
       append(controlLog, 'Result: PASS\n');
@@ -445,7 +449,7 @@ function advance(c, id) {
     const count = ledger.count + Number(charge);
     const outcome = a.phase === 'landed' ? 'pass' : baseMoved ? 'retry' : a.rejection.blocked ? 'blocked' : count >= c.config.max ? 'exhausted' : 'retry';
     const result = { outcome, count, commit: a.commit ?? '', stage: a.rejection?.stage ?? a.phase,
-      ...(a.delivered && a.phase === 'landed' ? { verified_at: a.base } : {}) };
+      ...(a.phase === 'landed' ? { comparison_base: a.base, ...(a.delivered && { verified_at: a.base }) } : {}) };
     if (a.splitProbe && !baseMoved) rmSync(join(c.runState, reuseFile), { force: true });
     if (c.config.repair && !baseMoved) {
       rmSync(join(c.runState, 'reusable-experiment.sh'), { force: true });
@@ -590,7 +594,7 @@ function advance(c, id) {
       a.experimentPlan = plan;
       a.gatePassed = true;
       return progress('gated', { passed: true, branch_ci: Boolean(branchCI), experiment_inline: inline,
-        author_experiment: plan === 'author', experiment_author_dir: authorDir });
+        run_experiment: plan !== 'skip', author_experiment: plan === 'author', experiment_author_dir: authorDir });
     }
     case 'branch-ci': {
       requirePhase(a, 'gated');
@@ -607,6 +611,11 @@ function advance(c, id) {
         }
         throw error;
       }
+    }
+    case 'stage-qa': {
+      requirePhase(a, 'gated');
+      requireThat(a.experimentPlan === 'skip' && (!branchCI || a.branchCiPassed), 'QA staging requires completed checks and no inline experiment');
+      return stageQa();
     }
     case 'experiment':
     case 'experiment-retry': {
@@ -649,6 +658,8 @@ function advance(c, id) {
         const round = retry ? 'repair' : 'original';
         put('experiment.sh', files[`experiment-${round}-experiment.sh`]);
         writeJson(join(c.runState, reuseFile), { id, round });
+        a.inlineEvidence = retry ? 'After one repair, both controls and the candidate assertion passed.'
+          : 'Both controls and the candidate assertion passed.';
         return stageQa(files, assertionChanged);
       }
       if (a.experimentPlan !== 'skip') {
@@ -660,6 +671,7 @@ function advance(c, id) {
           if (c.config.repair && !retry) return progress('experiment_repair', { passed: false, repair: true });
           return reject('experiment', 'The sandbox experiment rejected the candidate.', read('experiment.log'));
         }
+        a.inlineEvidence = retry ? 'The sandbox experiment passed after one repair.' : 'The sandbox experiment passed.';
       }
       return stageQa();
     }
@@ -727,10 +739,10 @@ function advance(c, id) {
           a.commit = a.delivered.commit;
           return progress('landed', { commit: a.commit });
         }
-        if (integrated || lstat(join(c.config.lanePath, 'hooks', 'deliver.sh'))) {
+        if (c.config.deliverIntegrated || lstat(join(c.config.lanePath, 'hooks', 'deliver.sh'))) {
           // Overrides own the remote idempotency, base race and landing check.
           // They may have to resume activation after already moving the base.
-          const result = hook(c, 'deliver', { required: integrated, env: integrated
+          const result = hook(c, 'deliver', { required: c.config.deliverIntegrated, env: integrated
             ? { ...hookEnv(), TMPDIR: tmp(), APPROVED_ATTEMPT_DIR: a.approvedAttemptDir }
             : { ...hookEnv(), TMPDIR: tmp() } });
           append('ci.log', result.log);
@@ -738,7 +750,8 @@ function advance(c, id) {
           a.commit = finalLine(result.output);
           requireThat(oid.test(a.commit), 'Custom delivery must return a confirmed commit on the final stdout line', EXIT.unavailable);
         } else {
-          a.commit = land(c, a.candidate, a.base, message => append('ci.log', message));
+          const evidence = a.inlineEvidence ? `Candidate \`${a.candidate}\`: ${a.inlineEvidence}` : undefined;
+          a.commit = land(c, a.candidate, a.base, message => append('ci.log', message), undefined, evidence, id);
         }
         return progress('landed', { commit: a.commit });
       } catch (error) {

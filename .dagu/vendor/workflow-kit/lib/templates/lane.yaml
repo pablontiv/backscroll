@@ -513,7 +513,7 @@ steps:
       # The vendored kit can be what is broken; the host copy still counts.
       kit="$BOOTSTRAP/vendor/workflow-kit/cli.mjs"
       bash "$BOOTSTRAP/gate.sh" verify >&2 || kit=/home/shared/harness/a4s/packages/workflow-kit/cli.mjs
-      exec node "$kit" stall failed
+      exec node "$kit" stall failed --written-blocks
     output:
       level: {from: stdout, decode: json, select: .level}
       dir: {from: stdout, decode: json, select: .dir}
@@ -599,6 +599,16 @@ steps:
     env:
       - KIT: ${record.output.kit}
     run: node "$KIT" stall l3
+
+  - id: written_block_l3
+    depends: [route_l2]
+    preconditions:
+      - condition: ${route_l2.output.next}
+        expected: recover
+    retry_policy: {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [75]}
+    env:
+      - KIT: ${record.output.kit}
+    run: node "$KIT" recover l3 --written-block
 ---
 name: __LANE__-recover
 type: graph

@@ -116,15 +116,15 @@ function restIssue(repo, issue) {
   return { number: issue.number, id: issue.node_id, body: issue.body };
 }
 
-export function currentPrerequisiteProblem(repo, number) {
+export function currentPrerequisiteProblem(repo, number, additionalHold = undefined) {
   try {
     const issue = github(['api', '--hostname', 'github.com', `repos/${repo}/issues/${number}`]);
     if (issue?.number !== Number(number) || issue.pull_request || issue.state !== 'open') throw new Error('Not an open issue');
-    return prerequisiteProblem(repo, restIssue(repo, issue));
+    return prerequisiteProblem(repo, restIssue(repo, issue)) ?? additionalHold?.(issue);
   } catch (error) { return `${githubIssueUrl(repo, number)}: cannot verify prerequisites: ${error.message}`; }
 }
 
-export function prerequisiteExclusions(repo) {
+export function prerequisiteExclusions(repo, additionalHold = undefined) {
   const pages = github(['api', '--hostname', 'github.com', '--paginate', '--slurp', `repos/${repo}/issues?state=open&per_page=100`]);
   if (!Array.isArray(pages) || !pages.length || pages.some(page => !Array.isArray(page))) throw new Error('Incomplete open issue history');
   const states = new Map();
@@ -134,7 +134,7 @@ export function prerequisiteExclusions(repo) {
     return states.get(key);
   };
   return pages.flat().filter(issue => !issue.pull_request).flatMap(issue => {
-    const problem = prerequisiteProblem(repo, restIssue(repo, issue), status);
+    const problem = prerequisiteProblem(repo, restIssue(repo, issue), status) ?? additionalHold?.(issue);
     if (!problem) return [];
     console.error(`dispatch: ${problem}`);
     return [String(issue.number)];

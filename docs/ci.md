@@ -129,7 +129,7 @@ back to the scratch checkout is not a fix; the kit requires a real checkout path
 
 ### Workflow-kit pin upgrades
 
-The current [stable publication](https://github.com/pablontiv/a4s/commit/592c81b9b3b5224aad60cea1651fbaef42dd1f75) pins [the source delivery for a4s#2648](https://github.com/pablontiv/a4s/commit/15b5026335e8b98b0d7053561375df746d469ba0). Its distribution digest is `6a361c3978b606ee48dc6f96e687c0e9257e5da2d36a4f61bae4e534912f9544`.
+The lane's [stable publication](https://github.com/pablontiv/a4s/commit/16c859cbca8b15b5df08073a7b623b5fa665b564) pins `a4s@a85a90dd1d13544363f62344f2e775dc7db6aedf`, with distribution digest `9eb017dc5266dfa69964bae5f2d948af031065162ccca519c45bd8170d847f98`. It includes [a4s#2765](https://github.com/pablontiv/a4s/issues/2765): new notices and handoffs use `Target: orchestrator`. The lane drops the retired instance aliases without changing route pools, targets, or models. The delivery failure reporter opts into early triage of written block reports; it handles the `recover` route separately from ordinary stall L3 and runs before exit cleanup.
 
 The delivery root treats reserve and prepare exit 12 as a clean stop: it skips implementation, settlement, stall clearing, and immediate redispatch, but retains exit cleanup. The standalone DAG instead uses private recovery sessions and an inline stall reporter. `bash .dagu/fixtures/no-rca.sh` verifies that both retired experiment commands are rejected and that a simulated CI deadline retains exit 124 and reaches the stall recorder once without an RCA submission or GitHub mutation.
 

@@ -4,11 +4,12 @@ import { homedir, tmpdir } from 'node:os';
 import { atomicWrite, checked, directory, EXIT, KitError, locked, lstat, options, requireThat, run, text } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { parseEnv } from 'node:util';
+import { discoverLanes } from './lane-registry.mjs';
 import { loadRouting, resolveRoute } from './routing.mjs';
 import { admit, gateDir, recordDeferredIncident, validateAttemptRecord } from './rca-gate.mjs';
 import { remoteDagu } from './dagu.mjs';
 import { readJson, writeJson } from './lane.mjs';
-import { collectNotices, decodeNotice, noticeId, relayNotice, runAttempt } from './notice-relay.mjs';
+import { collectNotices, decodeNotice, noticeId, relayedRecipient, relayNotice, runAttempt } from './notice-relay.mjs';
 
 const counter = /^[1-9][0-9]{0,8}$/;
 // The ID becomes a positional CLI argument on reuse, not an option.
@@ -107,15 +108,8 @@ function recoveryProject(config) {
   // A worker-specific DAGU_HOME can be empty. The original registrations
   // remain in the operator's default Dagu home after the server moves.
   for (const dags of new Set([dirname(dirname(gateDir())), join(homedir(), '.dagu/dags')])) {
-    if (!lstat(dags)) continue;
-    for (const name of readdirSync(dags)) {
-      if (!/\.ya?ml$/.test(name)) continue;
-      try {
-        const dir = dirname(realpathSync(join(dags, name)));
-        const lane = parseEnv(readFileSync(join(dir, 'lane.env'), 'utf8'));
-        if (lane.GH_REPO?.toLowerCase() === config.repo.toLowerCase()) return dirname(dir);
-      } catch { /* Other DAGs need not have a lane registration. */ }
-    }
+    const lane = discoverLanes(dags).find(lane => lane.env.GH_REPO?.toLowerCase() === config.repo.toLowerCase());
+    if (lane) return lane.root;
   }
   return realpathSync(config.root);
 }
@@ -123,13 +117,16 @@ function recoveryProject(config) {
 // The status backlog is independent of RCA admission and of the model that
 // diagnoses it. T3 acknowledges the message without waiting for an agent turn.
 export function recoveryStatusNotice({ queue, config, identity }, status, body,
-  { subject, title, legacyIdentity = identity, observeOnly = false, receiptLabel = 'RCA informational receipt' }, relayed = false) {
+  { subject, title, legacyIdentity = identity, observeOnly = false, receiptLabel = 'RCA informational receipt', recipientReceipt = false }, relayed = false) {
   if (!relayed && remoteDagu()) {
     // The T3 host owns the receipts of this backlog.
     if (observeOnly) return false;
-    relayNotice(noticeId(['recovery-status', config.repo, identity, status]), { recovery: { identity, status, body,
-      config: { repo: config.repo, root: config.root }, options: { subject, title, legacyIdentity, receiptLabel } } });
-    return true;
+    // Older relay runs have no recipient output. Use a new relay key, but
+    // retain the same authority-side message identity for deduplication.
+    const run = relayNotice(noticeId(['recovery-status', config.repo, identity, status, ...(recipientReceipt ? ['recipient'] : [])]),
+      { recovery: { identity, status, body,
+      config: { repo: config.repo, root: config.root }, options: { subject, title, legacyIdentity, receiptLabel, recipientReceipt } } }, recipientReceipt);
+    return recipientReceipt ? recipientFrom(relayedRecipient(run)) : true;
   }
   const project = relayed ? recoveryProject(config) : realpathSync(config.root);
   const digest = value => createHash('sha256').update(value).digest('hex');
@@ -177,7 +174,9 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
     };
     const receipts = (key, candidates) => candidates.filter(id => typeof id === 'string' && threadId.test(id)).filter(id => {
       const shown = parse(run(t3, ['thread', 'show', '--json', '--messages', '100', id], readOptions));
-      return shown?.thread?.threadId === id && Array.isArray(shown.messages) && shown.messages.some(message =>
+      const readable = shown?.thread?.threadId === id && Array.isArray(shown.messages);
+      if (recipientReceipt) requireThat(readable, unconfirmed, EXIT.transient);
+      return readable && shown.messages.some(message =>
         message.role === 'user' && typeof message.text === 'string' && message.text.split('\n').includes(marker(key)));
     });
     const firstReceipts = (key, groups) => groups.reduce((found, group) => found.length ? found : receipts(key, group), []);
@@ -189,17 +188,39 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
       requireThat(matches.length === 1, unconfirmed, EXIT.transient);
       confirm(matches[0], key);
     };
-    if (state.deliveries[messageId]) return true;
+    const deliveredTo = () => {
+      if (!recipientReceipt) return true;
+      const id = state.deliveries[messageId];
+      requireThat(threadId.test(id ?? ''), unconfirmed, EXIT.transient);
+      const row = list(state.project).find(row => row?.threadId === id);
+      return recipientFrom({ thread: id, link: row?.link });
+    };
+    if (state.deliveries[messageId]) return deliveredTo();
     if (state.pendingStart) {
       const pending = state.pendingStart;
       if (observeOnly && pending !== messageId) return false;
-      observe(pending, ...startCandidates(list(state.pendingProject), state.pendingTitle ?? title));
-      if (pending === messageId) return true;
+      const rows = list(state.pendingProject);
+      const groups = startCandidates(rows, state.pendingTitle ?? title);
+      if (!recipientReceipt || observeOnly || pending !== messageId) {
+        observe(pending, ...groups);
+        if (pending === messageId) return deliveredTo();
+      } else {
+        const matches = firstReceipts(pending, groups);
+        if (matches.length === 1) {
+          confirm(matches[0], pending);
+          return deliveredTo();
+        }
+        // A crash after saving the claim but before starting T3 leaves no
+        // thread. Only a complete read with no matching title or receipt
+        // allows that claim to be tried again. Keep partial starts pending.
+        requireThat(matches.length === 0 && rows.every(row => threadId.test(row?.threadId ?? '') &&
+          text(row.title) && sicTitle(row.title) !== state.pendingTitle), unconfirmed, EXIT.transient);
+      }
     }
     const pendingUpdate = state.pendingUpdates[messageId];
     if (pendingUpdate) {
       observe(messageId, sentTo(pendingUpdate === true ? state.thread : pendingUpdate, state.project));
-      return true;
+      return deliveredTo();
     }
     // Project-scoped receipts predate subject-scoped threads. Acknowledge
     // this incident's old write without reusing its project-wide thread.
@@ -208,7 +229,7 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
     const delivered = legacy?.deliveries?.[legacyKey];
     if (delivered) {
       confirm(delivered, messageId);
-      return true;
+      return deliveredTo();
     }
     const update = legacy?.pendingUpdates?.[legacyKey];
     if (legacy?.pendingStart === legacyKey || update) {
@@ -216,7 +237,7 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
         startCandidates(list(), legacyTitle));
       requireThat(matches.length === 1, unconfirmed, EXIT.transient);
       confirm(matches[0], messageId);
-      return true;
+      return deliveredTo();
     }
     if (observeOnly) return false;
     let id = state.thread;
@@ -259,13 +280,21 @@ export function recoveryStatusNotice({ queue, config, identity }, status, body,
     const sent = id && parse(response);
     if (started || (id && sent?.threadId === id && ['started', 'queued', 'steered', 'restarted'].includes(sent.delivery))) {
       confirm(started || id, messageId);
-      return true;
+      return deliveredTo();
     }
     // These errors are reported before the CLI submits the message.
     // A connection error is ambiguous: the response can be lost after commit.
     if (/No running T3 Code server uses |No T3 Code project matches /.test(response.stderr?.toString() ?? '')) reset();
     requireThat(false, unconfirmed, EXIT.transient);
   });
+}
+
+function recipientFrom(receipt) {
+  requireThat(threadId.test(receipt?.thread ?? ''), 'Missing T3 recipient receipt', EXIT.transient);
+  // Only use a link from the confirmed thread's row, not from message text.
+  requireThat(typeof receipt.link === 'string' && /^https?:\/\/[^\s()<>]+$/.test(receipt.link),
+    'Missing T3 recipient link', EXIT.transient);
+  return { thread: receipt.thread, link: receipt.link };
 }
 
 const experimentDecision = 'experiment-decision';
@@ -282,12 +311,12 @@ const researchInstances = new Set(['claudeAgent', 'antigravity', 'codex']);
 
 function classifyNotice(purpose, rcaLabel, legacy) {
   if (purpose === experimentDecision) return {
-    role: legacy ? 'notify' : 'handoff', target: legacy ? 'ops' : 'research',
+    role: legacy ? 'notify' : 'handoff', target: legacy ? 'orchestrator' : 'research',
     goal: 'Advise whether the published PASS warrants filing an implementation issue.',
     limits: 'Decision only. Do not file an issue or make changes. Report a recommendation to the operator; any execution needs separate authority and the applicable execution profile.',
   };
   return {
-    role: rcaLabel ? 'rca' : 'notify', target: 'ops', goal: 'Investigate the Dagu notice.',
+    role: rcaLabel ? 'rca' : 'notify', target: 'orchestrator', goal: 'Investigate the Dagu notice.',
     limits: rcaLabel
       ? rcaLimits
       : 'Investigate only; this notice does not authorize changes.',
@@ -317,6 +346,8 @@ function stageNotice({ project, title, laneName, repo, dag, runId, issue, rcaLab
       `Limits: ${decision.limits} ${writesOnly}`,
       'Report: Summarize verified findings and any decision needed from the operator.', '',
     ].join('\n');
+    // The package slug names these exact bytes. Delivery receipts separately
+    // keep the original dispatch line so a retry can reconcile the old start.
     const slug = `dagu-${createHash('sha256').update(JSON.stringify([project, title, brief, notice])).digest('hex')}`;
     scratch = mkdtempSync(join(realpathSync(tmpdir()), 'workflow-kit-notice-'));
     mkdirSync(join(scratch, 'files'));
@@ -341,13 +372,19 @@ function stageNotice({ project, title, laneName, repo, dag, runId, issue, rcaLab
   }
 }
 
-export function notify(args) {
-  if (args.length === 1 && args[0] === 'collect') return collectNotices();
+export async function notify(args) {
+  if (args.length === 1 && args[0] === 'collect') {
+    try { return collectNotices(); }
+    finally {
+      try { (await import('./scheduled-request.mjs')).collectScheduledRequests(); }
+      finally { (await import('./delivery.mjs')).reconcileWorkerPostLand(); }
+    }
+  }
   if (args.length === 1 && args[0] === 'relayed') return sendRelayed();
   return sendNotice(args, () => readFileSync(0, 'utf8'));
 }
 
-// The step of the `t3-notice` DAG: any error means that T3 has not confirmed yet.
+// The send step of escalation (also used by queued legacy DAG snapshots).
 function sendRelayed() {
   const { NOTICE_ID: id, NOTICE } = process.env;
   requireThat(/^notice-[0-9a-f]{48}$/.test(id ?? '') && text(NOTICE), 'notify relayed needs NOTICE_ID and NOTICE');
@@ -357,7 +394,11 @@ function sendRelayed() {
     mkdirSync(queue, { recursive: true });
     const delivered = recoveryStatusNotice({ queue, config: recovery.config, identity: recovery.identity },
       recovery.status, recovery.body, recovery.options, true);
-    requireThat(delivered === true, 'T3 recovery notice still pending', EXIT.transient);
+    if (recovery.options.recipientReceipt) console.log(JSON.stringify(recipientFrom(delivered)));
+    else {
+      requireThat(delivered === true, 'T3 recovery notice still pending', EXIT.transient);
+      console.log('null');
+    }
     return;
   }
   const dir = join(process.env.DAGU_HOME || join(homedir(), '.dagu'), 't3-notices');
@@ -370,7 +411,10 @@ function sendRelayed() {
     atomicWrite(file, lane);
     source.push(`--lane=${file}`);
   }
-  sendNotice([...args, ...source, '--required'], () => message, { id, host, file: join(dir, `${id}.json`) });
+  const file = join(dir, `${id}.json`);
+  // Old and new run names have different queues. Share the receipt lock, not
+  // the queue, so a replay cannot race the T3 write under the other name.
+  locked(`${file}.lock`, () => sendNotice([...args, ...source, '--required'], () => message, { id, host, file }));
 }
 
 /** @param {{ id: string, host?: string, file: string } | undefined} [relayed] */
@@ -457,7 +501,8 @@ function sendNotice(args, input, relayed = undefined) {
     });
   }
 
-  // T3 has no idempotency key. After an unclear try, look for that exact message.
+  // T3 has no idempotency key. Look for the input saved before the write,
+  // not a freshly rendered brief whose target spelling may have changed.
   function alreadySent() {
     const { sent } = receipt;
     if (!sent) return;
@@ -549,9 +594,7 @@ function sendNotice(args, input, relayed = undefined) {
       }
       addContext(`Previous T3 thread: ${id}`);
     }
-    const fallback = decisionOnly || rcaNotice
-      ? `${message.trimEnd()}\n\nTarget: ${decision.target}\nApproval: none\nGoal: ${decision.goal}\nPlan: ${readOnlyDiagnosis}\nLimits: ${decision.limits} ${writesOnly}\n`
-      : message;
+    const fallback = `${message.trimEnd()}\n\nTarget: ${decision.target}\nApproval: none\nGoal: ${decision.goal}\nPlan: ${readOnlyDiagnosis}\nLimits: ${decision.limits} ${writesOnly}\n`;
     const input = stageNotice({ project, title: rca?.packet.title ?? title, laneName: routing.env.LANE_NAME,
       repo: event?.repo ?? values.repo ?? routing.env.GH_REPO,
       dag: event?.dag ?? values.dag ?? routing.env.LANE_NAME,

@@ -6,4 +6,14 @@ Pi runs directly in the standalone checkout, which has a local Git author identi
 
 Stay on the reserved branch. Commit the intended changes with a Conventional Commit message that references the issue, and verify that `git status --porcelain` is empty. The delivery workflow owns pushes, pull requests, issue updates, and Dagu operations.
 
-If a prerequisite blocks implementation, end with `VERDICT: BLOCKED env: <reason>`, `VERDICT: BLOCKED tool: <reason>`, or `VERDICT: BLOCKED task: <reason>` with one public-safe reason.
+If a prerequisite blocks implementation, finish with
+`VERDICT: BLOCKED <env|tool|task>: <public-safe reason>` (at most 500 characters).
+
+- `env`: a needed service or environment prerequisite is currently unavailable.
+- `tool`: a harness tool is broken and prevents the assigned work.
+- `task`: the issue or repository rules lack a decision, requirement, or
+  authorization that only an owner can supply. Use `task`, not `env`, if
+  the issue never specified an authorized place to run a required check.
+
+Name what is missing and why it prevents progress. Do not use `BLOCKED` for
+correctable candidate defects.

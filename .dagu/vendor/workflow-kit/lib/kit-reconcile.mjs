@@ -12,7 +12,6 @@ import { vendorEngineRelease } from './vendor-engine.mjs';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const priorities = ['Urgent', 'High', 'Medium', 'Low'];
-const bootstrap = 'Blocked reason: `kit-bootstrap`';
 const marker = intent => `Workflow-kit request: ${intent.id}`;
 const version = value => typeof value === 'string' && /^a4s@/.test(value) && pin.test(value);
 const commit = value => typeof value === 'string' && oid.test(value);
@@ -70,11 +69,6 @@ function installedTool(config, name) {
 function production(config, dir) {
   const repo = config.repo;
   const api = (path, ...args) => json(gh(null, ['api', '--hostname', 'github.com', path, ...args]));
-  const pages = path => {
-    const response = api(path, '--paginate', '--slurp');
-    assert(Array.isArray(response) && response.length && response.every(Array.isArray), 'Incomplete issue history');
-    return response.flat();
-  };
   const issueApi = n => `repos/${repo}/issues/${n}`;
   const actor = () => api('user').login;
   return {
@@ -100,13 +94,6 @@ function production(config, dir) {
         ['open', 'closed'].includes(issue.state) && !issue.pull_request && login(issue.user?.login), 'Unverifiable retained issue');
       return { state: issue.state, actor: issue.user.login, body: issue.body };
     },
-    hold(n) {
-      const events = pages(`${issueApi(n)}/events?per_page=100`).filter(event =>
-        ['labeled', 'unlabeled'].includes(event?.event) && event.label?.name?.toLowerCase() === 'blocked');
-      const comments = pages(`${issueApi(n)}/comments?per_page=100`).filter(comment =>
-        /blocked reason:/i.test(comment?.body ?? ''));
-      return { events, comments };
-    },
     actor,
     planner() {
       const helper = installedTool(config, 'KIT_UPGRADE_PLANNING_HELPER');
@@ -115,7 +102,6 @@ function production(config, dir) {
         '--label', upgradeLabel, '--body-file', '-'], EXIT.transient,
       { cwd: config.root, stdio: ['pipe', 'pipe', 'inherit'], input: draft(intent) });
     },
-    release: n => gh(null, ['issue', 'edit', `https://github.com/${repo}/issues/${n}`, '--remove-label=blocked']),
     publication: requestId => verifyPublication(dir, requestId),
   };
 }
@@ -125,18 +111,9 @@ function records(path) {
     const value = readJson(join(path, name));
     assert(value?.schemaVersion === 1 && uuid.test(value.id ?? '') && commit(value.publication) && version(value.version) &&
       name === `${value.publication}.json` && login(value.actor) &&
-      (value.issue === undefined || number(value.issue)) && (value.hold === undefined || number(value.hold)) &&
-      (value.hold === undefined || value.issue !== undefined) &&
-      (value.releaseClaimed === undefined || (value.releaseClaimed === true && number(value.hold))), 'Invalid retained workflow-kit intent');
+      (value.issue === undefined || number(value.issue)), 'Invalid retained workflow-kit intent');
     return value;
   });
-}
-
-function holds(ops, n) {
-  const { events, comments } = ops.hold(n);
-  assert(events.every(event => number(event.id) && login(event.actor?.login)) &&
-    new Set(events.map(event => event.id)).size === events.length, 'Unverifiable blocked label events');
-  return { events: [...events].sort((a, b) => a.id - b.id), comments };
 }
 
 function reserved(config) {
@@ -232,66 +209,28 @@ function reconciled(config, dir, requestId, ops) {
     (intent.issue === undefined || intent.issue === n);
   if (!matches || !isDeepStrictEqual(grantFor(intent), target)) return status('awaiting-issue');
   const grantPath = join(grants, `${n}.json`);
-  if (intent.releaseClaimed) return status(issue.labels.includes('blocked') ? 'awaiting-release' : 'released', n);
   if (ops.actor() !== intent.actor) return status('awaiting-owner', n);
 
   function ownedIssue() {
     const snapshot = census();
     const current = snapshot?.[0];
     if (snapshot?.length !== 1 || current.number !== n || authored(current.body) !== draft(intent) ||
-        !hasPlanning(current) || current.labels.some(label => ['deferred', 'experiment'].includes(label)) || activeHold(config, n)) return;
+        !hasPlanning(current) || current.labels.some(label => ['blocked', 'deferred', 'experiment'].includes(label)) || activeHold(config, n)) return;
     const detail = ops.issue(n);
     if (detail.state === 'open' && detail.actor === intent.actor && detail.body === current.body) return current;
   }
-  function owned() {
-    const current = ownedIssue();
-    if (!current?.labels.includes('blocked') || current.body !== draft(intent)) return;
-    const { events, comments } = holds(ops, n);
-    const event = events[0];
-    if (events.length !== 1 || event?.event !== 'labeled' || event.actor.login !== intent.actor ||
-        (intent.hold !== undefined && event.id !== intent.hold) || comments.length !== 1 ||
-        comments[0].body !== bootstrap || comments[0].user?.login !== intent.actor) return;
-    return event.id;
-  }
   const grant = readJson(grantPath);
   if (grant !== undefined && (intent.issue !== n || !isDeepStrictEqual(grant, target))) return status('foreign-grant', n);
-  // New requests remain ineligible until a grant exists. Only old receipts
-  // and verified bootstrap issues may use the legacy label release below.
-  if (intent.hold === undefined && !issue.labels.includes('blocked')) {
-    if (!authorized()) return status('ineligible', n);
-    const current = ownedIssue();
-    if (!current || current.labels.includes('blocked') || reserved(config)) return status('ineligible', n);
-    if (grant === undefined) {
-      intent = { ...intent, issue: n };
-      writeJson(receipt, intent);
-      directory(grants, { create: true });
-      writeJson(grantPath, target);
-    }
-    return status(authorized(n) && isDeepStrictEqual(upgradeAdmission(dir, config.repo, n, issue.body).release, release)
-      ? 'released' : 'awaiting-worker', n);
-  }
-  const hold = owned();
-  if (!hold) return status('awaiting-hold', n);
+  if (!authorized() || !ownedIssue() || reserved(config)) return status('ineligible', n);
+  // Selection verifies the staged publication against this exact grant. A
+  // retry after either local write needs no GitHub mutation or label release.
   if (grant === undefined) {
-    if (!authorized() || owned() !== hold || reserved(config) || activeHold(config, n)) return status('ineligible', n);
-    // Save the exact issue/hold binding first. A crash on either side of the
-    // atomic grant can then resume without altering the issue or the target.
-    intent = { ...intent, issue: n, hold };
-    writeJson(receipt, intent);
+    if (intent.issue !== n) writeJson(receipt, { ...intent, issue: n });
     directory(grants, { create: true });
     writeJson(grantPath, target);
   }
-  const admitted = () => isDeepStrictEqual(upgradeAdmission(dir, config.repo, n, issue.body).release, release) &&
-    isDeepStrictEqual(readJson(grantPath), target);
-  if (!admitted() || !authorized(n) || owned() !== hold || !admitted() || reserved(config) || activeHold(config, n)) {
-    return status('awaiting-worker', n);
-  }
-  // GitHub has no compare-and-set for labels. Do not replay a DELETE whose
-  // outcome is unknown: a subsequent hold could be owned by someone else.
-  writeJson(receipt, { ...intent, releaseClaimed: true });
-  try { ops.release(n); } catch (error) { if (!(error instanceof KitError)) throw error; }
-  const current = census()?.find(issue => issue.number === n);
-  return status(current && !current.labels.includes('blocked') ? 'released' : 'awaiting-release', n);
+  return status(authorized(n) && isDeepStrictEqual(upgradeAdmission(dir, config.repo, n, issue.body).release, release)
+    ? 'released' : 'awaiting-worker', n);
 }
 
 export function kitReconcile(args) {

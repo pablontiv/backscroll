@@ -13,10 +13,6 @@ comment_once() {
 }
 
 case "${1:-}" in
-  escalate)
-    gh issue edit "$ISSUE_NUM" --repo "$GH_REPO" --add-label blocked
-    comment_once exhaustion "Delivery exhausted $(<"$RUN_STATE/count") attempts at $(<"$RUN_STATE/stage") (Dagu run $RUN_ID)."
-    ;;
   close)
     [[ $LANDED_COMMIT =~ ^[0-9a-f]{40}$ ]]
     comment_once delivered "Delivered to $BASE at $LANDED_COMMIT via Dagu run $RUN_ID."

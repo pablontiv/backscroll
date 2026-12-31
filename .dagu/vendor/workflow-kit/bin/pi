@@ -114,36 +114,44 @@ fi
 unset A4S_PI_TELEMETRY_RUN_ID
 for name in "${!DAGU_@}" "${!DAG_RUN_@}"; do unset "$name"; done
 set -- "${runner[@]}" "$@"
-[[ -n $stderr ]] || exec "$@"
-exec {capture}> >(tee "$stderr" >&2)
-tee_pid=$!
-rc=0
-if [[ -n "$scratch" ]]; then
-  # Wait on an asynchronous child so Bash can forward a Dagu cancellation
-  # and clean up even when only the launcher receives the signal.
-  child=
-  interrupted() {
-    if [[ -n "$child" ]]; then
-      kill -TERM "$child" 2>/dev/null || true
-      wait "$child" || true
-    fi
-    exit "$1"
-  }
-  trap 'interrupted 129' HUP
-  trap 'interrupted 130' INT
-  trap 'interrupted 143' TERM
-  exec {input}<&0
-  "$@" <&"$input" {input}<&- 2>&"$capture" {capture}>&- &
-  child=$!
-  exec {input}<&-
-  exec {capture}>&-
-  wait "$child" || rc=$?
-  child=
+if [[ $OSTYPE == linux* ]] && shim=$(readlink -f -- "$0") && [[ -r ${shim%/*}/../lib/pi-scope.py ]] &&
+  python3 -c 'import os, sys; sys.exit(not (sys.version_info >= (3, 11) and hasattr(os, "pidfd_open")))' 2>/dev/null; then
+  set -- python3 "${shim%/*}/../lib/pi-scope.py" "$BASHPID" "$@"
 else
-  "$@" 2>&"$capture" {capture}>&- || rc=$?
-  exec {capture}>&-
+  echo 'pi launcher: process ownership unavailable; continuing without a scope' >&2
 fi
-wait "$tee_pid" || exit "$rc"
+
+# Wait on an asynchronous child so Bash can forward a Dagu cancellation
+# even when only the launcher receives the signal.
+child=
+interrupted() {
+  trap '' HUP INT TERM
+  if [[ -n $child ]]; then
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" || true
+  fi
+  exit "$1"
+}
+trap 'interrupted 129' HUP
+trap 'interrupted 130' INT
+trap 'interrupted 143' TERM
+exec {input}<&0
+exec {capture}>&2
+tee_pid=
+if [[ -n $stderr ]]; then
+  exec {capture}>&-
+  exec {capture}> >(tee "$stderr" >&2)
+  tee_pid=$!
+fi
+"$@" <&"$input" {input}<&- 2>&"$capture" {capture}>&- &
+child=$!
+exec {input}<&-
+exec {capture}>&-
+rc=0
+wait "$child" || rc=$?
+child=
+if [[ -n $tee_pid ]]; then wait "$tee_pid" || exit "$rc"; fi
+[[ -n $stderr ]] || exit "$rc"
 
 # A watchdog abort takes precedence over any incidental provider errors.
 if [[ $rc != 0 ]] && grep -Eq \

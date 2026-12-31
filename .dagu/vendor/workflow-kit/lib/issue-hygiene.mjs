@@ -1,23 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acceptanceLines, issueBodyLimit, issueShapeErrors, parseSections } from './issue-shape.mjs';
 import { acceptancePlan } from './acceptance-plan.mjs';
 import { github, issueStatus, nativeLinks, prerequisiteDeclarations, splitCutover, splitCutoverLine } from './prerequisites.mjs';
 import { dagu, remoteDagu } from './dagu.mjs';
 import { emit, json, loadLane, readFile, readJson, writeJson } from './lane.mjs';
+import { dagsDirectory, registeredLaneFile } from './lane-registry.mjs';
 import { checked, directory, EXIT, identifier, locked, lstat, options, requireThat, text } from './runtime.mjs';
 
 const issueCreateSplit = fileURLToPath(new URL('../../factory/src/issue-create-split.mjs', import.meta.url));
 const issueUrl = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/[1-9]\d*$/;
-// The operator-confirmed template rollout edge (#2407). Keep this usable by
-// the installed kit: neither issue prose nor a model can redefine the pair.
-export const templateRolloutPrerequisite = Object.freeze(['a4s', '2318', 'a4s', '2381']);
-export function templateRolloutInput(url) {
-  const [lane, issue, owner, input] = templateRolloutPrerequisite;
-  if (url === `https://github.com/pablontiv/${lane}/issues/${issue}`) return `https://github.com/pablontiv/${owner}/issues/${input}`;
-}
 const priorities = ['Urgent', 'High', 'Medium', 'Low'];
 const ghEnv = { ...process.env, GH_PROMPT_DISABLED: '1' };
 const gh = (args, input = undefined, quiet = false) => checked('gh', args, EXIT.transient, { env: ghEnv, input,
@@ -366,8 +360,7 @@ function apply(config, work) {
       const previous = receipt(config, entry.number);
       const request = snapshot.rcaRequest && readJson(rcaRequestPath(config.state, entry.number));
       if (snapshot.rcaRequest) {
-        if (request?.id !== snapshot.rcaRequest.id || request.result || previous?.status === 'applying' ||
-          templateRolloutInput(urlFor(config, entry.number).toLowerCase())) return false;
+        if (request?.id !== snapshot.rcaRequest.id || request.result || previous?.status === 'applying') return false;
         if (!issue || revision(issue) !== revision(saved.get(entry.number))) {
           writeJson(rcaRequestPath(config.state, entry.number), { ...request, result: 'keep', rejection: 'stale' });
           return false;
@@ -438,7 +431,7 @@ function apply(config, work) {
 }
 
 function registration(name) {
-  const dags = process.env.DAGU_DAGS_DIR || join(process.env.DAGU_HOME || join(process.env.HOME ?? '', '.dagu'), 'dags');
+  const dags = dagsDirectory();
   const files = ['yaml', 'yml'].map(ext => join(dags, `${name}.${ext}`)).filter(path => lstat(path));
   requireThat(files.length <= 1, `Ambiguous registration for ${name}`);
   return files.length ? realpathSync(files[0]) : undefined;
@@ -482,7 +475,7 @@ function targetedRun(id) {
 const rcaRequestId = (c, diagnosed) => `hygiene-rca-${digest([c.dag, c.runId, c.url]).slice(0, 32)}${diagnosed ? '-l1' : ''}`;
 
 export function confirmedRcaHygiene(c, bodyDigest, diagnosed) {
-  if (templateRolloutInput(c.url) || !/^[a-f0-9]{64}$/.test(bodyDigest ?? '')) return false;
+  if (!/^[a-f0-9]{64}$/.test(bodyDigest ?? '')) return false;
   const id = rcaRequestId(c, diagnosed);
   const request = readJson(rcaRequestPath(c.primaryState, c.issue));
   if (request?.id !== id) return false;
@@ -498,7 +491,6 @@ export function confirmedRcaHygiene(c, bodyDigest, diagnosed) {
 // Called under the primary state lock, also used by hygiene when applying an edit.
 // The job remembers its claim even if the issue's request is later replaced.
 export function requestRcaHygiene(c, reason, claim = () => {}, diagnosed = false) {
-  requireThat(!templateRolloutInput(c.url), 'Criteria repair requires native prerequisite reconciliation', EXIT.reject);
   const path = rcaRequestPath(c.primaryState, c.issue);
   const id = rcaRequestId(c, diagnosed);
   const prior = readJson(path);
@@ -547,12 +539,9 @@ export function issueHygiene(args) {
   let file = values.lane;
   if (!file) {
     requireThat(text(lane) && identifier.test(lane), 'Expected a registered lane name');
-    const dag = registration(lane);
-    requireThat(dag && basename(dirname(dag)) === '.dagu', 'Expected a registered lane-owned DAG');
-    file = join(dirname(dag), 'lane.env');
+    file = registeredLaneFile(lane);
   }
   const config = loadLane(file);
-  if (!values.lane) requireThat(config.name === lane && dirname(dirname(file)) === config.root, 'Registered lane identity mismatch');
   if (step === 'enqueue') {
     enqueue(config, values['pending-only']);
     return;
@@ -570,7 +559,7 @@ export function issueHygiene(args) {
     rcaRequest = readJson(rcaRequestPath(config.state, number));
     requireThat(rcaRequest?.id === id, 'Missing or mismatched RCA hygiene request');
     const issue = census(config).find(issue => String(issue.number) === number);
-    issues = issue && !templateRolloutInput(urlFor(config, number).toLowerCase()) && !reserved(config, number) && !rcaRequest.result ?
+    issues = issue && !reserved(config, number) && !rcaRequest.result ?
       [{ ...issue, errors: issueShapeErrors(issue.body) }] : [];
     repositoryRules = Object.fromEntries(['AGENTS.md', 'docs/constraints.md'].flatMap(path => {
       const file = join(config.root, path);

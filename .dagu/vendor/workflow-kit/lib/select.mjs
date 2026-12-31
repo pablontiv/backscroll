@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { coolingDown } from './cooldown.mjs';
 import { checked, EXIT, options, positive, repoSlug, requireThat, text } from './runtime.mjs';
 import { issueShapeErrors } from './issue-shape.mjs';
+import { activePostLand } from './post-land.mjs';
 import { prerequisiteProblem } from './prerequisites.mjs';
 import { kitUpgradeDir, upgradeAdmission, upgradeLabel } from './kit-admission.mjs';
 
@@ -189,6 +190,14 @@ export function findIssue(repo, mode, issue, onInvalidShape, upgradeDir = kitUpg
   const pages = fetchOpenIssuePages(repo);
   const selected = chooseIssue(pages, repo, mode, issue, upgradeDir, onUpgrade, onUpgradeHold, (number, candidate) => {
     if (skip?.(number)) return true;
+    if (mode === 'delivery') {
+      try {
+        if (activePostLand({ config: { repo }, issue: number })) return true;
+      } catch (error) {
+        console.error(`workflow-kit: holding ${repo}#${number}: ${error.message}`);
+        return true;
+      }
+    }
     const problem = prerequisiteProblem(repo, candidate);
     if (problem) console.error(`workflow-kit: ${problem}`);
     return Boolean(problem);

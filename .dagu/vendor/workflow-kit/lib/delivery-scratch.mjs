@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { directory, EXIT, identifier, lstat, requireThat } from './runtime.mjs';
+import { directory, EXIT, identifier, lstat, removeOwnedTree, requireThat } from './runtime.mjs';
 
 // Derive the paths from reserved state so the exit handler can recover them
 // even if a step was killed before it could record anything. Keep them short
@@ -21,29 +21,8 @@ export function deliveryScratch(owner, kind) {
   return path;
 }
 
-// Unlinking needs write access to the parent. Never chmod regular files
-// (which may be hard links to a cache) or follow links out of the tree.
-export function writableDirectories(path) {
-  const stat = lstat(path);
-  if (!stat?.isDirectory() || stat.uid !== process.getuid()) return;
-  if ((stat.mode & 0o700) !== 0o700) chmodSync(path, (stat.mode & 0o7777) | 0o700);
-  for (const entry of readdirSync(path, { withFileTypes: true })) {
-    if (entry.isDirectory()) writableDirectories(join(path, entry.name));
-  }
-}
-
-export function removeDeliveryTree(path) {
-  const options = { recursive: true, force: true };
-  try { rmSync(path, options); }
-  catch (error) {
-    if (!['EACCES', 'EPERM', 'ENOTEMPTY'].includes(error.code)) throw error;
-    writableDirectories(path);
-    rmSync(path, options);
-  }
-}
-
 export function removeDeliveryScratch(owner, kind) {
-  removeDeliveryTree(scratchPath(owner, kind));
+  removeOwnedTree(scratchPath(owner, kind));
 }
 
 // Used only by the Pi launcher. A frozen delivery launch is recoverable by

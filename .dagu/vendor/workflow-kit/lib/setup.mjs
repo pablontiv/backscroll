@@ -1,11 +1,16 @@
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync,
-  rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+  rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { git, vendorPath } from './distribution.mjs';
+import { remoteDagu } from './dagu.mjs';
 import { loadLane } from './lane.mjs';
+import { dagsDirectory, discoverLanes, laneLinkDirectory, laneSelector } from './lane-registry.mjs';
 import { directory, EXIT, locked, lstat, options, repoSlug, requireThat, text } from './runtime.mjs';
 import { renderTemplate, templates } from './template.mjs';
+import { declarationsAt, landedScheduledChanges, registerScheduled, scheduledAuthority,
+  scheduledBlob, scheduledDeclarations, verifyScheduledAuthority } from './scheduled.mjs';
+import { experimentChild, operational, warnUndeclared } from './operational-dags.mjs';
 import { runVendor } from './vendor.mjs';
 
 const executable = new Set(['gate.sh', 'next-issue.sh', 'queue-conformance-lifecycle.sh']);
@@ -23,12 +28,12 @@ function publish(stage, path, content, mode) {
   renameSync(stage, path);
 }
 
-function identity(target, values) {
+function identity(target, values, useAuthorityRoot = false) {
   const file = join(target, '.dagu/lane.env');
   let found;
   if (lstat(file)) {
-    const c = loadLane(file);
-    found = { name: c.name, repo: c.repo, root: c.root, base: c.base };
+    const c = loadLane(file, useAuthorityRoot ? { REPO_ROOT: target } : {});
+    found = { name: c.name, repo: c.repo, root: c.root, base: c.base, env: c.env };
   } else {
     const origin = tryGit(target, ['remote', 'get-url', 'origin']);
     const github = /^(?:git@github\.com:|(?:https?|git|ssh):\/\/(?:git@)?github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/;
@@ -43,7 +48,7 @@ function identity(target, values) {
   for (const key of ['repo', 'root', 'base']) {
     requireThat(!values[key] || values[key] === found[key], `--${key} conflicts with .dagu/lane.env (${found[key]})`);
   }
-  // Dispatch finds a primary DAG by this naming rule.
+  // Keep the existing checkout naming convention for legacy DAG registration.
   requireThat(basename(found.root) === found.name, `Stable checkout directory must be named ${found.name}: ${found.root}`);
   requireThat(/^[a-z0-9][a-z0-9-]*$/.test(found.name) && /^\/[\w./-]+$/.test(found.root) && /^[\w./-]+$/.test(found.base),
     'Unsupported characters in the lane name, root, or base');
@@ -53,9 +58,11 @@ function identity(target, values) {
 
 function scaffold(target, lane, check, stage, write) {
   const primary = `${lane.name}.yaml`;
-  // The primary DAG is written last. Once it exists the lane owns its layout,
-  // including any template files it has since changed or deleted.
-  if (lstat(join(target, '.dagu', primary)) || tryGit(target, ['log', '-1', '--format=%H', '--', `.dagu/${primary}`])) return [];
+  // A merged lane configuration owns its layout, even if it never had a DAG.
+  // The primary is written last when scaffolding a new checkout.
+  if (lstat(join(target, '.dagu', primary)) || lstat(join(target, '.dagu', `${lane.name}.yml`)) ||
+      tryGit(target, ['ls-tree', 'HEAD', '--', '.dagu/lane.env']) ||
+      tryGit(target, ['log', '-1', '--format=%H', '--', `.dagu/${primary}`])) return [];
   requireThat(text(check), 'A new lane needs --check "COMMAND", the deterministic checks for its code');
   const files = readdirSync(templates, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
     .map(entry => relative(templates, join(entry.parentPath, entry.name)))
@@ -98,6 +105,16 @@ function install(target, lane, source, write) {
 
 const dagNames = lane => [`${lane.name}.yaml`, `${lane.name}-experiment.yaml`];
 
+function primaryPending(target, lane) {
+  const primary = git(target, ['worktree', 'list', '--porcelain', '-z']).split('\0')[0];
+  if (target !== lane.root || primary !== `worktree ${target}`) return `run from the primary checkout ${lane.root}`;
+  const remoteDefault = tryGit(target, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
+  if (remoteDefault && remoteDefault !== `refs/remotes/origin/${lane.base}`) return 'Lane base is not the origin default branch';
+  if (tryGit(target, ['branch', '--show-current']) !== lane.base) return `check out ${lane.base} in the primary checkout`;
+  if (git(target, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all']).trim()) return 'Primary checkout must be clean';
+  return '';
+}
+
 /** Why this checkout must not be registered yet, or '' when it may be. */
 function pending(target, lane) {
   if (target !== lane.root) return `run again from the stable checkout ${lane.root} after merging`;
@@ -107,9 +124,9 @@ function pending(target, lane) {
   }
   // Compare with the fetched base so a local-only commit is not registered.
   const base = `refs/remotes/origin/${lane.base}`;
-  const [delivery, experiment] = dagNames(lane).map(name => `.dagu/${name}`);
-  const required = [delivery, '.dagu/next-issue.sh', '.dagu/lane.env'];
-  if (lstat(join(target, experiment))) required.push(experiment);
+  const selector = relative(target, laneSelector({ dir: join(target, '.dagu'), env: lane.env ?? {} }));
+  requireThat(selector && selector !== '..' && !selector.startsWith('../'), 'LANE_SELECTOR must be within the stable checkout');
+  const required = ['.dagu/lane.env', selector, ...[...declarationsAt(target, 'HEAD').keys()].map(name => `.dagu/${name}`)];
   for (const path of required) {
     if (!lstat(join(target, path))?.isFile() || !/^100(?:644|755) blob /.test(tryGit(target, ['ls-tree', base, '--', path]))) {
       return `merge ${path} into origin/${lane.base} first`;
@@ -121,59 +138,133 @@ function pending(target, lane) {
   return '';
 }
 
-function register(target, lane, dagsDir, write) {
+async function register(target, lane, dagsDir, write, laneOnly = false, scheduled = undefined) {
   const source = join(target, '.dagu');
-  const wanted = dagNames(lane).filter(name => lstat(join(source, name))?.isFile());
+  const laneLink = `.lanes/${lane.name}`;
+  const owner = declarationsAt(target, 'HEAD');
+  const wanted = laneOnly || scheduled ? [] : [...owner].flatMap(([file, mode]) =>
+    mode === 'operational' && !experimentChild(join(source, file)) ? [file] : []);
+  const declared = scheduled?.declarations ?? scheduledDeclarations(owner);
+  const authority = declared.size ? scheduled?.authority ?? scheduledAuthority(dagsDir) : undefined;
+  requireThat(!remoteDagu(), 'Lane registration on a worker must be requested from the authority', EXIT.unavailable);
+  if (declared.size) {
+    const reason = primaryPending(target, lane);
+    requireThat(!reason && tryGit(target, ['rev-parse', 'HEAD']) === git(target, ['rev-parse', `refs/remotes/origin/${lane.base}`]).trim(),
+      reason || 'Primary checkout does not match the fetched default branch', EXIT.reject);
+    requireThat([...declared.keys()].every(file => !dagNames(lane).includes(file.replace(/\.yml$/, '.yaml'))),
+      'Scheduled declarations must be additional root DAGs, not bootstrap DAGs', EXIT.reject);
+  }
   if (!lstat(dagsDir)) {
-    if (!write) return { linked: wanted, removed: [] };
+    if (!write) return { linked: [laneLink, ...wanted], removed: [] };
     mkdirSync(dagsDir, { recursive: true });
   }
   // Relative links are interpreted from the actual registry directory.
   const dags = realpathSync(dagsDir);
-  const action = () => {
-    const owned = link => dirname(link) === source;
+  const action = async () => {
+    const path = join(dags, laneLink);
+    const linkStat = lstat(path);
+    requireThat(!linkStat || (linkStat.isSymbolicLink() && realpathSync(path) === source),
+      `Refusing to replace lane registration ${path}`, EXIT.reject);
     const links = new Map(readdirSync(dags).filter(name => /\.ya?ml$/.test(name)).map(name => {
       const path = join(dags, name);
       return [name, lstat(path)?.isSymbolicLink() ? resolve(dags, readlinkSync(path)) : ''];
     }));
-    // Check every destination before changing any link.
+    // Check every destination before changing any link. A legacy live or
+    // stale link is not authorization to remove, replace, or stop that DAG.
+    for (const [name, link] of links) {
+      if (link && dirname(link) === source && (experimentChild(link) || !operational(owner.get(basename(link))))) warnUndeclared(name);
+    }
     for (const name of wanted) {
       const link = links.get(name);
-      requireThat(link === undefined || (link && owned(link)),
-        `Refusing to replace ${join(dags, name)}: ${link ? `it links to ${link}` : 'not a symlink'}`, EXIT.reject);
+      const alternate = name.replace(/\.ya?ml$/, name.endsWith('.yaml') ? '.yml' : '.yaml');
+      requireThat(!links.has(alternate) && (link === undefined || link === join(source, name)),
+        `Conflicting DAG registration for ${name}`, EXIT.reject);
     }
-    const linked = wanted.filter(name => links.get(name) !== join(source, name));
-    const removed = [...links].filter(([name, link]) => !wanted.includes(name) && link && owned(link) &&
-      !statSync(link, { throwIfNoEntry: false })).map(([name]) => name);
+    const linked = wanted.filter(name => !links.has(name));
+    const additional = authority ? await registerScheduled(target, dags, declared, write, authority, scheduled?.beforeLink) : undefined;
     if (write) {
       for (const name of linked) {
-        // Replace atomically so a scheduled Dagu scan never sees a gap.
-        const temp = join(dags, `.${name}.workflow-kit`);
-        if (lstat(temp)) rmSync(temp);
-        symlinkSync(join(source, name), temp);
-        renameSync(temp, join(dags, name));
+        symlinkSync(join(source, name), join(dags, name));
       }
-      for (const name of removed) unlinkSync(join(dags, name));
+      if (!linkStat) {
+        mkdirSync(laneLinkDirectory(dags), { recursive: true });
+        symlinkSync(source, path, 'dir');
+      }
     }
-    return { linked, removed };
+    return { linked: [...(linkStat ? [] : [laneLink]), ...linked, ...(additional?.linked ?? [])], removed: [],
+      ...(additional && { observations: additional.observations }) };
   };
   return write ? locked(dags, action, true) : action();
 }
 
-export function setup(args) {
+// Reconciliation is off the delivery lane. It may fast-forward the clean
+// primary checkout, never reset it, and never run setup from the run worktree.
+export async function registerLandedScheduled(record, dags, prepare, beforeLink) {
+  const authority = scheduledAuthority(dags, record.authority);
+  const remote = record.remoteLanding || record.workerRequest;
+  // A clone-only authority registers the lane's clone, not the REPO_ROOT
+  // used for runs on the worker. Resolve it from the existing registry.
+  const registered = remote && discoverLanes(dags).find(lane => lane.name === record.lane &&
+    lane.env.GH_REPO?.toLowerCase() === record.repo.toLowerCase());
+  requireThat(!remote || registered, 'Scheduled landing lane is not registered at the authority', EXIT.reject);
+  const root = remote ? registered.root : record.root;
+  const target = realpathSync(root);
+  requireThat(target === root, 'Scheduled landing does not name the stable checkout');
+  return locked(target, async () => {
+    const lane = identity(target, { repo: record.repo, root: target, base: record.base }, remote);
+    const reason = primaryPending(target, lane);
+    requireThat(!reason && lane.name === record.lane, reason || 'Scheduled landing has the wrong lane owner', EXIT.reject);
+    await verifyScheduledAuthority(authority, dags);
+    const base = `refs/remotes/origin/${lane.base}`;
+    if (!record.initialized || Object.values(record.files ?? {}).some(item => !item.registered || item.pending)) {
+      git(target, ['fetch', '--no-tags', 'origin', `refs/heads/${lane.base}:${base}`]);
+    }
+    git(target, ['merge-base', '--is-ancestor', record.commit, base]);
+    const changes = landedScheduledChanges(target, record);
+    const current = declarationsAt(target, base);
+    // A fast-forward must not bring an already linked pending DAG into play.
+    for (const [file, approval] of current) {
+      if (approval !== 'pending-host-approval') continue;
+      for (const name of [file, file.replace(/\.ya?ml$/, file.endsWith('.yaml') ? '.yml' : '.yaml')]) {
+        const path = join(dags, name);
+        requireThat(!lstat(path)?.isSymbolicLink() || resolve(dags, readlinkSync(path)) !== join(target, '.dagu', file),
+          `${file} is linked but declared pending host approval`, EXIT.reject);
+      }
+    }
+    const selected = prepare(changes, current, authority.identity, target);
+    if (!selected.size) return { observations: {} };
+    for (const { file, blob } of changes.filter(item => selected.has(item.file))) {
+      requireThat(scheduledBlob(target, file, base) === blob, `Landed source for ${file} has changed; cannot verify this delivery`, EXIT.reject);
+    }
+    if (tryGit(target, ['rev-parse', 'HEAD']) !== tryGit(target, ['rev-parse', base])) {
+      git(target, ['merge', '--ff-only', base]);
+    }
+    const notLanded = pending(target, lane);
+    requireThat(!notLanded, notLanded, EXIT.reject);
+    return register(target, lane, dags, true, true, { declarations: selected, authority, beforeLink });
+  }, true);
+}
+
+export async function setup(args) {
   const { values } = options(args, { target: { type: 'string' }, repo: { type: 'string' }, root: { type: 'string' },
     base: { type: 'string' }, check: { type: 'string' }, source: { type: 'string' }, 'dags-dir': { type: 'string' },
-    'dry-run': { type: 'boolean' } });
+    'dry-run': { type: 'boolean' }, 'register-only': { type: 'boolean' } });
   if (values.root) values.root = resolve(values.root);
   const target = realpathSync(resolve(values.target ?? process.cwd()));
   requireThat(git(target, ['rev-parse', '--show-toplevel']).trim() === target, 'Target must be the repository root');
   const write = !values['dry-run'];
-  const result = locked(target, () => {
+  const result = await locked(target, async () => {
     const dagu = join(target, '.dagu');
     directory(dagu, { missing: true });
+    const lane = identity(target, values);
+    const dags = resolve(values['dags-dir'] ?? dagsDirectory());
+    if (values['register-only']) {
+      const reason = pending(target, lane);
+      const registration = reason ? { linked: [], removed: [], pending: reason } : await register(target, lane, dags, write, true);
+      return { lane: lane.name, status: reason ? 'pending' : 'registered', changed: Boolean(registration.linked.length), ...registration };
+    }
     const stage = join(dagu, '.workflow-kit-setup');
     if (write && lstat(stage)) rmSync(stage);
-    const lane = identity(target, values);
     const created = scaffold(target, lane, values.check, stage, write);
     const gitignore = ignore(target, stage, write);
     const kit = install(target, lane, values.source, write);
@@ -182,8 +273,7 @@ export function setup(args) {
     const reason = created.length || gitignore.length || kitChange ? 'commit and merge the lane files first' :
       kit === 'missing' ? 'the lane needs .dagu/lane.env and an installed kit' : pending(target, lane);
     const registration = reason ? { linked: [], removed: [], pending: reason } :
-      register(target, lane, resolve(values['dags-dir'] ?? process.env.DAGU_DAGS_DIR ??
-        join(process.env.DAGU_HOME ?? join(homedir(), '.dagu'), 'dags')), write);
+      await register(target, lane, dags, write);
     const changed = Boolean(created.length || gitignore.length || registration.linked.length || registration.removed.length || kitChange);
     return { lane: lane.name, status: reason ? 'pending' : 'registered', changed, created, gitignore, kit, ...registration };
   }, true);

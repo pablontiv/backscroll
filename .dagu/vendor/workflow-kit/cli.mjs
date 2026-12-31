@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { main, requireThat } from './lib/runtime.mjs';
+import { daguCheck, main, requireThat } from './lib/runtime.mjs';
+import { dagRegistration } from './lib/operational-dags.mjs';
 import { select } from './lib/select.mjs';
 import { placement } from './lib/placement.mjs';
 import { notify } from './lib/notify.mjs';
@@ -15,6 +16,7 @@ import { dagRetention } from './lib/retention.mjs';
 import { vendor } from './lib/vendor.mjs';
 import { kitReconcile } from './lib/kit-reconcile.mjs';
 import { setup } from './lib/setup.mjs';
+import { scheduledLanding } from './lib/scheduled-landing.mjs';
 import { render } from './lib/render.mjs';
 
 import { delivery } from './lib/delivery.mjs';
@@ -29,9 +31,9 @@ import { stall } from './lib/stall.mjs';
 import { piScratch } from './lib/delivery-scratch.mjs';
 
 const commands = new Map(Object.entries({ select, placement, notify, route, prune, freeze, delivery, attempt, experiment, rca, vendor, setup, render,
-  'issue-hygiene': issueHygiene, 'pr-ci': prCi, 'kit-reconcile': kitReconcile,
+  'issue-hygiene': issueHygiene, 'pr-ci': prCi, 'kit-reconcile': kitReconcile, 'scheduled-landing': scheduledLanding,
   'agent-telemetry': agentTelemetry, 'harness-report': harnessReport, 'experiment-report': experimentReport, 'dagu-gate': daguGate,
-  'dispatch-after-run': dispatchAfterRun, 'dag-retention': dagRetention, 'pi-scratch': piScratch, supervise, recover, stall }));
+  'dispatch-after-run': dispatchAfterRun, 'dagu-check': daguCheck, 'dag-registration': dagRegistration, 'dag-retention': dagRetention, 'pi-scratch': piScratch, supervise, recover, stall }));
 await main(() => {
   const [command, ...args] = process.argv.slice(2);
   const usage = `Usage: workflow-kit ${[...commands.keys()].join('|')} [ARGS]`;
