@@ -2,7 +2,7 @@ import { readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { atomicWrite, directory, EXIT, KitError, locked, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
 import { context, emit, readBytes, readFile, readJson, writeJson } from './lane.mjs';
-import { cleanup, commentOnce, hook, issueClose, notifyRun, prepareRun, pruneRun, reserve, selectRun, withRun } from './delivery.mjs';
+import { cleanup, commentOnce, hook, issueClose, notifyRun, prepareRun, pruneRun, reserve, selectRun, stageLaneDag, withRun } from './delivery.mjs';
 import { readBlock, stageHandoff } from './attempt.mjs';
 import { readReport, unsafeText } from './experiment-report.mjs';
 import { deliveryRoutes } from './routing.mjs';
@@ -84,16 +84,24 @@ function advance(c, replay = false) {
       stageHandoff(c, prepared.base_commit, runner, 'experiment-runner', 'Run the requested experiment only within lane authorization. Write report.md in the runner session, not the checkout. Start with VERDICT: PASS, FAIL, or INCONCLUSIVE; then Summary:, a blank line, and evidence. Include BINARY EVIDENCE: where the lane requests it. Distinguish a completed measurement that could not discriminate between outcomes from an incomplete run. List each missing input on a Missing prerequisite: line.', files);
       const seal = c.config.experimentLiveHost ? ' Complete the lane-required live checks, including teardown verification, before approving; file review is not a substitute. Include REPORT SHA256: <hex> before your final verdict.' : '';
       stageHandoff(c, prepared.base_commit, review, 'experiment-reviewer', `Independently review the staged report and offline check status. Use flags.txt as a hint, not a verdict; check the whole report for unsafe public disclosure. Reject contradictory evidence, including any Missing prerequisite: list that omits another actual blocker or contradicts the observations. Never run candidate files on the host. Give VERDICT: PASS, VERDICT: FAIL [evidence|verdict|privacy], or a structured BLOCKED verdict.${seal}`, files);
-      return transition('rendered', { models, liveHost: c.config.experimentLiveHost }, { runner_dir: runner, review_dir: review, reviewer_session: join(c.sessions, 'reviewer'),
+      const child = c.dag === 'experiment' ? stageLaneDag(c, 'experiment') : '';
+      const phases = c.dag === 'experiment' ? (c.config.env.EXPERIMENT_PHASES ?? '').split(/\s+/).filter(Boolean) : [];
+      requireThat(Boolean(child) === Boolean(phases.length) && new Set(phases).size === phases.length &&
+        phases.every(phase => ['before', 'run', 'after'].includes(phase)),
+      'Declare EXPERIMENT_SUB_DAG and a space-separated EXPERIMENT_PHASES list together');
+      return transition('rendered', { models, liveHost: c.config.experimentLiveHost, laneRunner: phases.includes('run') }, {
+        child, phases: phases.join(','), runner_dir: runner, review_dir: review, reviewer_session: join(c.sessions, 'reviewer'),
         runner_model: models.impl_model, reviewer_model: models.qa_model });
     }
     case 'check-report': {
       phase('rendered', 'staged', 'rejected');
       if (state.phase === 'staged') return emit({ status: 'ready' });
       if (state.phase === 'rejected') return emit({ status: 'rejected', verdict: 'exhausted' });
-      response();
-      const block = readBlock(c, 'run_experiment', artifact);
-      if (block) return reject(block.summary, block.step);
+      if (!state.laneRunner) {
+        response();
+        const block = readBlock(c, 'run_experiment', artifact);
+        if (block) return reject(block.summary, block.step);
+      }
       let report;
       try { report = readReport(join(runner, 'report.md'), c.config.reportLimit); }
       catch (error) {
@@ -112,7 +120,7 @@ function advance(c, replay = false) {
       let status = 'skipped';
       let log = '';
       if (lstat(join(c.config.lanePath, 'hooks', 'experiment.sh'))) {
-        const result = hook(c, 'experiment', { sandbox: c.config.sandbox === 'sbx', temporaryDaguHome: !c.config.experimentLiveHost });
+        const result = hook(c, 'experiment', { sandbox: c.config.sandbox === 'sbx', temporaryDaguHome: true });
         requireThat([0, EXIT.reject].includes(result.status), 'Experiment offline hook failed to run', result.status);
         status = result.status === 0 ? 'passed' : 'failed';
         log = result.log;
@@ -123,7 +131,7 @@ function advance(c, replay = false) {
         withTemporaryDaguHome(env => {
           for (const dag of dags) {
             const result = run('dagu', ['validate', `.dagu/${dag}`], { cwd: c.path, env, stdio: ['ignore', 'pipe', 'pipe'] });
-            requireThat(![126, 127].includes(result.status), 'Could not run experiment Dagu validation', EXIT.unavailable);
+            requireThat(![EXIT.unavailable, 126, 127].includes(result.status), 'Could not run experiment Dagu validation', EXIT.unavailable);
             if (result.status !== 0) status = 'failed';
             log += `${result.stdout}${result.stderr}`;
           }

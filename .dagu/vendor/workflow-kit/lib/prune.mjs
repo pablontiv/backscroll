@@ -44,7 +44,8 @@ export function prune(args) {
       const root = join(state, name);
       return directory(root, { missing: true }) ? readdirSync(root).map(entry => join(root, entry)) : [];
     };
-    const runs = [...entries('runs'), ...entries('pi')];
+    const sharedExperiment = dag === 'experiment';
+    const runs = sharedExperiment ? [...entries('shared-runs'), ...entries('shared-pi')] : [...entries('runs'), ...entries('pi')];
     const leases = entries('reservations');
     if (!runs.length && !leases.length) return;
     const history = dagu(['history', dag, '--from', '1970-01-01', '--limit', String(limit), '--format', 'json']);
@@ -74,6 +75,10 @@ export function prune(args) {
         if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024) continue;
         id = readFileSync(fd, 'utf8').replace(/\n+$/, '');
       } finally { closeSync(fd); }
+      if (sharedExperiment) {
+        if (!id.startsWith('experiment:')) continue;
+        id = id.slice('experiment:'.length);
+      }
       if (!identifier.test(id) || keep.has(id)) continue;
       unlinkSync(path);
       console.log(`Pruned orphan delivery reservation: ${path}`);

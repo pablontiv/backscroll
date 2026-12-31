@@ -3,15 +3,15 @@ import { writeFileSync, constants, closeSync, fstatSync, openSync, readSync, rea
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
-import { commentOnce, gh, issueClose, issueView, confirmStop, deferRcaOutage, finishPostLand, notifyRun, planningStop,
-  postLandHold, postLandPending, postLandRecordName } from './delivery.mjs';
+import { commentOnce, gh, issueClose, issueView, confirmStop, deferRcaOutage, finishPostLand, notifyRun, recordVerificationLanding } from './delivery.mjs';
+import { activePostLand, postLandHold, postLandPending, postLandRecordName } from './post-land.mjs';
 import { dagu, remoteDagu } from './dagu.mjs';
 import { isPayloadPath } from './distribution.mjs';
 import { readReport, unsafeText } from './experiment-report.mjs';
 import { acceptanceLines, issueShapeErrors, parseSections, postLandHostSetup } from './issue-shape.mjs';
 import { upgradeLabel } from './kit-admission.mjs';
-import { confirmedRcaHygiene, requestRcaHygiene, templateRolloutInput } from './issue-hygiene.mjs';
-import { emit, json, loadLane, oid, readBytes, readFile, readJson, writeJson } from './lane.mjs';
+import { confirmedRcaHygiene, requestRcaHygiene } from './issue-hygiene.mjs';
+import { emit, json, loadLane, oid, readBytes, readFile, readJson, reservationOwner, writeJson } from './lane.mjs';
 import { admit, gateDir, LIMIT, hasKitPrerequisiteEvidence, markFixed, noticeAttempted, noticeRecorded, OPERATOR_REASONS, operatorReason,
   previewNotice, recordDeferredIncident, validateAttemptRecord } from './rca-gate.mjs';
 import { recoveryAdmission, recoveryEvidencePath } from './rca-admission.mjs';
@@ -612,23 +612,21 @@ function dependencyGraph(c, native = false) {
   return visit;
 }
 
-const manualOwnerHold = c => {
-  const stop = postLandHold(c);
-  return Boolean(stop && !stop.closed);
-};
-const operatorHold = c => [c.state, c.primaryState].some(state => lstat(join(state, 'rca', 'holds', `${c.issue}.json`))) ||
-  manualOwnerHold(c);
+const manualOwnerHold = c => activePostLand(c);
+const operatorFileHold = c => [c.state, c.primaryState].some(state => lstat(join(state, 'rca', 'holds', `${c.issue}.json`)));
+const operatorHold = c => operatorFileHold(c) || manualOwnerHold(c);
 const blocked = issue => issue.labels.includes('blocked');
 const patchLabel = (c, operation) => gh(c, ['issue', 'edit', c.url, `--${operation}-label=blocked`]);
 
-function reservedForAnotherIssue(c, runId, steps) {
+function reservedForAnotherIssue(c, dag, runId, steps) {
   // Selection is not a reservation. Require an actual lease in the lane's
   // primary state, even when the incident is from an experiment.
   if (!['wait_for_issue', 'select_issue'].includes(steps[0]?.name) || steps[0].status !== 'succeeded' ||
     !steps.some(step => step?.name === 'reserve' && ['running', 'succeeded'].includes(step.status))) return false;
   const leases = join(c.primaryState, 'reservations');
   if (!directory(leases, { missing: true })) return false;
-  const owned = readdirSync(leases).filter(issue => positive.test(issue) && readFile(join(leases, issue), 1024).trim() === runId);
+  const owner = reservationOwner(dag, runId);
+  const owned = readdirSync(leases).filter(issue => positive.test(issue) && readFile(join(leases, issue), 1024).trim() === owner);
   return owned.length === 1 && owned[0] !== c.issue;
 }
 
@@ -641,7 +639,7 @@ function drained(c) {
       if (status !== 'running') return false;
       const current = activeRunStatus(dag, { dagRunId: runId, status },
         id => json(dagu(['status', dag, '--run-id', id, '--format', 'json'])));
-      return current && (isIdleServiceStatus(current) || reservedForAnotherIssue(c, runId, current.steps));
+      return current && (isIdleServiceStatus(current) || reservedForAnotherIssue(c, dag, runId, current.steps));
     });
   }) && unreserved()) === true;
 }
@@ -792,8 +790,12 @@ function causeDeliveryCommit(c, cause, closed) {
     const event = timeline[i];
     if (['closed', 'reopened'].includes(event?.event)) break;
     if (event?.event !== 'commented' || event.actor?.login !== login || typeof event.body !== 'string') continue;
-    const delivery = /^Delivered to \S+ at ([a-f0-9]{40}) via Dagu run ([\w-]+)\.$/.exec(event.body.split(/\r?\n/, 1)[0]);
-    if (delivery && event.body.trimEnd().endsWith(`<!-- workflow-kit:a4s:${delivery[2]}:delivered -->`)) return delivery[1];
+    const delivery = /^Delivered to \S+ at ([a-f0-9]{40}) via Dagu (?:run ([\w-]+)|delivery run ([\w-]+) \(lane: a4s\))\.$/
+      .exec(event.body.split(/\r?\n/, 1)[0]);
+    if (!delivery) continue;
+    const [, commit, legacyRun, sharedRun] = delivery;
+    const dag = sharedRun ? 'delivery' : 'a4s';
+    if (event.body.trimEnd().endsWith(`<!-- workflow-kit:${dag}:${sharedRun ?? legacyRun}:delivered -->`)) return commit;
   }
 }
 
@@ -861,22 +863,13 @@ function closedCause(c, job, save, issue, node, prefix, v) {
 }
 
 function claimDependencyHold(c, job, save, issue, at) {
+  if (incidentReleased(c, at)) return true;
   if (!job.holdChecked) {
-    const previous = blockedEvent(c)?.id;
+    // Only a proven handoff hold can be released. The reservation lock and
+    // drain checks protect the single native link write without a setup label.
     job.holdEvent = workflowHold(c, job.evidence, issue);
-    if (incidentReleased(c, at)) return true;
     job.holdChecked = true;
-    job.takeHold = !blocked(issue);
     save();
-    if (job.takeHold) {
-      patchLabel(c, 'add');
-      const event = blockedEvent(c);
-      const actor = json(gh(c, ['api', 'user']))?.login;
-      requireThat(event?.event === 'labeled' && actor && event.actor?.login === actor && Number.isSafeInteger(event.id) && event.id !== previous,
-        'Cannot confirm ownership of temporary blocked label');
-      job.holdEvent = event.id;
-      save();
-    }
   }
 }
 
@@ -894,7 +887,7 @@ function linkCause(c, job, save, issue, record, prefix, v, allowClosedRetry) {
   if (!drained(c)) return;
   issue = readIssue(c);
   if (incidentReleased(c, at)) return true;
-  requireThat(blocked(issue), 'Affected issue lost its blocked hold before dependency setup');
+  if (issue.state !== 'OPEN') return true;
   const graph = dependencyGraph(c);
   graph(c.url); // Validate the affected issue and its dependencies before choosing a cause.
   const selected = [record.linkedIssue, v.cause_issue?.toLowerCase()].find(url => url && issueOwner(url) === owner);
@@ -925,7 +918,7 @@ function linkCause(c, job, save, issue, record, prefix, v, allowClosedRetry) {
     'Root-cause issue does not have verified Urgent priority');
   const current = readIssue(c);
   if (incidentReleased(c, at)) return true;
-  requireThat(current.state === 'OPEN' && blocked(current), 'Affected issue lost its blocked hold before dependency setup');
+  if (current.state !== 'OPEN') return true;
   if (!drained(c)) return;
   const identity = { issue: c.url, incident: incidentKey(c), cause: job.cause.key, target: url };
   const receipt = job.linkReceipt === undefined && job.linkClaimed ? identity : job.linkReceipt;
@@ -992,7 +985,7 @@ function criteriaInput(c, job) {
   // cause_issue is the explicit RCA verdict field validated against the
   // collected owner/issue index. Never use a candidate list or a prose URL.
   const v = job.verdict;
-  return templateRolloutInput(c.url) ?? (v?.fault === 'owned' && v.cause_issue ? v.cause_issue.toLowerCase() : undefined);
+  return v?.fault === 'owned' && v.cause_issue ? v.cause_issue.toLowerCase() : undefined;
 }
 
 function nativeCriteriaRecovery(c, job) {
@@ -1004,7 +997,7 @@ function nativeCriteriaRecovery(c, job) {
 function reconcileCriteriaInput(c, job, save, input) {
   const pending = (ok, reason) => requireThat(ok, reason, EXIT.transient);
   const owner = issueOwner(input);
-  requireThat(owner && input !== c.url && (input === templateRolloutInput(c.url) || owner === job.verdict?.owner_repo?.toLowerCase()),
+  requireThat(owner && input !== c.url && owner === job.verdict?.owner_repo?.toLowerCase(),
     'Criteria prerequisite is outside the confirmed RCA scope', EXIT.reject);
   const identity = { issue: c.url, incident: incidentKey(c), target: input };
   checkReceipt(identity, job.criteriaLink);
@@ -1047,9 +1040,7 @@ function reconcileCriteriaInput(c, job, save, input) {
     save();
   }, () => {
     current = readIssue(c);
-    pending(current.state === 'OPEN' && blocked(current) && !incidentReleased(c, at),
-      'Affected issue lost its setup hold');
-    requireThat(!job.takeHold || job.holdEvent, 'Cannot confirm ownership of temporary blocked label', EXIT.reject);
+    pending(current.state === 'OPEN' && !incidentReleased(c, at), 'Affected issue changed before linking');
     pending(quiet(), 'Affected issue is no longer drained');
     gh(c, ['issue', 'edit', c.url, `--add-blocked-by=${input}`]);
   });
@@ -1133,13 +1124,6 @@ export function withDependencyLock(queue, action) {
   directory(queue, { create: true });
   return locked(join(queue, 'dependencies.lock'), action);
 }
-
-// The registered factory uses these same RCA guards for its fixed Planning
-// reconciliation. In particular it must not infer hold ownership from a label.
-export const dependencyMaintenance = {
-  context: (dags, lane, issue) => contextFor(dags, lane, lane, 'dispatch', issue, 'infrastructure'),
-  registration, drained, blockedEvent, operatorHold, patchLabel, release, history,
-};
 
 function withQueue(queue, action) {
   directory(queue, { create: true });
@@ -1765,95 +1749,36 @@ function deliveryEvidence(c, job, record, attempt) {
   return { evidence, outstanding };
 }
 
-// A restored label can guard publication but cannot prove release authority.
-// GitHub accepts a redundant add without emitting an event. A concurrent add
-// by the same account therefore looks identical to our own successful write.
-function confirmEvidenceHold(c, job, save, issue) {
-  if (job.evidenceHoldAfter === undefined) return true;
-  // Discard ownership inferred by older versions, including on resume.
-  if (job.holdEvent) {
-    delete job.holdEvent;
-    save();
-  }
-  // Older versions checked an unacknowledged hold without recording the result.
-  // Check such a hold again while it is live. A recorded null is final.
-  const recheck = !job.evidenceHoldWritten && job.unacknowledgedHold === undefined && blocked(issue);
-  if (job.holdChecked && !recheck) return true;
-  if (!blocked(issue)) {
-    // The recorded write left no hold. Forget it so that a later, unrelated
-    // hold from the same account is not mistaken for it.
-    delete job.evidenceHoldAfter;
-    save();
-    return true;
-  }
-  const events = blockedEvents(c).filter(({ id }) => id > job.evidenceHoldAfter).sort((a, b) => a.id - b.id);
-  const event = events.at(-1);
-  if (event?.event !== 'labeled') return false;
-  const actor = json(gh(c, ['api', 'user']))?.login;
-  requireThat(actor, 'Cannot confirm ownership of the evidence hold', EXIT.transient);
-  const candidate = events.length === 1 && event.actor?.login === actor ? event.id : undefined;
-  job.publicationEvent = job.evidenceHoldWritten ? candidate : undefined;
-  // RCA stopped before recording the result of its write. The hold may be its
-  // own or an unrelated one, so it can only support publishing the request.
-  job.unacknowledgedHold = job.evidenceHoldWritten ? undefined : candidate ?? null;
-  job.holdChecked = true;
-  save();
-  return true;
+const verificationNext = 'Close this issue once the evidence confirms every criterion. If the code must change, close and reopen it to start a new delivery cycle.';
+
+// Journal the landed implementation before publishing a verification request.
+// Selection uses the same reopen-aware record as manual post-land setup.
+function placeEvidenceHold(c, commit, summary) {
+  return recordVerificationLanding(c, commit, summary);
 }
 
-// Wait for a visible hold before publication. Never grant release authority.
-function placeEvidenceHold(c, job, save, after) {
-  // Invalidate previous ownership before writing. Persist acknowledgement
-  // before readback so an interrupted confirmation can still resume.
-  job.evidenceHoldAfter = after;
-  delete job.publicationEvent;
-  delete job.unacknowledgedHold;
-  delete job.evidenceHoldWritten;
-  delete job.holdEvent;
-  delete job.holdChecked;
-  save();
-  patchLabel(c, 'add');
-  job.evidenceHoldWritten = true;
-  save();
-  const held = readIssue(c);
-  return blocked(held) && confirmEvidenceHold(c, job, save, held);
-}
-
-// Returns false while the hold is unconfirmed. A release made after the handoff
-// is respected instead of holding the issue again.
-function restoreEvidenceHold(c, job, save, issue) {
-  if (blocked(issue) || incidentReleased(c, incidentTime(c, job.evidence))) return true;
-  return placeEvidenceHold(c, job, save, blockedEvent(c)?.id ?? 0);
-}
-
-// The implementation landed, so another delivery run would receive an unchanged
-// task. Keep the issue open and blocked with its missing evidence on record.
-// Returns undefined when the handoff no longer matches the issue's criteria.
 function holdForEvidence(c, job, save, evidence, outstanding) {
   const issue = readIssue(c);
   if (issue.state !== 'OPEN') return true;
-  if (!confirmEvidenceHold(c, job, save, issue)) return false;
   const { body } = issueView(c, 'body');
   if (bodyDigest(body) !== evidence.digest) return;
   const criteria = acceptanceLines(parseSections(body)).map(({ check }) => check).filter(text);
   if (!outstanding.every(({ criterion }) => criteria[criterion - 1])) return;
-  job.evidenceHold = { evidence, outstanding: outstanding.map(item => ({ ...item, text: criteria[item.criterion - 1] })) };
+  const items = outstanding.map(item => ({ ...item, text: criteria[item.criterion - 1] }));
+  const summary = `The verified RCA repair ${evidence.pr} landed on ${evidence.base} at ${evidence.commit} (Dagu run ${c.runId}). ` +
+    'Independent QA found the implementation complete, but some acceptance evidence is missing. This is not delivery approval.';
+  const recorded = placeEvidenceHold(c, evidence.commit, summary);
+  if (recorded !== true) return recorded === false; // A closed cycle (or another landed record) owns selection.
+  job.evidenceHold = { evidence, outstanding: items };
   save();
-  // Hold before publishing: a failed comment must not leave the issue eligible.
-  if (!restoreEvidenceHold(c, job, save, issue)) return false;
-  const numbers = outstanding.map(item => item.criterion).join(', ');
-  commentOnce(c, 'rca-evidence-hold', [
-    `The verified RCA repair ${evidence.pr} landed on ${evidence.base} at ${evidence.commit} (Dagu run ${c.runId}). ` +
-      'Independent QA found the implementation complete, but some acceptance evidence is missing. This is not delivery approval.',
-    `Hold reason: verification only. Acceptance evidence is outstanding for criteria: ${numbers}. No code change is pending.`,
-    ...job.evidenceHold.outstanding.map(item => `- Criterion ${item.criterion}: ${item.text}\n  - Required evidence: ${item.required}`),
-    'Close this issue once the evidence confirms every criterion. Remove `blocked` only if the evidence shows that the code must change.',
-  ].join('\n\n'));
-  // Publishing the hold may race an edit to the acceptance criteria.
   const current = readIssue(c);
-  if (current.state !== 'OPEN') return true;
-  if (current.bodyDigest !== evidence.digest) return;
-  return restoreEvidenceHold(c, job, save, current);
+  if (current.state !== 'OPEN' || current.bodyDigest !== evidence.digest || !activePostLand(c)) return true;
+  const details = [summary,
+    `Hold reason: verification only. Acceptance evidence is outstanding for criteria: ${outstanding.map(item => item.criterion).join(', ')}. No code change is pending.`,
+    ...items.map(item => `- Criterion ${item.criterion}: ${item.text}\n  - Required evidence: ${item.required}`)];
+  commentOnce(c, 'rca-evidence-hold', [...details, verificationNext].join('\n\n'),
+    [...details, 'Close this issue once the evidence confirms every criterion. Remove `blocked` only if the evidence shows that the code must change.'].join('\n\n'));
+  return true;
 }
 
 // Repairs that merged before the AWAITS handoff have no sealed statement about
@@ -1930,25 +1855,13 @@ function legacyRepair(c, jobs) {
 
 const verificationPath = c => join(c.queue, `verification-${hash(c.url)}.json`);
 
-// An obsolete request cannot authorize removing a shared label. Surface the
-// manual check instead of silently leaving a returned issue blocked.
-function withdrawRequest(c, request, save, issue) {
-  if (request.evidenceHoldAfter === undefined || issue.state !== 'OPEN') return false;
-  if (!confirmEvidenceHold(c, request, save, issue)) return;
-  if (blocked(issue) && request.publicationEvent && blockedEvent(c)?.id === request.publicationEvent) {
-    commentOnce(c, 'rca-review-restored-hold',
-      'The retained review no longer supports a verification-only hold. RCA cannot establish who added `blocked`. Check for independent holds before returning this issue to delivery.');
-  }
-  return false;
-}
-
 // Ask for independent verification instead of returning a merged legacy repair
 // to implementation. Returns true while that request holds the issue, false if
 // the issue may take the normal path, and undefined if the request is pending.
 // The caller holds the lane state lock through lockedReturn(), which supplies a
 // missing assessment.
 function requestVerification(c, issue, sweep = false) {
-  if (!c.issue || !c.config.laneFile || c.experiment || issue?.state === 'CLOSED' || operatorHold(c)) return false;
+  if (!c.issue || !c.config.laneFile || c.experiment || issue?.state === 'CLOSED' || operatorFileHold(c)) return false;
   const jobs = issueJobs(c);
   const repair = legacyRepair(c, jobs);
   if (!repair) return false;
@@ -1960,28 +1873,25 @@ function requestVerification(c, issue, sweep = false) {
   if (request.released || (sweep && request.published)) return false;
   const current = issue ?? readIssue(c);
   const save = () => writeJson(path, request);
-  if (current.state !== 'OPEN' || current.bodyDigest !== digest) return withdrawRequest(context, request, save, current);
-  if (!confirmEvidenceHold(c, request, save, current)) return;
+  if (current.state !== 'OPEN' || current.bodyDigest !== digest) return false;
+  const landed = postLandHold(c);
+  const resumed = activePostLand(c, landed);
+  if (resumed && (landed.kind !== 'rca-verification' || landed.commit !== receipt.commit || landed.runId !== context.runId)) return false;
   // Every removal since the repair must be one RCA recorded. Any other removal
   // returned the issue to delivery on purpose and is respected.
   const events = blockedEvents(c).sort((a, b) => a.id - b.id);
   const claimed = new Set(jobs.filter(job => job.releaseClaimed).map(job => job.holdEvent));
-  if (events.some((event, index) => event.event === 'unlabeled' && !(Date.parse(event.created_at) <= repair.at) &&
+  if (!resumed && events.some((event, index) => event.event === 'unlabeled' && !(Date.parse(event.created_at) <= repair.at) &&
     !(events[index - 1]?.event === 'labeled' && claimed.has(events[index - 1].id)))) {
     request.released = true;
     save();
     return false;
   }
-  // A running delivery hands off its own incident, which reaches this check.
-  if (!blocked(current) && (!sweep || !drained(c))) return false;
+  // An assessment runs outside the lock. After it returns, recheck drain and
+  // issue state before recording the verification-only landing.
+  if (!resumed && (sweep ? blocked(current) || !drained(c) : !blocked(current))) return false;
   const assessment = readJson(assessmentPath(c, repair));
-  if (assessment && assessment.remaining !== 'evidence') return withdrawRequest(context, request, save, current);
-  // Hold before assessing. The model runs without the lane lock, so an eligible
-  // issue could otherwise be reserved for implementation in the meantime.
-  if (!blocked(current) && !placeEvidenceHold(c, request, save, events.at(-1)?.id ?? 0)) return;
-  // Another incident or operator owns this hold.
-  const requestHold = request.publicationEvent ?? request.unacknowledgedHold;
-  if (sweep && (!requestHold || (blocked(current) && requestHold !== events.at(-1)?.id))) return false;
+  if (assessment && assessment.remaining !== 'evidence') return false;
   if (!assessment) {
     c.unassessed = repair;
     return;
@@ -1989,17 +1899,21 @@ function requestVerification(c, issue, sweep = false) {
   if (!request.published) {
     const review = repair.review.split('\n');
     const gaps = assessment.lines.map(number => review[number - 1]).filter(line => safe(line, 400));
-    commentOnce(context, 'rca-verification-request', [
-      `The verified RCA repair ${receipt.pr} landed on ${receipt.base} at ${receipt.commit} (Dagu run ${context.runId}), and the issue criteria have not changed since its review.`,
+    const summary = `The verified RCA repair ${receipt.pr} landed on ${receipt.base} at ${receipt.commit} (Dagu run ${context.runId}), and the issue criteria have not changed since its review.`;
+    const recorded = placeEvidenceHold(context, receipt.commit, summary);
+    if (recorded !== true) return recorded;
+    const after = readIssue(c);
+    if (after.state !== 'OPEN' || after.bodyDigest !== digest || !activePostLand(context)) return false;
+    const details = [summary,
       'Hold reason: independent verification requested. The retained QA review names acceptance evidence it could not obtain. ' +
         'It did not confirm delivery, and this request does not either.',
       ...(gaps.length ? [`From the retained review:\n\n${gaps.map(line => `> ${line.trim()}`).join('\n>\n')}`] : []),
-      'Check every acceptance criterion against the merged commit. Close this issue once the evidence confirms them all. Remove `blocked` only if the code must change.',
+    ];
+    const check = 'Check every acceptance criterion against the merged commit.';
+    commentOnce(context, 'rca-verification-request', [...details, `${check} ${verificationNext}`].join('\n\n'), [
+      ...details, `${check} Close this issue once the evidence confirms them all. Remove \`blocked\` only if the code must change.`,
       ...(request.unacknowledgedHold ? ['RCA cannot establish who added `blocked`. Check for independent holds before removing it.'] : []),
     ].join('\n\n'));
-    // Publishing the request may race an edit to the acceptance criteria.
-    const after = readIssue(c);
-    if (after.state !== 'OPEN' || after.bodyDigest !== digest) return withdrawRequest(context, request, save, after);
     request.published = true;
     save();
   }
@@ -2042,7 +1956,17 @@ export function completeDelivery(c, job, save, evidence) {
     return true;
   };
   if (job.delivery?.setup) return finishManual();
-  if (manualOwnerHold(c)) {
+  const staged = postLandHold(c);
+  if (!job.delivery && staged?.kind === 'rca-delivered' && staged.dag === c.dag && staged.runId === c.runId &&
+      staged.commit === evidence.commit) {
+    // Recover the job checkpoint if the process stopped after saving the
+    // handoff. The saved setup already passed the evidence/body check.
+    job.delivery = { evidence, setup: staged.setup, comment: staged.summary };
+    const finished = finishManual();
+    save();
+    return finished;
+  }
+  if (activePostLand(c, staged)) {
     finishPostLand(c); // A separate landed handoff owns closure.
     return true;
   }
@@ -2056,8 +1980,14 @@ export function completeDelivery(c, job, save, evidence) {
     // Retain the text so a retry compares the same comment.
     job.delivery = { evidence, setup, comment: `Delivered to ${evidence.base} at ${evidence.commit} by the verified RCA repair ${evidence.pr} (Dagu run ${c.runId}). ` +
       'Independent QA confirmed the acceptance criteria.' };
+    if (setup) {
+      // Publish the selection guard before the RCA job checkpoint. Either
+      // journal can drive replay once the post-land handoff owns the issue.
+      finishManual();
+      save();
+      return true;
+    }
     save();
-    if (setup) return finishManual();
   }
   if (!job.holdChecked) {
     // Delivery places its hold before the handoff. A later hold is unrelated,
@@ -3052,7 +2982,6 @@ function holdRetained(dags) {
     };
     for (const name of readdirSync(queue)) {
       if (/^job-[a-f0-9]{64}\.json$/.test(name)) hold(readJson(join(queue, name)));
-      else if (/^planning-stop-[a-f0-9]{64}\.json$/.test(name)) hold({ ...readJson(join(queue, name)), kind: 'delivery_escalation' });
     }
     const deferred = join(gateDir(dags), 'deferred');
     for (const name of lstat(deferred) ? readdirSync(deferred) : []) {
@@ -3183,15 +3112,6 @@ function reconcile(dags, corrections = []) {
     try { reconcileCorrection(dags, entry); }
     catch (error) { console.error(`dag-rca corrected escalation: ${error.message}`); }
   }
-  for (const name of names.filter(name => /^planning-stop-[a-f0-9]{64}\.json$/.test(name))) {
-    try {
-      const path = join(queue, name);
-      const stop = readJson(path);
-      if (!stop || stop.done || held.has(incidentHash({ ...stop, kind: 'delivery_escalation' }))) continue;
-      const c = contextFor(dags, stop.lane, stop.dag, stop.runId, stop.issue, 'delivery_escalation');
-      planningStop(c, path);
-    } catch (error) { console.error(`dag-rca planning stop: ${error.message}`); }
-  }
   for (const name of names.filter(name => postLandRecordName.test(name))) {
     try {
       const stop = readJson(join(queue, name));
@@ -3285,12 +3205,16 @@ function reconcileExclusions(dags, suspended) {
           }
         }
       }
-      for (const file of readdirSync(queue).filter(name => /^(?:job|planning-stop)-[a-f0-9]{64}\.json$/.test(name) || postLandRecordName.test(name))) {
+      for (const file of readdirSync(queue).filter(name => /^job-[a-f0-9]{64}\.json$/.test(name) || postLandRecordName.test(name))) {
         const job = readJson(join(queue, file));
         const config = activeDirs.get(registrations.get(job?.dag));
         if (!config || job.lane !== config.name || !positive.test(job.issue ?? '') ||
             job.closed || job.recoveryResolved || job.recoveryStatus === 'resolved') continue;
-        if (postLandRecordName.test(file) || !job.done || job.action === 'escalate_t3' || file.startsWith('planning-stop-') ||
+        // Only the legacy handoff used blocked as its own hold. A new receipt
+        // does not account for an unrelated blocked label.
+        if (postLandRecordName.test(file) && (job.cycle !== undefined || job.pendingCycle !== undefined ||
+          !activePostLand({ config, issue: job.issue, queue }))) continue;
+        if (postLandRecordName.test(file) || !job.done || job.action === 'escalate_t3' ||
             ['pending', 'reported'].includes(job.recoveryStatus)) {
           owned.add(`https://github.com/${config.repo.toLowerCase()}/issues/${job.issue}`);
         }

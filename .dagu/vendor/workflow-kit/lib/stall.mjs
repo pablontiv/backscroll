@@ -1,5 +1,6 @@
-// An infrastructure failure costs no attempt and retries every 15 minutes
-// without a model. Every fourth failure in a streak asks L1, then L2, then Pones.
+// An infrastructure failure costs no attempt and retries every 15 minutes.
+// Ordinarily, every fourth failure in a streak asks L1, then L2, then Pones.
+// Delivery reporters can opt into earlier triage of written verdicts.
 // The lane counts equal failures (same steps and exit codes) with no completed
 // run in between. Each known issue counts all of its own failures, even when
 // the signature changes or other issues complete.
@@ -8,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { parseEnv } from 'node:util';
 import { daguContext } from './dagu.mjs';
 import { recordCooldown } from './cooldown.mjs';
-import { cli, emit, json, notify, parseRoute, read, role, write } from './escalation.mjs';
+import { clearStall, cli, emit, json, notify, parseRoute, read, role, write } from './escalation.mjs';
 import { loadLane } from './lane.mjs';
 import { noticeThreadOpen } from './notify.mjs';
 import { EXIT, positive, requireThat } from './runtime.mjs';
@@ -19,14 +20,15 @@ const signaturesOf = stall => stall.signatures ?? [stall.signature];
 const levels = ['none', 'l1', 'l2', 'l3'];
 const dueLevel = stall => stall.noticed || stall.count % every ? 0 : Math.min(stall.count / every, 3);
 
-/** @param {string[]} args Dagu passes everything but the step in the environment. */
-export function stall([step]) {
+/** @param {string[]} args Dagu passes run context in the environment. */
+export function stall([step, option]) {
   const { BOOTSTRAP, DAGU_DIR, RUN_ID, SELECTED_ISSUE, REQUESTED_ISSUE, FAILED_STEPS, LEVEL, ANSWER } = process.env;
   const run = dirname(DAGU_DIR);
   const state = dirname(dirname(run));
-  const file = join(state, 'stalls.json');
   // 0 is a failure before any issue was known.
   const issue = [SELECTED_ISSUE, REQUESTED_ISSUE].find(value => positive.test(value ?? '')) ?? '0';
+  if (step === 'clear') return clearStall(state, issue);
+  const file = join(state, 'stalls.json');
   // {active, lane, [issue]}: one count per scope, and the scope being escalated.
   const stalls = json(file) ?? {};
   const save = () => write(file, stalls);
@@ -36,6 +38,7 @@ export function stall([step]) {
   const laneFile = join(BOOTSTRAP, 'lane.env');
   const { LANE_NAME: name, REPO_ROOT: project } = parseEnv(read(laneFile));
   const thread = join(state, 'stalls', 't3-thread');
+  const triageFile = join(run, 'written-block-triage.json');
 
   switch (step) {
     case 'failed': {
@@ -90,16 +93,57 @@ export function stall([step]) {
       save();
       const stall = current();
       const level = levels[dueLevel(stall)];
+      // A scheduled escalation takes precedence over early triage.
+      // A child DAG may hide exit 69; the matching run-local verdict is the evidence.
+      if (level === 'none' && option === '--written-blocks' && issue !== '0' && steps.some(step => step.startsWith('implement:'))) {
+        const block = json(join(run, 'harness-block.json'));
+        if (block?.run_id === RUN_ID && String(block.issue) === issue && block.step === 'implement' &&
+            ['env', 'tool'].includes(block.kind) && typeof block.summary === 'string' && block.summary.trim()) {
+          const snapshot = json(join(run, 'issue.json'));
+          const reservation = json(join(run, 'reservation.json'));
+          if (String(reservation?.issue) === issue && String(snapshot?.number) === issue && typeof snapshot.body === 'string') {
+            const prior = json(triageFile);
+            const resumed = prior?.signature === signature;
+            const triaged = stalls[issue].triagedSignatures ?? [];
+            if (resumed || !triaged.includes(signature)) {
+              const triage = resumed ? prior : { signature, issue, kind: block.kind, summary: block.summary, briefs: [], next: 'l1' };
+              if (triage.next === 'l1' || triage.next === 'l2') stageWritten(triage.next, triage, snapshot);
+              write(triageFile, triage);
+              // Count the request, not the answer: wording and missing replies
+              // must not restart early triage in this issue's failure streak.
+              if (!triaged.includes(signature)) {
+                stalls[issue].triagedSignatures = [...triaged, signature];
+                save();
+              }
+              decide(triage.next);
+              break;
+            }
+          }
+        }
+      }
       if (level === 'l1' || level === 'l2') stage(level, stall);
       decide(level);
       break;
     }
     // Each level answers once; whatever does not clear by itself goes up now.
     case 'route': {
-      const stall = current();
       const answer = existsSync(ANSWER) ? read(ANSWER).trim() : '';
       const { route, reason } = parseRoute(answer, ['RETRY', 'FIX', 'HUMAN']);
-      stall.briefs.push({ level: LEVEL, route, reason, brief: answer || 'No answer: the investigation itself failed.' });
+      const entry = { level: LEVEL, route, reason, brief: answer || 'No answer: the investigation itself failed.' };
+      const triage = json(triageFile);
+      if (triage?.issue === issue) {
+        if (triage.next === LEVEL) {
+          triage.briefs.push(entry);
+          triage.next = route === 'RETRY' ? 'none' : route === 'HUMAN' || (LEVEL === 'l2' && route === 'FIX') ? 'recover' :
+            LEVEL === 'l1' ? 'l2' : 'none';
+          if (triage.next === 'l2') stageWritten('l2', triage, json(join(run, 'issue.json')));
+          write(triageFile, triage);
+        }
+        emit({ next: triage.next });
+        break;
+      }
+      const stall = current();
+      stall.briefs.push(entry);
       save();
       if (LEVEL === 'l1') stage('l2', stall);
       emit({ next: route === 'RETRY' ? 'none' : route === 'HUMAN' || LEVEL === 'l2' ? 'l3' : 'l2' });
@@ -129,14 +173,6 @@ export function stall([step]) {
       save();
       break;
     }
-    // A completed run ends the lane's streak and its own issue's.
-    case 'clear':
-      if (stalls.lane || stalls[issue]) {
-        delete stalls.lane;
-        delete stalls[issue];
-        save();
-      }
-      break;
     default: requireThat(false, 'stall failed|route|l3|clear', EXIT.usage);
   }
 
@@ -145,6 +181,15 @@ export function stall([step]) {
 
   function describeFailures(stall) {
     return `Failure signatures (steps and exit codes):\n${signaturesOf(stall).map(signature => `- ${signature}`).join('\n')}`;
+  }
+
+  function stageWritten(level, triage, snapshot) {
+    write(join(work, level, 'role.md'), role('stall'));
+    write(join(work, level, 'case.md'), `# Written implementation block: ${name} #${issue}\n\n` +
+      `${snapshot.title}\n\n${snapshot.body}\n\n` +
+      `## Implementer's reason (${triage.kind})\n\n${triage.summary}\n\n` +
+      `Run: ${RUN_ID} (\`dagu --context ${daguContext()} status ${name} --run-id ${RUN_ID}\`).\n\n` +
+      `## Earlier levels\n\n${triage.briefs.map(b => `### ${b.level}: ${b.route}\n${b.brief}`).join('\n\n') || 'None.'}\n`);
   }
 
   function stage(level, stall) {

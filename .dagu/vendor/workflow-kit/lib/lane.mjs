@@ -34,7 +34,7 @@ export const writeJson = (path, value) => atomicWrite(path, `${JSON.stringify(va
 const defaults = {
   BASE: 'main', MAX_ATTEMPTS: '3', MAX_BASE_MOVES: '5', SANDBOX_MODE: 'none', CI_REGISTRATION_TIMEOUT: '600', CI_WAIT_TIMEOUT: '1800',
   EXTRA_REQUIRED_CHECKS: '', REQUIRED_STATUS_CONTEXTS: '', REQUIRED_WORKFLOWS: '',
-  ACCEPT_SKIPPED_NON_REQUIRED: 'false', EXPERIMENT_INLINE: 'false', CI_BEFORE_QA: 'false',
+  ACCEPT_SKIPPED_NON_REQUIRED: 'false', RECONCILE_XCODE_CLOUD_SIMULATOR: 'false', EXPERIMENT_INLINE: 'false', CI_BEFORE_QA: 'false',
   CHECKOUT_MODE: 'standalone', IMPL_MODEL: '', QA_MODEL: '', KIT_VERSION: '', EXPERIMENT_REPAIR: 'false', EXPERIMENT_LIVE_HOST: 'false',
   EXPERIMENT_PROTOCOL: 'legacy', ACCEPTANCE_PLANNING: 'off', DELIVER_INTEGRATED: 'false', GATE_REUSE: 'false',
 };
@@ -87,14 +87,31 @@ export function loadLane(file, overrides = {}) {
     base: raw.BASE, sandbox: raw.SANDBOX_MODE, checkout: raw.CHECKOUT_MODE, max, maxBaseMoves,
     registrationMs, waitMs, extra: [...new Set([...list('EXTRA_REQUIRED_CHECKS'), ...list('REQUIRED_STATUS_CONTEXTS')])],
     statusContexts: list('REQUIRED_STATUS_CONTEXTS'), workflows: list('REQUIRED_WORKFLOWS'),
+    reconcileXcodeCloud: bool('RECONCILE_XCODE_CLOUD_SIMULATOR'),
     acceptSkipped: bool('ACCEPT_SKIPPED_NON_REQUIRED'), branchCI: bool('CI_BEFORE_QA'), inline: bool('EXPERIMENT_INLINE'), repair: bool('EXPERIMENT_REPAIR'),
     experimentLiveHost: bool('EXPERIMENT_LIVE_HOST'), experimentProtocol: raw.EXPERIMENT_PROTOCOL,
     acceptancePlanning: raw.ACCEPTANCE_PLANNING === 'hold-v1', deliverIntegrated: bool('DELIVER_INTEGRATED'), gateReuse: bool('GATE_REUSE'),
     reportLimit: reportLimit(raw.EXPERIMENT_REPORT_MAX_BYTES) };
 }
 
-export function context(args, mode) {
+// The old DAG's single-name sweep must not see shared root runs. Keep the
+// lane-wide incident ledger, cooldown and reservation lock in the same state.
+export const sharedDeliveryDag = dag => dag === 'delivery' || dag === 'delivery-next';
+export const deliveryRunDir = (state, dag, id) => join(state,
+  sharedDeliveryDag(dag) ? 'delivery-runs' : dag === 'experiment' ? 'shared-runs' : 'runs', id);
+
+// Keep one lease path per issue. A colon makes shared owners distinct from
+// legacy run IDs and invisible to the legacy DAG's reservation history sweep.
+const sharedOwnerPrefix = 'delivery:';
+const experimentOwnerPrefix = 'experiment:';
+export const reservationOwner = (dag, runId) => sharedDeliveryDag(dag) ? `${sharedOwnerPrefix}${runId}` :
+  dag === 'experiment' ? `${experimentOwnerPrefix}${runId}` : runId;
+export const validReservationOwner = owner => identifier.test(owner) ||
+  [sharedOwnerPrefix, experimentOwnerPrefix].some(prefix => owner.startsWith(prefix) && identifier.test(owner.slice(prefix.length)));
+
+export function context(args, mode, registeredFile) {
   const { values, positionals } = options(args, {
+    ...(registeredFile ? { 'registered-lane': { type: 'string' } } : {}),
     lane: { type: 'string' }, 'run-id': { type: 'string' }, issue: { type: 'string' }, dag: { type: 'string' },
     'attempt-id': { type: 'string' }, artifact: { type: 'string' }, 'base-commit': { type: 'string' },
     'impl-exit-code': { type: 'string' },
@@ -102,10 +119,13 @@ export function context(args, mode) {
     'max-attempts': { type: 'string' }, 'inline-experiment': { type: 'string' },
   }, true);
   const [step] = positionals;
-  requireThat(step && positionals.length === 1, `${mode} STEP [--lane FILE] [--run-id ID] [--issue NUM]`);
+  requireThat(step && positionals.length === 1, `${mode} STEP [--lane FILE${registeredFile ? ' | --registered-lane NAME' : ''}] [--run-id ID] [--issue NUM]`);
   const overrides = Object.fromEntries(Object.entries({ LANE_PATH: values['lane-path'],
     MAX_ATTEMPTS: values['max-attempts'], EXPERIMENT_INLINE: values['inline-experiment'] }).filter(([, value]) => value !== undefined));
-  const config = loadLane(values.lane ?? process.env.LANE_ENV ?? '.dagu/lane.env', overrides);
+  const name = values['registered-lane'];
+  requireThat(name === undefined || (text(name) && !values.lane), 'Use either --registered-lane NAME or --lane FILE');
+  const file = name === undefined ? values.lane ?? process.env.LANE_ENV ?? '.dagu/lane.env' : registeredFile(name);
+  const config = loadLane(file, overrides);
   const experiment = mode === 'experiment';
   const runId = values['run-id'] ?? process.env.RUN_ID;
   const issue = values.issue ?? (step === 'select' ? process.env.REQUESTED_ISSUE : process.env.ISSUE_NUM);
@@ -113,9 +133,10 @@ export function context(args, mode) {
   requireThat((step === 'select' || text(runId)) && (!runId || identifier.test(runId)) && identifier.test(dag), 'Invalid run ID or DAG name');
   requireThat(!issue || (positive.test(issue) && Number.isSafeInteger(Number(issue))), 'Invalid issue number');
   const state = experiment ? config.experimentState : config.state;
-  const runState = join(state, 'runs', runId ?? '_');
+  const shared = experiment ? (dag === 'experiment' ? dag : '') : dag;
+  const runState = deliveryRunDir(state, shared, runId ?? '_');
   return { step, values, config, experiment, runId, issue: issue || undefined, dag, state, runState,
-    sessions: join(state, 'pi', runId ?? '_'), reservation: join(runState, 'reservation.json') };
+    sessions: join(state, sharedDeliveryDag(shared) ? 'delivery-pi' : shared === 'experiment' ? 'shared-pi' : 'pi', runId ?? '_'), reservation: join(runState, 'reservation.json') };
 }
 
 export function rolePrompt(c, role, purpose, baseAgents) {

@@ -9,12 +9,13 @@ import { parseEnv } from 'node:util';
 import { probeStage, repeatedBuildkiteStage } from './attempt.mjs';
 import { recordCooldown } from './cooldown.mjs';
 import { git, gitEnv, gitRun } from './delivery.mjs';
-import { command, emit, json, notify, parseRoute, read, role, write } from './escalation.mjs';
+import { clearStall, command, emit, json, notify, parseRoute, read, role, write } from './escalation.mjs';
 import { EXIT, requireThat } from './runtime.mjs';
+import { deliveryRunDir } from './lane.mjs';
 
 /** @param {string[]} args Dagu passes everything but the step in the environment. */
-export function recover([step]) {
-  const { DAGU_DIR, RUN_ID, LEVEL, SESSIONS, WORKTREE, MAX_ATTEMPTS, ANSWER, ENGINE } = process.env;
+export function recover([step, option]) {
+  const { DAGU_DIR, RUN_ID, LEVEL, SESSIONS, WORKTREE, MAX_ATTEMPTS, ANSWER, ENGINE, DELIVERY_DAG } = process.env;
   const experiment = ENGINE === 'experiment';
   const run = dirname(DAGU_DIR);
   const state = dirname(dirname(run));
@@ -41,6 +42,7 @@ export function recover([step]) {
   if (replay) requireThat(issue.url?.toLowerCase() === `https://github.com/${lane.GH_REPO.toLowerCase()}/issues/${number}`,
     'Invalid recovery issue snapshot');
 
+  const identity = DELIVERY_DAG ? `Lane: ${lane.LANE_NAME} · DAG: ${DELIVERY_DAG} · Run: ${RUN_ID}\n\n` : '';
   const brief = (last, rejection = '') => `${last.level.toUpperCase()} diagnosis\n${last.brief}\n\nLatest rejection\n${rejection}`;
   const historyBrief = h => h.proofFailure ? `${h.brief}\n\nProof failed: ${h.proofFailure}` : h.brief;
 
@@ -112,7 +114,7 @@ export function recover([step]) {
         proofInputs = `## Proof checkout\n\nIssue worktree: \`${WORKTREE}\` (including dirty and untracked files).\n` +
           `Whole candidate: the files from \`${ref}\` at pinned commit \`${base}\`.\n\n`;
       }
-      write(join(dir, 'case.md'), `# ${lane.GH_REPO}#${number}\n\n${issue.title}\n\n${issue.body}\n\n` +
+      write(join(dir, 'case.md'), `# ${lane.GH_REPO}#${number}\n\n${identity}${issue.title}\n\n${issue.body}\n\n` +
         `## Last result\n\n${ledger.result.outcome} at ${ledger.result.stage} after ${ledger.count} attempts\n\n${ledger.diagnostics ?? ledger.summary}\n\n` +
         proofInputs +
         `## Earlier interventions\n\n${incident.history.map(h => `### ${h.level}: ${h.route}\n${historyBrief(h)}`).join('\n\n') || 'None.'}\n`);
@@ -167,9 +169,9 @@ export function recover([step]) {
       }
       else if (pastL1) next = 'l2';
       else if (last?.route === 'WAIT') next = 'wait';
-      else if (last?.route === 'HUMAN') next = 'l3';
+      else if (last?.route === 'HUMAN' && !(DELIVERY_DAG && LEVEL === 'l1')) next = 'l3';
       else next = LEVEL === 'l1' ? 'l2' : 'l3';
-      emit({ next, commit });
+      emit({ next, commit, ...(step === 'settle' && { already_delivered: Boolean(ledger.result.verified_at) }) });
       break;
     }
     // GitHub holds the wait: the selector passes over the issue until it closes.
@@ -180,28 +182,45 @@ export function recover([step]) {
       break;
     }
     case 'l3': {
-      const reset = () => write(incidentFile, { digest, count: 0, history: [], diagnostics: incident.history.map(historyBrief).join('\n\n') });
+      const writtenBlock = option === '--written-block';
+      const settleHold = () => {
+        // The failure reporter has no delivery clear_stall step.
+        if (writtenBlock) clearStall(state, String(number), RUN_ID);
+        if (incident.l3 || incident.noticed) {
+          write(incidentFile, { digest, count: 0, history: [], diagnostics: incident.history.map(historyBrief).join('\n\n') });
+        }
+      };
       const receipt = json(receiptFile);
       if (receipt?.runId === RUN_ID || (incident.l3 && receipt?.noticeRun === incident.l3.runId)) {
-        if (incident.l3 || incident.noticed) reset();
+        settleHold();
         break;
+      }
+      let writtenReason = !experiment && ledger?.result?.stage === 'harness_blocked' ? ledger.summary : undefined;
+      if (writtenBlock && !incident.l3) {
+        const triage = json(join(run, 'written-block-triage.json'));
+        requireThat(!replay && !experiment && String(number) === triage?.issue && triage.next === 'recover',
+          'Missing L3 decision for the written implementation block');
+        incident.history.push(...triage.briefs.map(entry => ({ ...entry, run: RUN_ID })));
+        incident.count = ledger?.count ?? incident.count;
+        writtenReason = triage.summary;
       }
       const last = incident.history.at(-1);
       if (replay) requireThat(incident.l3?.runId === RUN_ID || last?.run === RUN_ID, 'No pending L3 for this run');
       // Retain the identity and exact text across a lost reply or another run.
       if (!incident.l3) {
         const budget = experiment ? 'Experiment did not produce a publishable verdict.' : `Implementation attempts: ${incident.count}.`;
-        incident.l3 = { runId: RUN_ID, title: `Bloqueado: ${lane.LANE_NAME} #${number} — ${issue.title}`,
-          message: `${lane.GH_REPO}#${number} needs Pones: ${last?.route === 'HUMAN' ? last.reason : 'L1 and L2 did not resolve it.'}\n\n` +
+        incident.l3 = { runId: RUN_ID, dag: DELIVERY_DAG, title: `Bloqueado: ${lane.LANE_NAME} #${number} — ${issue.title}`,
+          message: `${identity}${lane.GH_REPO}#${number} needs Pones: ${last?.route === 'HUMAN' ? last.reason : 'L1 and L2 did not resolve it.'}\n\n` +
             `${budget} Remove the \`blocked\` label to retry.\n\n` +
+            (writtenReason ? `## Written block\n\n${writtenReason}\n\n` : '') +
             `${incident.history.map(h => `## ${h.level.toUpperCase()}: ${h.route}\n\n${historyBrief(h)}`).join('\n\n')}\n\nRun artifacts: ${run}\n` };
         save();
       }
       // Confirm the notice before the label: a labeled issue is never selected again.
       if (!incident.noticed) {
-        const { runId, title, message } = incident.l3;
-        notify({ lane: laneFile, project: lane.REPO_ROOT, title, message, runId, issue: number,
-          thread: join(state, `t3-thread-issue-${number}`), receipt: join(state, 'runs', runId, 'l3-notice.json') });
+        const { runId, dag, title, message } = incident.l3;
+        notify({ lane: laneFile, project: lane.REPO_ROOT, title, message, runId, dag, issue: number,
+          thread: join(state, `t3-thread-issue-${number}`), receipt: join(deliveryRunDir(state, dag, runId), 'l3-notice.json') });
         incident.noticed = true;
         save();
       }
@@ -216,7 +235,7 @@ export function recover([step]) {
       }
       // dispatch's census of blocked issues reads this receipt.
       write(receiptFile, { runId: RUN_ID, noticeRun: incident.l3.runId });
-      reset();
+      settleHold();
       break;
     }
     default: requireThat(false, 'recover resume|record|stage|route|finish|settle|experiment-start|experiment-stage|experiment-route|wait|l3', EXIT.usage);

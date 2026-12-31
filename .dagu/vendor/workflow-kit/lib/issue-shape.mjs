@@ -52,7 +52,7 @@ export const expectedOutcome = check => /^\S.*\sExpected:\s+(\S[\s\S]*)$/.exec(c
 export function postLandHostSetup(body) {
   const { sections } = parseSections(body);
   const content = (sections.get(postLandHostSetupKey) ?? []).map(({ line }) => line).join('\n').trim();
-  return /^(?:none|_no response_)$/i.test(content) ? '' : content;
+  return /^(?:none\.?|_no response_)$/i.test(content) ? '' : content;
 }
 
 export function issueShapeErrors(body) {

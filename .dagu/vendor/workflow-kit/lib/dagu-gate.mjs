@@ -9,6 +9,7 @@ import { gitRun } from './delivery.mjs';
 import { publicationRelease } from './kit-admission.mjs';
 import { oid } from './lane.mjs';
 import { auditLaneNotices } from './notice-audit.mjs';
+import { experimentChild } from './operational-dags.mjs';
 import { auditRetention } from './retention.mjs';
 import { directory, EXIT, KitError, lstat, options, pin, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
 import { kitSourceCloneUrl, kitSourceRepo } from './source-repository.mjs';
@@ -67,26 +68,60 @@ const isSharedDaguInfra = path =>
 const isDagSpecPath = path => /^\.dagu\/[^/]+\.(?:test\.)?ya?ml$/.test(path);
 const isDaguDocPath = path => path.startsWith('.dagu/') && path.endsWith('.md');
 
+// Shared roots live in the factory, not alongside lane hooks. Dagu derives
+// the entrypoint name from the filename, so also identify renamed copies by
+// distinctive steps or, for single-step adapters, their actual dispatch.
+const sharedRoots = new Map(Object.entries({
+  dispatch: ['refresh_clones', 'rca_reconcile'], delivery: ['resolve_lane', 'reserve', 'route_settle'],
+  job: ['resolve_lane_job', 'execute'],
+  'delivery-next': [], escalation: ['select_work', 'route_work', 'collect_notices'],
+  'dag-rca': ['collect', 'analyze', 'publish_retained'], 'dag-ladder': [],
+  'issue-hygiene': ['collect', 'plan', 'apply'], 'lane-release': ['activate_or_recover', 'checkout'],
+  'prepare-kit': [], 't3-notice': ['send', 'publish_receipt'], 't3-notice-collect': [],
+}));
+const adapterRoots = new Map([
+  ['dag-ladder', /\/src\/escalation\.mjs["']?\s+legacy\b/],
+  ['prepare-kit', /\/src\/prepare-kit\.mjs\b/],
+  ['t3-notice-collect', /\bdag:\s*escalation\s+params:\s+KIND:\s*collect\b/],
+]);
+const migrationExceptions = new Set(['lane-triage', 'dag-rca-canary', 'selven', 'selven-experiment', 'antojea',
+  'dotfiles-experiment', 'backscroll-experiment', 'homeserver-host-update', 'homeserver-mobile-runner-watch',
+  'homeserver-thinpool-watch', 'homeserver-guest-os-watch', 'homeserver-dns-watch', 'homeserver-reconciliation-watch']);
+
+function sharedDagCopy(path, yaml, lane) {
+  const filename = path.slice('.dagu/'.length).replace(/\.ya?ml$/, '');
+  const root = yaml.replace(/^\uFEFF/, '').split(/^---[\t ]*(?:#.*)?\r?$/m)
+    .find(doc => doc.split(/\r?\n/).some(line => !/^[\t ]*(?:#.*)?$/.test(line))) ?? '';
+  const name = /^name:\s*["']?([\w-]+)["']?\s*(?:#.*)?$/m.exec(root)?.[1];
+  if (migrationExceptions.has(filename) && (!name || name === filename)) return;
+  for (const identity of [filename, name]) if (sharedRoots.has(identity)) return identity;
+  const ids = new Set([...root.matchAll(/^[\t ]*-\s+id:\s*["']?([\w-]+)["']?[\t ]*(?:#.*)?$/gm)].map(match => match[1]));
+  for (const [shared, markers] of sharedRoots) {
+    if (markers.length && markers.every(id => ids.has(id))) return shared;
+  }
+  for (const [shared, signature] of adapterRoots) if (signature.test(root)) return shared;
+  // A lane-prefixed sub-DAG can provide the lane's hooks for a shared
+  // root. Its prefix alone neither makes it a copy nor exempts its graph.
+  if (lane && filename.startsWith(`${lane}-`) && (!name || name === filename)) return;
+  return [...sharedRoots.keys()].find(shared => [filename, name].some(identity => identity?.endsWith(`-${shared}`)));
+}
+
 function checkExit(program, status, error = undefined, signal = undefined) {
   if (error || signal) throw new KitError(EXIT.unavailable,
     `Could not run ${program} (${error?.message ?? signal})`, { cause: error });
-  if (status !== 0) throw new KitError(EXIT.reject, `${program} failed (${status})`);
+  if (status !== 0) throw new KitError(status === EXIT.unavailable ? EXIT.unavailable : EXIT.reject, `${program} failed (${status})`);
 }
 
-async function isolatedTest(root, env, scratch, { program, args }) {
-  const home = join(scratch, 'home');
-  const temp = join(scratch, 'tmp');
-  const dagu = join(scratch, 'dagu');
-  const state = { HOME: home, DAGU_HOME: dagu, TMPDIR: temp, TMP: temp, TEMP: temp,
-    XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache'),
-    XDG_DATA_HOME: join(home, '.local/share'), XDG_STATE_HOME: join(home, '.local/state'), XDG_RUNTIME_DIR: temp };
-  for (const dir of new Set(Object.values(state))) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const childEnv = { ...env, ...state };
+function isolatedTest(root, env, scratch, test) {
+  return withTemporaryDaguHome(childEnv => runIsolatedTest(root, childEnv, scratch, test), env);
+}
+
+async function runIsolatedTest(root, env, scratch, { program, args }) {
   const stdout = openSync(join(scratch, 'stdout'), 'w');
   try {
     const stderr = openSync(join(scratch, 'stderr'), 'w');
     try {
-      const child = spawn(program, args, { cwd: root, env: childEnv, stdio: ['ignore', stdout, stderr] });
+      const child = spawn(program, args, { cwd: root, env, stdio: ['ignore', stdout, stderr] });
       let error;
       child.on('error', cause => { error = cause; });
       const [status, signal] = await new Promise(resolve => child.once('close', (...result) => resolve(result)));
@@ -207,11 +242,16 @@ async function checkCandidate(root, expected, env, staged, base, jobs, allTests 
 
   const scripts = walk('.dagu', new Set(['state', 'worktrees']));
   const allDags = scripts.filter(path => /^\.dagu\/[^/]+\.ya?ml$/.test(path) && !/\.test\.ya?ml$/.test(path));
-  // Check every DAG, changed or not: a new one must never remove its history.
-  const retention = allDags.flatMap(path =>
-    auditRetention(readFileSync(file(path), 'utf8')).map(({ line, reason }) => `${path}:${line}: ${reason}`));
+  // The vendored gate runs in consumers without the factory checkout.
+  const laneName = parseEnv(laneEnv).LANE_NAME;
+  const retention = allDags.flatMap(path => {
+    const yaml = readFileSync(file(path), 'utf8');
+    const shared = sharedDagCopy(path, yaml, laneName);
+    if (shared) fail(`${path}: use the shared ${shared} DAG instead of copying it into the lane`);
+    return auditRetention(yaml).map(({ line, reason }) => `${path}:${line}: ${reason}`);
+  });
   if (retention.length) fail(retention.join('\n'));
-  for (const path of allDags.filter(path => /-experiment\.ya?ml$/.test(path))) {
+  for (const path of allDags.filter(path => /-experiment\.ya?ml$/.test(path) && !experimentChild(file(path)))) {
     const [dag, ...children] = readFileSync(file(path), 'utf8').split(/^---[\t ]*\r?$/m);
     const steps = new Map(dag.split(/^  - id: /m).slice(1).map(block => {
       const newline = block.indexOf('\n');

@@ -2,7 +2,7 @@
 // stall.mjs (an infrastructure failure that keeps repeating).
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT, KitError } from './runtime.mjs';
 
@@ -18,6 +18,22 @@ export const write = (path, value) => {
 };
 export const emit = value => console.log(JSON.stringify(value));
 
+// A completed run ends the lane's streak and its own issue's.
+export function clearStall(state, issue, runId = undefined) {
+  const file = join(state, 'stalls.json');
+  const stalls = json(file) ?? {};
+  let changed = false;
+  for (const scope of ['lane', issue]) {
+    const streak = stalls[scope];
+    // A replay of an L3 receipt must not clear a newer run's streak.
+    if (streak && (runId === undefined || streak.runs.at(-1) === runId)) {
+      delete stalls[scope];
+      changed = true;
+    }
+  }
+  if (changed) write(file, stalls);
+}
+
 // The caller's Dagu step retries exit 75.
 export function command(tool, args, input = undefined) {
   const result = spawnSync(tool, args, { input, encoding: 'utf8', maxBuffer: 1 << 26 });
@@ -32,9 +48,10 @@ export function parseRoute(answer, verbs) {
 }
 
 /** Start or reuse the issue's T3 thread. This is the only way to reach Pones. */
-export function notify({ lane, project, title, thread, runId, issue = undefined, trackOpen = false, signature = undefined, receipt = undefined, message }) {
+export function notify({ lane, project, title, thread, runId, dag = undefined, issue = undefined, trackOpen = false, signature = undefined, receipt = undefined, message }) {
   return command(process.execPath, [cli, 'notify', '--project', project, '--lane', lane, '--title', title,
     '--state-file', thread, '--run-id', runId,
+    ...(dag ? ['--dag', dag] : []),
     ...(receipt ? ['--required', '--receipt-file', receipt] : trackOpen ? ['--track-open-thread'] : ['--untracked-start-file', `${thread}.untracked`]),
     ...(signature ? ['--signature', signature] : []),
     ...(issue ? ['--issue', String(issue)] : [])], message).trim();

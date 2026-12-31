@@ -18,19 +18,27 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 /** Read the exact payload used by sync, in canonical path order. */
 export function payload(root, sha) {
-  const tree = git(root, ['ls-tree', '-rz', sha, '--', ...payloadPaths]);
-  const files = tree.split('\0').filter(Boolean).map(entry => {
-    const match = /^100(644|755) blob ([a-f0-9]{40})\t(.+)$/.exec(entry);
-    requireThat(match && match[3].startsWith(prefix), 'Distribution must contain only regular Git blobs');
-    const path = match[3].slice(prefix.length);
+  const files = committedFiles(root, sha, payloadPaths).map(file => {
+    requireThat(file.path.startsWith(prefix), 'Invalid distribution path');
+    const path = file.path.slice(prefix.length);
     requireThat(/^(?:cli\.mjs|(?:bin|lib)\/[\w.-]+(?:\/[\w.-]+)*)$/.test(path) &&
       path.split('/').every(part => part !== '.' && part !== '..'), 'Invalid distribution path');
-    const bytes = checkedBytes('git', gitArgs(root, ['cat-file', 'blob', match[2]]), EXIT.unavailable, { env: gitEnv });
-    return { path, mode: parseInt(match[1], 8), bytes, blob: match[2] };
+    return { ...file, path };
   });
   requireThat(['cli.mjs', 'bin/pi', 'lib/runtime.mjs'].every(path => files.some(file => file.path === path)),
     'Committed workflow-kit distribution is incomplete');
-  return files.sort(byPath);
+  return files;
+}
+
+export function committedFiles(root, sha, paths) {
+  const tree = git(root, ['ls-tree', '-rz', sha, '--', ...paths]);
+  return tree.split('\0').filter(Boolean).map(entry => {
+    const match = /^100(644|755) blob ([a-f0-9]{40})\t(.+)$/.exec(entry);
+    requireThat(match, 'Distribution must contain only regular Git blobs');
+    const path = match[3];
+    const bytes = checkedBytes('git', gitArgs(root, ['cat-file', 'blob', match[2]]), EXIT.unavailable, { env: gitEnv });
+    return { path, mode: parseInt(match[1], 8), bytes, blob: match[2] };
+  }).sort(byPath);
 }
 
 const byPath = (a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0;

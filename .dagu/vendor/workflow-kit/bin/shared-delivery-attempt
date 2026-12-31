@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Bridge the attempt CLI's candidate exit codes to Dagu's data outcomes.
+# The kit owns the ledger, hooks, worktree and authoritative attempt evidence.
+set -euo pipefail
+kit="$DAGU_DIR/workflow-kit-source/cli.mjs"
+step=$1
+case "$step" in
+  begin) rm -f -- "${DAGU_DIR%/*}/provider-unavailable" ;;
+  experiment|experiment-retry)
+    # The a4s author brief uses these launchers from the frozen lane.
+    if [[ -x $DAGU_DIR/headless-probe.sh ]]; then export A4S_HEADLESS_PROBE="$DAGU_DIR/headless-probe.sh"; fi
+    if [[ -x $DAGU_DIR/desktop-probe.sh ]]; then export A4S_DESKTOP_PROBE="$DAGU_DIR/desktop-probe.sh"; fi
+    # Offline probes may exercise Pi's grep without Pi's tools on PATH.
+    if [[ -n ${HOME:-} ]] && ! command -v rg >/dev/null; then
+      cached_rg="$HOME/.pi/agent/bin/rg"
+      if [[ -f $cached_rg && -x $cached_rg ]]; then
+        probe_bin=$(mktemp -d "${TMPDIR:-/tmp}/a4s-probe-bin.XXXXXX")
+        trap 'rm -rf -- "$probe_bin"' EXIT
+        ln -s -- "$cached_rg" "$probe_bin/rg"
+        export PATH="$PATH:$probe_bin"
+      fi
+    fi
+    ;;
+  provider-failure)
+    case " $HARNESS_EXITS " in
+      *':69 '*) : >"${DAGU_DIR%/*}/provider-unavailable" ;;
+    esac
+    exit 0 ;;
+esac
+rc=0
+node "$kit" attempt "$@" --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR" \
+  --dag "$DELIVERY_DAG" --run-id "$RUN_ID" --attempt-id "$ATTEMPT_ID" --max-attempts "$MAX_ATTEMPTS" || rc=$?
+
+if [[ $rc == 69 ]]; then : >"${DAGU_DIR%/*}/attempt-unavailable"; fi
+
+if [[ -n ${ROOT_ARTIFACTS:-} ]]; then
+  logs=()
+  case "$step" in
+    begin) logs=(gate.log diff.md qa.log ci.log) ;;
+    inspect) logs=(gate.log diff.md) ;;
+    install|gate) logs=(gate.log) ;;
+    experiment|experiment-retry) logs=(experiment.log) ;;
+    verify-qa|verify-qa-correction) logs=(qa.log) ;;
+    branch-ci|deliver|deliver-integrated) logs=(ci.log) ;;
+  esac
+  dir="${DAGU_DIR%/*}/attempts/$ATTEMPT_ID"
+  mkdir -p -- "$ROOT_ARTIFACTS"
+  for log in "${logs[@]}"; do
+    if [[ -f $dir/$log ]]; then cp --remove-destination -- "$dir/$log" "$ROOT_ARTIFACTS/$log"; fi
+  done
+fi
+if [[ $rc == 0 && $step == finish ]]; then node "$kit" recover record; fi
+case "$rc" in
+  10|11) exit 0 ;;
+  *) exit "$rc" ;;
+esac

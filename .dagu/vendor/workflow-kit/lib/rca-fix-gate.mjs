@@ -4,7 +4,7 @@ import { candidateGate, gateDiff } from './attempt.mjs';
 import { git, hook } from './delivery.mjs';
 import { freeze } from './freeze.mjs';
 import { loadLane, readFile, writeJson } from './lane.mjs';
-import { EXIT, lstat, requireThat, run } from './runtime.mjs';
+import { EXIT, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
 
 const file = path => lstat(path)?.isFile();
 const legacyGate = (root, checkout) => root && checkout && ['scripts/gate.sh', '.dagu/gate.sh']
@@ -59,9 +59,11 @@ export function runFixGate(gate, c, work, fix, head, branch) {
   const env = { ...process.env, ...omitVerdict };
   try {
     if (gate.script) {
-      const result = run('bash', [join(path, gate.script)], { cwd: path, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      const result = withTemporaryDaguHome(checkEnv =>
+        run('bash', [join(path, gate.script)], { cwd: path, env: checkEnv, stdio: ['ignore', 'pipe', 'pipe'] }), env,
+      { preserveToolEnv: true });
       append('gate.log', Buffer.concat([result.stdout, result.stderr]));
-      requireThat(result.status === 0, `Repository gate failed (${result.status}); see gate.log`, EXIT.reject);
+      requireThat(result.status === 0, `Repository gate failed (${result.status}); see gate.log`, result.status === EXIT.unavailable ? EXIT.unavailable : EXIT.reject);
     } else {
       const frozen = join(work, 'gate-dagu');
       freeze(['--repo', gate.lane.root, '--output', frozen]);

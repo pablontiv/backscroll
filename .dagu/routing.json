@@ -1,8 +1,8 @@
 {
   "providers": {
-    "claudeAgent": { "instances": ["claudeAgent"], "pi": "anthropic", "aliases": ["claude", "claude-ops"] },
-    "antigravity": { "instances": ["antigravity"], "aliases": ["google-ai-ultra", "antigravity-ops"] },
-    "codex": { "instances": ["codex"], "pi": "openai-codex", "aliases": ["openai", "codex-ops"] }
+    "claudeAgent": { "instances": ["claudeAgent"], "pi": "anthropic", "aliases": ["claude"] },
+    "antigravity": { "instances": ["antigravity"], "aliases": ["google-ai-ultra"] },
+    "codex": { "instances": ["codex"], "pi": "openai-codex", "aliases": ["openai"] }
   },
   "unifiedT3Instances": {
     "claudeAgent": "claudeAgent",

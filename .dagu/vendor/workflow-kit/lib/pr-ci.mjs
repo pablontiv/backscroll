@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
-import { stripVTControlCharacters } from 'node:util';
+import { isDeepStrictEqual as equal, stripVTControlCharacters } from 'node:util';
+import { simulatorProof, staleSimulatorChecks } from './xcode-cloud-ci.mjs';
 import { EXIT, KitError, positive, requireThat, text } from './runtime.mjs';
 import { context, emit, json, oid, readJson, writeJson } from './lane.mjs';
 import { gitEnv, withRun } from './delivery.mjs';
@@ -133,7 +134,9 @@ function buildkiteJson(endpoint, token, command, method = 'GET') {
 }
 
 function fetchBuildkite(link, candidate, token, command) {
-  const { data: build, reason } = buildkiteJson(link.endpoint, token, command);
+  // By default Buildkite omits retried jobs, and with them the
+  // retried_in_job_id receipt. Readers must use currentBuildkiteJob to skip them.
+  const { data: build, reason } = buildkiteJson(`${link.endpoint}?include_retried_jobs=true`, token, command);
   if (reason) return { reason };
   if (String(build?.number) !== link.number || !oid.test(build?.commit) || !Array.isArray(build?.jobs) ||
       !build.jobs.every(job => typeof job?.state === 'string')) return { reason: 'malformed Buildkite build response' };
@@ -365,8 +368,8 @@ function prSession(c, candidate, base, log, io, clock) {
   let pr = saved.pr;
   valid(!pr || positive.test(pr), 'Invalid persisted PR number');
   const prFields = 'state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeCommit';
-  const view = (checks = false) => checks
-    ? ghJson(prArgs('view', String(pr), '--json', `${prFields},mergeStateStatus,statusCheckRollup`))
+  const view = (checks = false, exception = false) => checks
+    ? ghJson(prArgs('view', String(pr), '--json', `${prFields},mergeStateStatus,statusCheckRollup${exception ? ',number,mergeable,reviewDecision,autoMergeRequest' : ''}`))
     : ghJson(prArgs('view', String(pr), '--json', prFields));
   function identity(snapshot, head) {
     valid(snapshot?.isCrossRepository === false && snapshot.baseRefName === config.base && snapshot.headRefName === branch &&
@@ -514,11 +517,11 @@ export function waitForBranchCI(c, candidate, base, log, io = realIO) {
   return runCI(c, candidate, base, log, io, true);
 }
 
-export function land(c, candidate, base, log, io = realIO) {
-  return runCI(c, candidate, base, log, io, false);
+export function land(c, candidate, base, log, io = realIO, evidence = undefined, approvedAttempt = undefined) {
+  return runCI(c, candidate, base, log, io, false, evidence, approvedAttempt);
 }
 
-function runCI(c, candidate, base, log, io, branchOnly) {
+function runCI(c, candidate, base, log, io, branchOnly, evidence, approvedAttempt = undefined) {
   const config = c.config;
   const branchBudget = join(c.runState, 'branch-ci-budget.json');
   const budgetFile = branchOnly ? branchBudget : join(c.runState, 'pr-ci-budget.json');
@@ -547,45 +550,128 @@ function runCI(c, candidate, base, log, io, branchOnly) {
     if (commit) return commit;
   }
   const endpoints = `repos/${config.repo}`;
-  const classicResponse = gh(['api', `${endpoints}/branches/${encodeURIComponent(config.base)}/protection/required_status_checks`], { allowFailure: true });
-  const noClassic = classicResponse.status !== 0 && /\(HTTP 404\)/.test(classicResponse.stderr);
-  valid(classicResponse.status === 0 || noClassic, 'Could not read classic branch protection');
-  const pages = ghJson(['api', '--paginate', '--slurp', `${endpoints}/rules/branches/${encodeURIComponent(config.base)}?per_page=100`]);
-  valid(Array.isArray(pages) && pages.length > 0 && pages.every(Array.isArray), 'Invalid branch rules response');
-  const rules = pages.flat();
-  requireThat(!rules.some(rule => rule?.type === 'merge_queue'), 'Default delivery requires direct merge, not a merge queue', EXIT.unavailable);
-  const policy = requiredChecks(noClassic ? null : json(classicResponse.stdout), rules, config.extra);
+  const branchEndpoint = `${endpoints}/branches/${encodeURIComponent(config.base)}`;
+  function readPolicy() {
+    const classicResponse = gh(['api', `${branchEndpoint}/protection/required_status_checks`], { allowFailure: true });
+    const noClassic = classicResponse.status !== 0 && /\(HTTP 404\)/.test(classicResponse.stderr);
+    valid(classicResponse.status === 0 || noClassic, 'Could not read classic branch protection');
+    const pages = ghJson(['api', '--paginate', '--slurp', `${endpoints}/rules/branches/${encodeURIComponent(config.base)}?per_page=100`]);
+    valid(Array.isArray(pages) && pages.length > 0 && pages.every(Array.isArray), 'Invalid branch rules response');
+    return { classic: noClassic ? null : json(classicResponse.stdout), rules: pages.flat() };
+  }
+  const initialPolicy = readPolicy();
+  requireThat(!initialPolicy.rules.some(rule => rule?.type === 'merge_queue'), 'Default delivery requires direct merge, not a merge queue', EXIT.unavailable);
+  const policy = requiredChecks(initialPolicy.classic, initialPolicy.rules, config.extra);
   requireThat(!config.branchCI || config.extra.length > 0, 'Branch CI requires explicit EXTRA_REQUIRED_CHECKS or REQUIRED_STATUS_CONTEXTS', EXIT.unavailable);
   const workflows = new Set([...policy.workflows, ...config.workflows.map(name => `${endpoints}/actions/workflows/${encodeURIComponent(name)}`)]);
   function activeWorkflows() {
-    for (const endpoint of workflows) {
+    return [...workflows].map(endpoint => {
       const workflow = ghJson(['api', endpoint]);
       if (/^disabled_/.test(workflow?.state)) throw new KitError(EXIT.unavailable, `Required Actions workflow is disabled: ${endpoint}`);
       valid(workflow?.state === 'active', 'Could not establish required Actions workflow state');
-    }
+      return { id: workflow.id, path: workflow.path, state: workflow.state };
+    });
   }
   const exact = `${endpoints}/commits/${candidate}`;
-  const checkRuns = () => {
-    const pages = ghJson(['api', '--paginate', '--slurp', `${exact}/check-runs?filter=latest&per_page=100`]);
+  const checkRuns = (all = false) => {
+    const pages = ghJson(['api', '--paginate', '--slurp', `${exact}/check-runs?filter=${all ? 'all' : 'latest'}&per_page=100`]);
     valid(Array.isArray(pages) && pages.length > 0 && pages.every(page => Array.isArray(page?.check_runs)), 'Malformed app check-run response');
     const checks = pages.flatMap(page => page.check_runs);
+    if (all) {
+      valid(pages.every(page => page.total_count === checks.length) && checks.every(check => check && text(check.name)),
+        'Incomplete exact-commit check runs');
+      return checks;
+    }
     if (config.branchCI) valid(checks.every(check => oid.test(check?.head_sha)), 'Malformed check run head SHA');
     return checks.filter(check => check?.head_sha === candidate);
   };
-  function branchRollup(checks) {
+  function commitStatuses(complete = false) {
     const pages = ghJson(['api', '--paginate', '--slurp', `${exact}/status?per_page=100`]);
     valid(Array.isArray(pages) && pages.length > 0 && pages.every(page => page?.sha === candidate && Array.isArray(page.statuses)),
       'Malformed exact-commit status response');
     // The combined status endpoint returns the latest status for each context.
+    const statuses = pages.flatMap(page => page.statuses);
+    if (complete) valid(pages.every(page => page.total_count === statuses.length) && statuses.every(status => status && text(status.context)),
+      'Incomplete exact-commit statuses');
+    return statuses;
+  }
+  function branchRollup(checks) {
     const upper = value => typeof value === 'string' ? value.toUpperCase() : value;
     return [...checks.map(check => ({ __typename: 'CheckRun', name: check.name, status: upper(check.status),
       conclusion: upper(check.conclusion), detailsUrl: check.details_url || check.html_url })),
-      ...pages.flatMap(page => page.statuses).map(status => ({ __typename: 'StatusContext', context: status?.context,
+      ...commitStatuses().map(status => ({ __typename: 'StatusContext', context: status?.context,
         state: upper(status?.state), targetUrl: status?.target_url }))];
   }
   activeWorkflows();
   if (branchOnly) publishHead();
   const pr = branchOnly ? undefined : publish(false);
+  function exceptionPolicy() {
+    if (!equal(initialPolicy, readPolicy()) || initialPolicy.rules.some(rule => rule.type !== 'required_status_checks')) return;
+    // UNSTABLE isn't proof that a required review, deploy, hook, or other
+    // policy passed. Limit the exception to protection we can check in full.
+    const response = gh(['api', `${branchEndpoint}/protection`], { allowFailure: true });
+    let protection = null;
+    if (response.status === 0) {
+      protection = json(response.stdout);
+      const inactive = ['required_linear_history', 'allow_force_pushes', 'allow_deletions', 'block_creations',
+        'required_conversation_resolution', 'lock_branch', 'allow_fork_syncing'];
+      if (!protection || !equal(requiredChecks(protection.required_status_checks ?? null, [], []).required,
+        requiredChecks(initialPolicy.classic, [], []).required) ||
+        protection.required_status_checks?.strict !== initialPolicy.classic?.strict ||
+        Object.entries(protection).some(([key, value]) => !['url', 'required_status_checks', 'enforce_admins'].includes(key) &&
+          !(inactive.includes(key) && value?.enabled === false))) return;
+      // GitHub exposes classic signature protection separately.
+      const signatures = gh(['api', `${branchEndpoint}/protection/required_signatures`], { allowFailure: true });
+      if (signatures.status !== 0 || json(signatures.stdout)?.enabled !== false) return;
+    } else if (!/Branch not protected \(HTTP 404\)/.test(response.stderr) || initialPolicy.classic !== null) return;
+    const branch = ghJson(['api', branchEndpoint]);
+    if (branch?.commit?.sha !== base || typeof branch.protected !== 'boolean' ||
+        branch.protected !== Boolean(protection || initialPolicy.rules.length)) return;
+    const repository = ghJson(['api', endpoints]);
+    if (repository?.allow_squash_merge !== true || repository.archived !== false || repository.disabled !== false ||
+        repository.full_name !== config.repo) return;
+    const active = activeWorkflows();
+    if (active.some(workflow => !Number.isSafeInteger(workflow.id) || workflow.id <= 0 || !text(workflow.path))) return;
+    return { protection, active };
+  }
+  function reconcileSimulator(entries) {
+    const proof = simulatorProof(c, candidate, base, approvedAttempt);
+    if (!proof || !entries.some(entry => entry.name === proof.name && entry.status === 'IN_PROGRESS')) return;
+    const checks = () => [checkRuns(true), commitStatuses(true)];
+    const decision = staleSimulatorChecks(proof, candidate, entries, ...checks(), policy.required, config.statusContexts);
+    if (!decision) return;
+    const protection = exceptionPolicy();
+    if (!protection) return;
+    const pull = ghJson(['api', `${endpoints}/pulls/${pr}`]);
+    if (String(pull?.number) !== String(pr) || pull.state !== 'open' || pull.draft !== false || pull.merged !== false ||
+        pull.base?.repo?.full_name !== config.repo || pull.head?.repo?.full_name !== config.repo ||
+        pull.base.ref !== config.base || pull.base.sha !== base || pull.head.ref !== (config.branchCI ? `${c.branch}-${candidate}` : c.branch) ||
+        pull.head.sha !== candidate || pull.mergeable !== true || pull.mergeable_state !== 'unstable' || pull.auto_merge !== null) return;
+    if (!equal(protection, exceptionPolicy())) return;
+    const latestChecks = checks();
+    const latest = view(true, true);
+    identity(latest, candidate);
+    if (String(latest.number) !== String(pr) || latest.state !== 'OPEN' || latest.isDraft !== false ||
+        latest.mergeable !== 'MERGEABLE' || latest.mergeStateStatus !== 'UNSTABLE' || latest.autoMergeRequest !== null ||
+        !['', 'APPROVED'].includes(latest.reviewDecision) || !Array.isArray(latest.statusCheckRollup)) return;
+    const confirmed = staleSimulatorChecks(proof, candidate, latest.statusCheckRollup, ...latestChecks, policy.required, config.statusContexts);
+    if (!equal(decision, confirmed) || !equal(proof, simulatorProof(c, candidate, base, approvedAttempt))) return;
+    currentBase();
+    return { decision: 'reconcile-stale-optional-xcode-cloud', repo: config.repo, pr, candidate, base, attempt: approvedAttempt,
+      run: proof.run, action: proof.action, workflow: proof.workflow, planDigest: proof.planDigest, ...decision };
+  }
+  if (evidence) {
+    // Publish the protocol verdict only. Scripts and raw run logs stay private.
+    const snapshot = ghJson(prArgs('view', String(pr), '--json', 'body,state,isCrossRepository,baseRefName,headRefName,headRefOid'));
+    identity(snapshot, candidate);
+    open(snapshot);
+    const { body } = snapshot;
+    valid(typeof body === 'string', 'Missing delivery PR body');
+    const marker = '<!-- workflow-kit: inline experiment -->';
+    const report = `${marker}\n### Inline experiment\n\n${evidence}\n${marker}`;
+    const updated = body.replace(new RegExp(`${marker}[\\s\\S]*?${marker}|$`), match => match ? report : `${body ? '\n\n' : ''}${report}`);
+    if (updated !== body) gh(prArgs('edit', String(pr), '--body', updated));
+  }
   const token = process.env.BUILDKITE_API_TOKEN;
   const providerCommand = deadline => (program, args, options) => {
     const remaining = Math.floor(deadline - io.now());
@@ -678,9 +764,16 @@ function runCI(c, candidate, base, log, io, branchOnly) {
       writeJson(budgetFile, budget);
     }
     const checksPassed = !retryPending && allPresent && boundReady && rollup.ready && (branch?.ready ?? true);
-    const ready = registered && checksPassed && (branchOnly || snapshot.mergeStateStatus === 'CLEAN');
+    const reconciled = !branchOnly && config.reconcileXcodeCloud && approvedAttempt && registered && !retryPending &&
+      !allFailures.length && allPresent && boundReady && snapshot.mergeStateStatus === 'UNSTABLE' &&
+      reconcileSimulator(entries);
+    const ready = reconciled || (registered && checksPassed && (branchOnly || snapshot.mergeStateStatus === 'CLEAN'));
     // The existing poll cadence limits log volume. No timer can emit while a probe is stuck.
-    report(ready ? 'ready' : allPresent ? 'pending' : 'missing', allPresent ? (checksPassed ? 'passed' : 'pending') : undefined);
+    report(ready ? 'ready' : allPresent ? 'pending' : 'missing', allPresent ? (checksPassed || reconciled ? 'passed' : 'pending') : undefined);
+    if (reconciled) {
+      writeJson(join(c.runState, 'xcode-cloud-reconciliation.json'), reconciled);
+      log(`Optional Xcode Cloud reconciliation: ${JSON.stringify(reconciled)}\n`);
+    }
     if (ready) {
       if (!branchOnly) break;
       currentBase();

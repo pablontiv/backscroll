@@ -12,7 +12,7 @@ export const remoteDagu = () => daguContext() !== 'local';
 
 export function dagu(args) {
   const context = daguContext();
-  requireThat(context === 'local' || ['enqueue', 'history', 'status'].includes(args[0]),
+  requireThat(context === 'local' || ['enqueue', 'history', 'status', 'retry'].includes(args[0]),
     `Dagu ${args[0]} is not a remote kit operation`);
   const binary = [process.env.DAGU_BIN, process.env.DAGU_EXECUTABLE]
     .find(value => value && !/^\$\{[^}]+\}$/.test(value));
