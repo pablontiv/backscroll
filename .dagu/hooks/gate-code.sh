@@ -35,17 +35,16 @@ docs_parity() {
   local base="${VALIDATED_BASE:-${BASE_COMMIT:-origin/${BASE:-main}}}" range
   git rev-parse --verify "$base^{commit}" >/dev/null
   range="$base...HEAD"
+  if git ls-tree -r --name-only HEAD | grep -Eq '(^|/)(AGENTS|CLAUDE|GEMINI)\.md$'; then
+    echo 'Agent rule files (AGENTS.md, CLAUDE.md, GEMINI.md) are not allowed. Remove them.' >&2
+    exit 10
+  fi
   if changed "$range" -- '*.go' ':(exclude)*_test.go' ||
     changed "$range" -- .github/ install.sh install.ps1 Justfile go.mod .goreleaser.yml; then
-    if ! changed "$range" -- docs/ README.md AGENTS.md; then
-      echo 'Go source or CI/build configuration changed. Update docs/, README.md, or AGENTS.md.' >&2
+    if ! changed "$range" -- docs/ README.md; then
+      echo 'Go source or CI/build configuration changed. Update docs/ or README.md.' >&2
       exit 10
     fi
-  fi
-  if changed --diff-filter=AD "$range" -- 'internal/**/*.go' 'cmd/**/*.go' &&
-    ! changed "$range" -- AGENTS.md; then
-    echo 'Update Module Layout and Package Layout in AGENTS.md when adding or removing package files.' >&2
-    exit 10
   fi
 }
 

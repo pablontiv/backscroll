@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestPrePushDocumentationGateUsesSubstantiveAGENTS(t *testing.T) {
+func TestPrePushDocumentationGateRequiresDocsAndRejectsAgentRuleFiles(t *testing.T) {
 	repoRoot := prePushRepositoryRoot(t)
 	hook, err := os.ReadFile(filepath.Join(repoRoot, ".githooks", "pre-push"))
 	if err != nil {
@@ -25,12 +25,13 @@ func TestPrePushDocumentationGateUsesSubstantiveAGENTS(t *testing.T) {
 		wantExit   int
 		wantOutput string
 	}{
-		{"production Go with AGENTS", mutateProductionGoAndAGENTS, 0, "DOC_GATES_OK"},
-		{"package addition with AGENTS", mutatePackageAndAGENTS, 0, "DOC_GATES_OK"},
-		{"CI config with AGENTS", mutateCIConfigAndAGENTS, 0, "DOC_GATES_OK"},
+		{"production Go with docs", mutateProductionGoAndDocs, 0, "DOC_GATES_OK"},
+		{"package addition with README", mutatePackageAndREADME, 0, "DOC_GATES_OK"},
+		{"CI config with docs", mutateCIConfigAndDocs, 0, "DOC_GATES_OK"},
 		{"package addition without docs", mutatePackageOnly, 1, "Go source changed but docs were not updated."},
-		{"package addition with README only", mutatePackageAndREADME, 1, "Package added/removed but AGENTS.md not updated."},
-		{"package addition with pointer only", mutatePackageAndPointer, 1, "Go source changed but docs were not updated."},
+		{"root AGENTS.md added", mutateAddRootAGENTS, 1, "Agent rule files (AGENTS.md, CLAUDE.md, GEMINI.md) are not allowed."},
+		{"nested CLAUDE.md added with docs", mutateAddNestedCLAUDEWithDocs, 1, "Agent rule files (AGENTS.md, CLAUDE.md, GEMINI.md) are not allowed."},
+		{"GEMINI.md added", mutateAddGEMINI, 1, "Agent rule files (AGENTS.md, CLAUDE.md, GEMINI.md) are not allowed."},
 	}
 
 	for _, tc := range cases {
@@ -43,8 +44,7 @@ func TestPrePushDocumentationGateUsesSubstantiveAGENTS(t *testing.T) {
 				}
 			}
 			writePrePushFixture(t, filepath.Join(repo, "internal", "core", "core.go"), "package core\n")
-			writePrePushFixture(t, filepath.Join(repo, "AGENTS.md"), "# Agent memory\n\n## Package Layout\n\n- internal/core\n")
-			writePrePushFixture(t, filepath.Join(repo, "CLAUDE.md"), "<!-- Points Claude at AGENTS.md via import; edit AGENTS.md, not this file. -->\n@AGENTS.md\n")
+			writePrePushFixture(t, filepath.Join(repo, "docs", "core.md"), "# Core\n")
 
 			env := prePushFixtureEnv(root)
 			runPrePushGit(t, repo, env, "init", "-q")
@@ -163,19 +163,27 @@ func writePrePushFixture(t *testing.T, path, content string) {
 	}
 }
 
-func mutateProductionGoAndAGENTS(t *testing.T, repo string) {
+func mutateProductionGoAndDocs(t *testing.T, repo string) {
 	writePrePushFixture(t, filepath.Join(repo, "internal", "core", "core.go"), "package core\n\nconst Changed = true\n")
-	appendPrePushFixture(t, filepath.Join(repo, "AGENTS.md"), "\nProduction behavior updated.\n")
+	appendPrePushFixture(t, filepath.Join(repo, "docs", "core.md"), "\nProduction behavior updated.\n")
 }
 
-func mutatePackageAndAGENTS(t *testing.T, repo string) {
-	writePrePushFixture(t, filepath.Join(repo, "internal", "newpkg", "new.go"), "package newpkg\n")
-	appendPrePushFixture(t, filepath.Join(repo, "AGENTS.md"), "\n- internal/newpkg\n")
-}
-
-func mutateCIConfigAndAGENTS(t *testing.T, repo string) {
+func mutateCIConfigAndDocs(t *testing.T, repo string) {
 	writePrePushFixture(t, filepath.Join(repo, ".github", "workflows", "contract.yml"), "name: contract\n")
-	appendPrePushFixture(t, filepath.Join(repo, "AGENTS.md"), "\nCI contract updated.\n")
+	appendPrePushFixture(t, filepath.Join(repo, "docs", "core.md"), "\nCI contract updated.\n")
+}
+
+func mutateAddRootAGENTS(t *testing.T, repo string) {
+	writePrePushFixture(t, filepath.Join(repo, "AGENTS.md"), "# Agent rules\n")
+}
+
+func mutateAddNestedCLAUDEWithDocs(t *testing.T, repo string) {
+	mutateProductionGoAndDocs(t, repo)
+	writePrePushFixture(t, filepath.Join(repo, "internal", "core", "CLAUDE.md"), "# Agent rules\n")
+}
+
+func mutateAddGEMINI(t *testing.T, repo string) {
+	writePrePushFixture(t, filepath.Join(repo, "GEMINI.md"), "# Agent rules\n")
 }
 
 func mutatePackageOnly(t *testing.T, repo string) {
@@ -185,11 +193,6 @@ func mutatePackageOnly(t *testing.T, repo string) {
 func mutatePackageAndREADME(t *testing.T, repo string) {
 	mutatePackageOnly(t, repo)
 	writePrePushFixture(t, filepath.Join(repo, "README.md"), "# Package documentation\n")
-}
-
-func mutatePackageAndPointer(t *testing.T, repo string) {
-	mutatePackageOnly(t, repo)
-	appendPrePushFixture(t, filepath.Join(repo, "CLAUDE.md"), "<!-- pointer refreshed -->\n")
 }
 
 func appendPrePushFixture(t *testing.T, path, content string) {

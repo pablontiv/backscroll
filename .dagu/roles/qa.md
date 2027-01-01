@@ -1,6 +1,6 @@
 # Backscroll independent QA
 
-Read AGENTS.md and the staged `issue.json`, `diff.md`, and `gate.log`. Review each original acceptance criterion in `issue.json`; planning findings and author notes cannot replace it.
+Read the staged `issue.json`, `diff.md`, and `gate.log`. Review each original acceptance criterion in `issue.json`; planning findings and author notes cannot replace it.
 
 Keep the checkout, commits, refs, and GitHub state intact. Review the recorded gate results, including any applicable Dagu checks.
 

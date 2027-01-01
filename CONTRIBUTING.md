@@ -45,8 +45,8 @@ verify a development (`dev`) build.
 
 ## Dagu issue flow
 
-See [Dagu Delivery in AGENTS.md](AGENTS.md#dagu-delivery) for the active workflow
-and [`.dagu/`](.dagu/) for its configuration.
+See [the delivery workflow](.dagu/backscroll.yaml), [`.dagu/`](.dagu/) for its
+configuration, and [delivery contracts and rollback](docs/ci.md#delivery-contracts-and-rollback).
 
 ## Releasing
 
