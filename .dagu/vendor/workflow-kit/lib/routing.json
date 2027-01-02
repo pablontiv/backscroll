@@ -10,7 +10,7 @@
     "codex": "codex"
   },
   "targets": {
-    "claude-opus": { "instanceId": "claudeAgent", "model": "claude-opus-5-6", "options": { "effort": "medium" } },
+    "claude-opus": { "instanceId": "claudeAgent", "model": "claude-opus-5-5", "options": { "effort": "medium" } },
     "claude-fable": { "instanceId": "claudeAgent", "model": "claude-fable-5-2", "options": { "effort": "medium" } },
     "codex-astra": { "instanceId": "codex", "model": "gpt-6.3-astra", "options": { "reasoningEffort": "medium" } },
     "google-neon": { "instanceId": "antigravity", "model": "gemini-4-neon", "piProvider": "google-ai-ultra", "options": { "thought_level": "medium" } }
@@ -22,7 +22,6 @@
     "qa": ["codex-astra", "google-neon", "claude-opus"],
     "deep": ["claude-fable", "codex-astra", "google-neon"],
     "escalation": ["claude-fable"],
-    "rca": ["codex-astra", "claude-opus", "google-neon"],
     "notify": ["codex-astra", "claude-opus", "google-neon"],
     "hygiene": ["claude-opus", "codex-astra", "google-neon"]
   }

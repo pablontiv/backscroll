@@ -204,7 +204,7 @@ function reconciled(config, dir, requestId, ops) {
   const n = issue.number;
   const hasPlanning = issue => issue.labels.includes(upgradeLabel) &&
     priorities.some(priority => priority.toLowerCase() === issue.priority);
-  const authored = body => body?.replace(/^<!-- a4s-issue-create: [0-9a-f]{64} -->\r?\n/, '');
+  const authored = body => body?.replace(/^<!-- a4s-issue-create: (?:v1 )?[0-9a-f]{64} -->\r?\n/, '');
   const matches = authored(issue.body) === draft(intent) && hasPlanning(issue) &&
     (intent.issue === undefined || intent.issue === n);
   if (!matches || !isDeepStrictEqual(grantFor(intent), target)) return status('awaiting-issue');

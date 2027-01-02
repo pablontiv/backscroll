@@ -13,13 +13,14 @@ const terminal = new Set(['failed', 'aborted', 'rejected', 'skipped', 'partially
 const idFor = ({ repo, issue, commit }) => 'scheduled-' + createHash('sha256')
   .update(`${repo.toLowerCase()}#${issue}:${commit}`).digest('hex').slice(0, 48);
 
-function requestFrom({ repo, lane, base, issue, dag, runId, commit, verifiedAt, comparisonBase, setup, summary, authority }) {
+function requestFrom({ repo, lane, base, issue, dag, runId, commit, verifiedAt, comparisonBase, setup, summary, authority, issueBodyDigest }) {
   requireThat(repoSlug.test(repo) && identifier.test(lane) && /^[\w./-]+$/.test(base ?? '') &&
     typeof issue === 'string' && positive.test(issue) && identifier.test(dag) && identifier.test(runId) && oid.test(commit) &&
     (verifiedAt === undefined ? oid.test(comparisonBase) : oid.test(verifiedAt)) && text(summary) &&
-    (setup === undefined || typeof setup === 'string'), 'Invalid scheduled landing request');
+    (setup === undefined || typeof setup === 'string') &&
+    (issueBodyDigest === undefined || /^[a-f0-9]{64}$/.test(issueBodyDigest)), 'Invalid scheduled landing request');
   // Do not send paths or mutable journal progress across hosts.
-  return { repo, lane, base, issue, dag, runId, commit, verifiedAt, comparisonBase, setup, summary, authority };
+  return { repo, lane, base, issue, dag, runId, commit, verifiedAt, comparisonBase, setup, summary, authority, issueBodyDigest };
 }
 
 function submit(record) {

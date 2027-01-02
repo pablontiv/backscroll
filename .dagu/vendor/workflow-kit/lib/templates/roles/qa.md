@@ -2,7 +2,11 @@
 
 Use the kit's `dagu-check` launcher for disposable Dagu checks, never the
 primary or its maintained worker. Check new registration against the owner's
-operational declaration, not the DAG's filename. Leave legacy links running.
+operational declaration, not the DAG's filename. Leave existing undeclared
+registrations running.
+Accept every change to an app or its device test tooling only on evidence
+from the physical test device for the exact candidate. A fake VM, mock, fixture, recorded replay, simulator or
+emulator result is never device evidence; request the missing real-device run.
 
 Start with `qa-summary.md` as an index, not a verdict. Read `issue.json` for the
 acceptance criteria and scope, then open the relevant hunks in `diff.md` and

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Adapt the queue conformance fixture to the real delivery engine's ledger.
+# Adapt the queue conformance close fixture to the real delivery engine's ledger.
+# The factory fixture exercises shared L3 escalation directly.
 set -euo pipefail
-[[ ${1:-} == close || ${1:-} == escalate ]] || exit 64
+[[ ${1:-} == close ]] || exit 64
 DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # Only use the factory fixture's fake gh, never the host's executable.
 fixture_gh="$(dirname -- "${SNAPSHOT:?expected queue fixture snapshot}")/gh"
@@ -23,10 +24,10 @@ fi
 SH
 chmod +x "$fixture/gh"
 export PATH="$fixture:$PATH"
-node --input-type=module - "$fixture" "$1" <<'JS'
+node --input-type=module - "$fixture" <<'JS'
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-const [root, command] = process.argv.slice(2);
+const [root] = process.argv.slice(2);
 const { GH_REPO, BASE, ISSUE_NUM: issue, RUN_ID: id, LANDED_COMMIT: commit } = process.env;
 const run = join(root, 'state', 'runs', id);
 const leases = join(root, 'state', 'reservations');
@@ -36,7 +37,8 @@ const name = `issue-${issue}-${id}`;
 writeFileSync(join(root, 'lane.env'), `LANE_NAME=backscroll\nREPO_ROOT=${root}\nSTATE_DIR=state\nGH_REPO=${GH_REPO}\nBASE=${BASE}\n`);
 writeFileSync(join(leases, issue), `${id}\n`);
 writeFileSync(join(run, 'reservation.json'), JSON.stringify({ issue, path: join(worktrees, name), branch: `backscroll/${name}`, checkout: 'standalone' }));
-writeFileSync(join(run, 'attempt-ledger.json'), JSON.stringify({ count: 3,
-  result: command === 'close' ? { outcome: 'pass', commit } : { outcome: 'exhausted', stage: 'qa' } }));
+// The factory mock returns an empty live body; close compares it to the prepared snapshot.
+writeFileSync(join(run, 'issue.json'), JSON.stringify({ number: Number(issue), body: '' }));
+writeFileSync(join(run, 'attempt-ledger.json'), JSON.stringify({ result: { outcome: 'pass', commit } }));
 JS
-node "$DIR/vendor/workflow-kit/cli.mjs" delivery "$1" --lane "$fixture/lane.env"
+node "$DIR/vendor/workflow-kit/cli.mjs" delivery close --lane "$fixture/lane.env"

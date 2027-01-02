@@ -36,8 +36,15 @@ const defaults = {
   EXTRA_REQUIRED_CHECKS: '', REQUIRED_STATUS_CONTEXTS: '', REQUIRED_WORKFLOWS: '',
   ACCEPT_SKIPPED_NON_REQUIRED: 'false', RECONCILE_XCODE_CLOUD_SIMULATOR: 'false', EXPERIMENT_INLINE: 'false', CI_BEFORE_QA: 'false',
   CHECKOUT_MODE: 'standalone', IMPL_MODEL: '', QA_MODEL: '', KIT_VERSION: '', EXPERIMENT_REPAIR: 'false', EXPERIMENT_LIVE_HOST: 'false',
+  EXPERIMENT_PRUNE_STATE: 'true', EXPERIMENT_MODELS_OFFLINE: 'false',
+  EXPERIMENT_CONTINUE_DELIVERY: 'false', EXPERIMENT_RECOVER_AFTER: 'false', EXPERIMENT_CLI_REPAIR: 'false',
   EXPERIMENT_PROTOCOL: 'legacy', ACCEPTANCE_PLANNING: 'off', DELIVER_INTEGRATED: 'false', GATE_REUSE: 'false',
 };
+// dagu-worktree: the shared delivery graph creates the linked worktree with
+// Dagu's git.worktree.add and the kit adopts it. Other entry points use worktree.
+const checkoutModes = ['standalone', 'worktree', 'dagu-worktree'];
+/** @param {string} checkout */
+export const linkedWorktree = checkout => checkout === 'worktree' || checkout === 'dagu-worktree';
 function deliveryLimit(key, value) {
   requireThat(positive.test(value) && Number(value) <= 10, `${key} must be an integer from 1 to 10`);
   return Number(value);
@@ -69,8 +76,9 @@ export function loadLane(file, overrides = {}) {
   requireThat(['sbx', 'none'].includes(raw.SANDBOX_MODE), 'Invalid SANDBOX_MODE');
   requireThat(['legacy', 'split-v1'].includes(raw.EXPERIMENT_PROTOCOL), 'Invalid EXPERIMENT_PROTOCOL');
   requireThat(['off', 'hold-v1'].includes(raw.ACCEPTANCE_PLANNING), 'Invalid ACCEPTANCE_PLANNING');
-  requireThat(raw.CHECKOUT_MODE === 'standalone' || (raw.CHECKOUT_MODE === 'worktree' && raw.SANDBOX_MODE === 'none'),
-    'CHECKOUT_MODE=worktree requires SANDBOX_MODE=none');
+  requireThat(checkoutModes.includes(raw.CHECKOUT_MODE), 'Invalid CHECKOUT_MODE');
+  requireThat(raw.CHECKOUT_MODE === 'standalone' || raw.SANDBOX_MODE === 'none',
+    `CHECKOUT_MODE=${raw.CHECKOUT_MODE} requires SANDBOX_MODE=none`);
   const prefix = raw.BRANCH_PREFIX ?? `${raw.LANE_NAME}/`;
   for (const ref of [raw.BASE, `${prefix}issue-1-run`]) {
     requireThat(text(ref) && !ref.startsWith('-') && run('git', ['check-ref-format', `refs/heads/${ref}`]).status === 0,
@@ -90,6 +98,9 @@ export function loadLane(file, overrides = {}) {
     reconcileXcodeCloud: bool('RECONCILE_XCODE_CLOUD_SIMULATOR'),
     acceptSkipped: bool('ACCEPT_SKIPPED_NON_REQUIRED'), branchCI: bool('CI_BEFORE_QA'), inline: bool('EXPERIMENT_INLINE'), repair: bool('EXPERIMENT_REPAIR'),
     experimentLiveHost: bool('EXPERIMENT_LIVE_HOST'), experimentProtocol: raw.EXPERIMENT_PROTOCOL,
+    experimentPruneState: bool('EXPERIMENT_PRUNE_STATE'), experimentModelsOffline: bool('EXPERIMENT_MODELS_OFFLINE'),
+    experimentContinueDelivery: bool('EXPERIMENT_CONTINUE_DELIVERY'), experimentRecoverAfter: bool('EXPERIMENT_RECOVER_AFTER'),
+    experimentCliRepair: bool('EXPERIMENT_CLI_REPAIR'),
     acceptancePlanning: raw.ACCEPTANCE_PLANNING === 'hold-v1', deliverIntegrated: bool('DELIVER_INTEGRATED'), gateReuse: bool('GATE_REUSE'),
     reportLimit: reportLimit(raw.EXPERIMENT_REPORT_MAX_BYTES) };
 }
@@ -97,6 +108,7 @@ export function loadLane(file, overrides = {}) {
 // The old DAG's single-name sweep must not see shared root runs. Keep the
 // lane-wide incident ledger, cooldown and reservation lock in the same state.
 export const sharedDeliveryDag = dag => dag === 'delivery' || dag === 'delivery-next';
+export const lostDeliveryDirectory = c => join(c.state, 'lost-delivery', c.dag, c.runId);
 export const deliveryRunDir = (state, dag, id) => join(state,
   sharedDeliveryDag(dag) ? 'delivery-runs' : dag === 'experiment' ? 'shared-runs' : 'runs', id);
 
@@ -112,14 +124,17 @@ export const validReservationOwner = owner => identifier.test(owner) ||
 export function context(args, mode, registeredFile) {
   const { values, positionals } = options(args, {
     ...(registeredFile ? { 'registered-lane': { type: 'string' } } : {}),
+    ...(mode === 'delivery' ? { 'no-clean-stop': { type: 'boolean' } } : {}),
     lane: { type: 'string' }, 'run-id': { type: 'string' }, issue: { type: 'string' }, dag: { type: 'string' },
     'attempt-id': { type: 'string' }, artifact: { type: 'string' }, 'base-commit': { type: 'string' },
     'impl-exit-code': { type: 'string' },
     commit: { type: 'string' }, stage: { type: 'string' }, 'lane-path': { type: 'string' },
+    'evaluation-exit': { type: 'string' }, 'disposition': { type: 'string' },
     'max-attempts': { type: 'string' }, 'inline-experiment': { type: 'string' },
   }, true);
   const [step] = positionals;
   requireThat(step && positionals.length === 1, `${mode} STEP [--lane FILE${registeredFile ? ' | --registered-lane NAME' : ''}] [--run-id ID] [--issue NUM]`);
+  requireThat(!values['no-clean-stop'] || step === 'reserve', '--no-clean-stop is only supported for delivery reserve');
   const overrides = Object.fromEntries(Object.entries({ LANE_PATH: values['lane-path'],
     MAX_ATTEMPTS: values['max-attempts'], EXPERIMENT_INLINE: values['inline-experiment'] }).filter(([, value]) => value !== undefined));
   const name = values['registered-lane'];
@@ -139,9 +154,28 @@ export function context(args, mode, registeredFile) {
     sessions: join(state, sharedDeliveryDag(shared) ? 'delivery-pi' : shared === 'experiment' ? 'shared-pi' : 'pi', runId ?? '_'), reservation: join(runState, 'reservation.json') };
 }
 
+const qaCheckProgress = `## Independent QA checks
+
+Keep review read-only: leave the candidate, staged evidence, refs, and issue
+state unchanged. Use disposable scratch space for any extra checks and logs.
+
+Stream real progress from stdout and stderr to Pi as the check runs, even when
+saving a log. Run the pipeline directly in Bash with \`pipefail\` enabled:
+
+\`\`\`bash
+set -o pipefail
+check 2>&1 | tee "$log"
+\`\`\`
+
+Here \`check\` is the command to verify and \`$log\` is a scratch log path. Return
+the pipeline's status; don't let a successful log capture or a later summary
+hide a failed check. Don't redirect progress only to a file, buffer it until
+exit, or substitute synthetic heartbeats. If a suite is quiet, run one file or
+case at a time when possible without reducing required coverage.`;
+
 export function rolePrompt(c, role, purpose, baseAgents) {
   const invariants = readFile(fileURLToPath(new URL('./invariants.md', import.meta.url)));
-  return [invariants, baseAgents, roleBrief(c, role, purpose)]
+  return [invariants, baseAgents, role === 'qa' ? qaCheckProgress : undefined, roleBrief(c, role, purpose)]
     .filter(section => section?.trim()).join('\n\n');
 }
 

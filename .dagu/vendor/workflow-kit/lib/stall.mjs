@@ -7,11 +7,12 @@
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { parseEnv } from 'node:util';
+import { implementationBlockRejection } from './block-rejection.mjs';
 import { daguContext } from './dagu.mjs';
 import { recordCooldown } from './cooldown.mjs';
 import { clearStall, cli, emit, json, notify, parseRoute, read, role, write } from './escalation.mjs';
 import { loadLane } from './lane.mjs';
-import { noticeThreadOpen } from './notify.mjs';
+import { noticeThreadOpen } from './t3-notice.mjs';
 import { EXIT, positive, requireThat } from './runtime.mjs';
 
 const every = 4;
@@ -50,6 +51,13 @@ export function stall([step, option]) {
         catch (error) { console.error(`workflow-kit: could not record retry pacing: ${error.message}`); }
       }
       const steps = (FAILED_STEPS ?? '').split(/\s+/).filter(step => /^\w+:[1-9]\d*$/.test(step));
+      // A child DAG can mask exit 65. Use its explicit run-local signal, not
+      // the parent exit code, and skip even a scheduled model escalation.
+      if (option === '--written-blocks' && issue !== '0' && steps.some(step => step.startsWith('implement:')) &&
+          implementationBlockRejection(run, RUN_ID, issue)) {
+        decide('recover');
+        break;
+      }
       // dag.run can hide the child's exit 124 behind a generic failure.
       const deadlineFile = join(run, 'attempt-ci-deadline');
       const deadline = existsSync(deadlineFile) && read(deadlineFile).trim();
@@ -91,8 +99,7 @@ export function stall([step, option]) {
       stalls.active = ['lane', issue].filter(scope => !stalls[scope].noticed).sort((a, b) =>
         (mixed ? dueLevel(stalls[b]) - dueLevel(stalls[a]) : 0) || stalls[b].count - stalls[a].count)[0] ?? 'lane';
       save();
-      const stall = current();
-      const level = levels[dueLevel(stall)];
+      let level = levels[dueLevel(current())];
       // A scheduled escalation takes precedence over early triage.
       // A child DAG may hide exit 69; the matching run-local verdict is the evidence.
       if (level === 'none' && option === '--written-blocks' && issue !== '0' && steps.some(step => step.startsWith('implement:'))) {
@@ -121,7 +128,19 @@ export function stall([step, option]) {
           }
         }
       }
-      if (level === 'l1' || level === 'l2') stage(level, stall);
+      // Keep the ordinary selection and notice coverage intact. A younger
+      // issue covered by a lane notice can use otherwise idle runs for its
+      // own missing levels. A collision defers a level, not its threshold.
+      const issueStall = stalls[issue];
+      if (level === 'none' && issueStall.followup === 'pending') {
+        const next = levels.findIndex((rung, index) => index > 0 && !issueStall.briefs.some(brief => brief.level === rung));
+        if (next > 0 && issueStall.count >= next * every) {
+          stalls.active = issue;
+          level = levels[next];
+          save();
+        }
+      }
+      if (level === 'l1' || level === 'l2') stage(level, current());
       decide(level);
       break;
     }
@@ -134,8 +153,8 @@ export function stall([step, option]) {
       if (triage?.issue === issue) {
         if (triage.next === LEVEL) {
           triage.briefs.push(entry);
-          triage.next = route === 'RETRY' ? 'none' : route === 'HUMAN' || (LEVEL === 'l2' && route === 'FIX') ? 'recover' :
-            LEVEL === 'l1' ? 'l2' : 'none';
+          triage.next = route === 'RETRY' ? 'none' : LEVEL === 'l1' ? 'l2' :
+            route === 'HUMAN' || route === 'FIX' ? 'recover' : 'none';
           if (triage.next === 'l2') stageWritten('l2', triage, json(join(run, 'issue.json')));
           write(triageFile, triage);
         }
@@ -146,28 +165,42 @@ export function stall([step, option]) {
       stall.briefs.push(entry);
       save();
       if (LEVEL === 'l1') stage('l2', stall);
-      emit({ next: route === 'RETRY' ? 'none' : route === 'HUMAN' || LEVEL === 'l2' ? 'l3' : 'l2' });
+      emit({ next: route === 'RETRY' ? 'none' : LEVEL === 'l1' ? 'l2' : 'l3' });
       break;
     }
     case 'l3': {
-      const { root } = loadLane(laneFile);
       const stall = current();
+      const followup = stalls.active === issue && stall.followup;
+      if (followup === 'notified') break;
+      const { root } = loadLane(laneFile);
       const signatures = signaturesOf(stall);
       const mixed = signatures.length > 1;
+      const error = mixed ? 'changing errors' : stall.signature;
       const id = notify({ lane: laneFile, project: root,
-        title: `Fábrica detenida: ${name} — ${mixed ? `#${issue}: changing errors` : stall.signature}`, thread, runId: RUN_ID, trackOpen: true,
+        title: `Fábrica detenida: ${name} — ${followup || mixed ? `#${issue}: ` : ''}${error}`,
+        // Don't reuse or redirect the ordinary notice thread for this issue's follow-up.
+        thread: followup ? join(state, 'stalls', `t3-thread-followup-${issue}`) : thread,
+        issue: followup ? issue : undefined, runId: RUN_ID, trackOpen: true,
         // Do not deduplicate an unknown failure, or a mixed streak by just its last error.
         signature: signatures.includes('unknown') ? undefined : mixed ? JSON.stringify([issue, [...signatures].sort()]) : stall.signature,
         message: `${subject()} failed ${stall.count} times in a row.\n\n${describeFailures(stall)}\n\n` +
           `Issues: ${stall.issues.map(number => `#${number}`).join(', ')}. Last runs: ${stall.runs.join(', ')}.\n` +
           `It keeps retrying every 15 minutes and resumes by itself once the cause is fixed.\n\n` +
           `${stall.briefs.map(b => `## ${b.level.toUpperCase()}: ${b.route}\n\n${b.brief}`).join('\n\n')}\n` });
+      if (followup) {
+        stall.followup = 'notified';
+        save();
+        break;
+      }
       // Each scope remembers the notice that silenced it, not the last
       // thread that happened to be used for the lane.
       for (const scope of ['lane', issue]) {
         const covered = stalls[scope];
         if (covered?.runs.at(-1) === RUN_ID && !covered.noticed && signaturesOf(covered).every(signature => signatures.includes(signature))) {
           Object.assign(covered, { noticed: true, noticeThread: id || null });
+          if (stalls.active === 'lane' && scope === issue && issue !== '0' && covered.count < stall.count) {
+            covered.followup = 'pending';
+          }
         }
       }
       save();

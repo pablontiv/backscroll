@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { accessSync, chmodSync, constants, closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 export const EXIT = Object.freeze({ pass: 0, reject: 10, baseMoved: 11, ineligible: 12, usage: 64, malformed: 65, unavailable: 69, bashIdle: 70, transient: 75, deadline: 124 });
@@ -48,7 +49,10 @@ export function checked(program, args, failure = EXIT.unavailable, overrides = u
 /** @param {number} failure */
 export function checkedBytes(program, args, failure, overrides = undefined) {
   const result = run(program, args, overrides);
-  if (result.status !== 0) throw new KitError(failure, `${program} failed (${result.status})`);
+  if (result.status !== 0) {
+    const stderr = result.stderr?.toString('utf8').trimEnd().slice(-2000);
+    throw new KitError(failure, `${program} failed (${result.status})${stderr ? `\n${stderr}` : ''}`);
+  }
   return result.stdout;
 }
 
@@ -258,7 +262,9 @@ const isAbsoluteValue = path => typeof path === 'string' && isAbsolute(path);
 export function daguCheck(args) {
   const [program, ...rest] = args[0] === '--' ? args.slice(1) : ['dagu', ...args];
   requireThat(program, 'dagu-check <Dagu command> | dagu-check -- <offline command>');
-  return withTemporaryDaguHome(env => run(program, rest, { env, stdio: 'inherit' }).status);
+  requireThat(process.platform === 'linux', 'dagu-check requires Linux for process cleanup', EXIT.unavailable);
+  const owner = fileURLToPath(new URL('./dagu-check-owner.py', import.meta.url));
+  return withTemporaryDaguHome(env => run('python3', ['-I', owner, program, ...rest], { env, stdio: 'inherit' }).status);
 }
 
 export const positive = /^[1-9][0-9]*$/;

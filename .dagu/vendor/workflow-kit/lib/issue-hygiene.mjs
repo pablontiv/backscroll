@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { acceptanceLines, issueBodyLimit, issueShapeErrors, parseSections } from './issue-shape.mjs';
+import { issueBodyLimit, issueShapeErrors } from './issue-shape.mjs';
 import { acceptancePlan } from './acceptance-plan.mjs';
 import { github, issueStatus, nativeLinks, prerequisiteDeclarations, splitCutover, splitCutoverLine } from './prerequisites.mjs';
 import { dagu, remoteDagu } from './dagu.mjs';
@@ -84,58 +84,17 @@ function keys(obj, ...expected) {
   return obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length === expected.length &&
     expected.every(key => Object.hasOwn(obj, key));
 }
-// Targeted hygiene uses the lane's primary state, not the incident's retention root.
-const rcaRequestPath = (primaryState, number) => join(primaryState, 'rca', 'hygiene', `${number}.json`);
-
-// Older digest-only receipts do not prove the proposed edit passed this guard.
-const scopeVersion = 1;
-const scopeDiagnostic = 'Targeted issue hygiene may not change execution scope or expected results; edit only the existing checklist procedure';
-const rejections = new Map([
-  ['stale', 'Issue changed since targeted hygiene collected its snapshot'],
-  ['readback', 'Targeted hygiene edit did not match the issue readback'],
-]);
-const references = body => body.match(/https?:\/\/[^\s)>]+|#[1-9]\d*/g) ?? [];
-
-// Lane-owned parsers can assign meaning to any exact body line. Rather than
-// enumerate their declarations, freeze every line, heading and line ending
-// except the procedure of an existing, unfenced acceptance checklist item.
-function executionScope(body) {
-  const procedures = new Set(acceptanceLines(parseSections(body)).filter(({ check }) => check).map(({ number }) => number));
-  return JSON.stringify([references(body), body.split(/(\r\n?|\n)/).map((line, i) => {
-    if (i % 2 !== 0 || !procedures.has(i / 2 + 1) || /<!--|-->|<\/?[a-z]/i.test(line)) return line;
-    const procedure = /^( {0,3}[-*+][ \t]+\[[ xX]\][ \t]+)\S.*([ \t]Expected:[ \t]+\S.*)$/.exec(line);
-    return procedure ? procedure.slice(1) : line;
-  })]);
-}
-
-// Escalation retains its stricter checklist procedure contract.
-function l1Scope(body) {
-  const lines = body.split(/\r?\n/);
-  let criteria = false;
-  return JSON.stringify([references(body), lines.map(line => {
-    if (/^##\s/.test(line)) criteria = line === '## Acceptance criteria';
-    return criteria ? line.replace(/^(\s*- \[[ xX]\] )\S.*?( Expected: .+)$/, '$1$2') : line;
-  })]);
-}
-
-function parsePlan(snapshot, input, finalize = false) {
+function parsePlan(snapshot, input) {
   let plan;
   try { plan = JSON.parse(input); } catch { throw new Error('plan.json is not valid JSON'); }
   const numbers = new Set(snapshot.issues.map(issue => issue.number));
   const body = value => text(value) && !issueShapeErrors(value).length;
   requireThat(Array.isArray(plan) && plan.length === numbers.size, 'Expected one plan entry per snapshot issue', 1);
-  for (const [index, entry] of plan.entries()) {
+  for (const entry of plan) {
     requireThat(numbers.delete(entry?.number), 'Unexpected or repeated issue number in plan', 1);
-    if (snapshot.rcaRequest) requireThat(['keep', 'edit'].includes(entry.action), 'RCA hygiene must preserve the original issue', 1);
     const base = ['number', 'action'];
     if (entry.action === 'edit' && keys(entry, ...base, 'body') && typeof entry.body === 'string' && entry.body.length > issueBodyLimit) {
-      const diagnostic = `Invalid edit for #${entry.number}: body has ${entry.body.length} characters; maximum is ${issueBodyLimit}`;
-      // The correction budget is spent. For a targeted handoff, return the
-      // existing no-change outcome rather than truncating criteria or failing the DAG.
-      requireThat(finalize && snapshot.rcaRequest && snapshot.issues.length === 1, diagnostic, 1);
-      console.error(`${diagnostic}; keeping the original issue after correction`);
-      plan[index] = { number: entry.number, action: 'keep' };
-      continue;
+      requireThat(false, `Invalid edit for #${entry.number}: body has ${entry.body.length} characters; maximum is ${issueBodyLimit}`, 1);
     }
     const valid = entry.action === 'keep' ? keys(entry, ...base) :
       entry.action === 'edit' ? keys(entry, ...base, 'body') && body(entry.body) :
@@ -144,13 +103,6 @@ function parsePlan(snapshot, input, finalize = false) {
         entry.parts.every(part => keys(part, 'title', 'body') && text(part.title) && part.title.length <= 256 &&
           !/[\r\n\0]/.test(part.title) && body(part.body)) && new Set(entry.parts.map(part => part.title.trim())).size === entry.parts.length;
     requireThat(valid, `Invalid ${['keep', 'edit', 'split', 'close'].includes(entry.action) ? entry.action : 'action'} for #${entry.number}`, 1);
-    if (entry.action === 'edit' && snapshot.rcaRequest) {
-      const original = snapshot.issues.find(issue => issue.number === entry.number).body;
-      if (snapshot.rcaRequest.id.endsWith('-l1')) {
-        requireThat(l1Scope(original) === l1Scope(entry.body), 'L1 hygiene may only adapt the procedure of existing criteria', 1);
-      }
-      requireThat(executionScope(original) === executionScope(entry.body), scopeDiagnostic, 1);
-    }
   }
   return plan;
 }
@@ -314,19 +266,19 @@ function applyOne(config, entry) {
 
 function validatedPlan(work, repo, finalize = false) {
   const snapshot = readJson(join(work, 'snapshot.json'));
-  requireThat(Array.isArray(snapshot?.issues) && (repo === undefined || snapshot.repo === repo),
+  requireThat(Array.isArray(snapshot?.issues) && !snapshot.rcaRequest && (repo === undefined || snapshot.repo === repo),
     'Missing or mismatched snapshot', 1);
   let plan;
   const planPath = join(work, 'plan.json');
   if (!finalize && !snapshot.issues.length && !lstat(planPath)) return { snapshot, plan: [] };
-  try { plan = parsePlan(snapshot, readFile(planPath), finalize); }
+  try { plan = parsePlan(snapshot, readFile(planPath)); }
   catch (error) { requireThat(false, error.message, 1); }
   return { snapshot, plan };
 }
 
 function apply(config, work) {
   const { snapshot, plan } = validatedPlan(work, config.repo);
-  if (!plan.length && (snapshot.rcaRequest || !lstat(stateDir(config)))) return;
+  if (!plan.length && !lstat(stateDir(config))) return;
   directory(stateDir(config), { create: true });
   directory(config.experimentState, { create: true });
   // Both reservation allocators take their state directory lock. Keep the
@@ -347,7 +299,7 @@ function apply(config, work) {
       }
       save();
     };
-    if (!snapshot.rcaRequest) for (const [number, record] of pendingSplits(config)) {
+    for (const [number, record] of pendingSplits(config)) {
       if (reserved(config, number)) continue;
       const prefix = `https://github.com/${config.repo.toLowerCase()}/issues/`;
       if (record.split.metadata.blocking.some(ref => ref.startsWith(prefix) && reserved(config, Number(ref.slice(prefix.length))))) continue;
@@ -358,18 +310,9 @@ function apply(config, work) {
     const pending = plan.filter(entry => {
       const issue = current.get(entry.number);
       const previous = receipt(config, entry.number);
-      const request = snapshot.rcaRequest && readJson(rcaRequestPath(config.state, entry.number));
-      if (snapshot.rcaRequest) {
-        if (request?.id !== snapshot.rcaRequest.id || request.result || previous?.status === 'applying') return false;
-        if (!issue || revision(issue) !== revision(saved.get(entry.number))) {
-          writeJson(rcaRequestPath(config.state, entry.number), { ...request, result: 'keep', rejection: 'stale' });
-          return false;
-        }
-        return !reserved(config, entry.number);
-      }
       return issue && revision(issue) === revision(saved.get(entry.number)) && !reserved(config, entry.number) && !recorded(previous, issue);
     });
-    const splitUrls = new Set(snapshot.rcaRequest ? [] : [
+    const splitUrls = new Set([
       ...pending.filter(entry => entry.action === 'split').map(entry => entry.number),
       ...[...pendingSplits(config)].map(([number]) => number),
     ].map(number => urlFor(config, number).toLowerCase()));
@@ -400,11 +343,9 @@ function apply(config, work) {
       return [{ entry, split: { entry, metadata, token, content: splitContent(issue) } }];
     });
     for (const { entry, split } of prepared) {
-      const changed = entry.action !== 'keep' && (!snapshot.rcaRequest || entry.body !== current.get(entry.number).body);
+      const changed = entry.action !== 'keep';
       const record = { status: changed ? 'applying' : 'kept', revision: revision(current.get(entry.number)),
-        action: entry.action, parts: [], ...(split ? { split } : {}), ...(snapshot.rcaRequest && changed ? {
-          rcaRequestId: snapshot.rcaRequest.id, bodyDigest: digest(entry.body), scopeVersion,
-        } : {}) };
+        action: entry.action, parts: [], ...(split ? { split } : {}) };
       const save = () => writeJson(receiptPath(config, entry.number), record);
       save();
       if (split) {
@@ -412,19 +353,8 @@ function apply(config, work) {
         continue;
       }
       if (changed) applyOne(config, entry);
-      if (snapshot.rcaRequest && changed && census(config).find(issue => issue.number === entry.number)?.body !== entry.body) {
-        // A competing write may be the body we just read. Never undo it or replay the edit.
-        writeJson(rcaRequestPath(config.state, entry.number), { ...snapshot.rcaRequest, result: 'keep', rejection: 'readback' });
-        record.status = 'rejected';
-        save();
-        requireThat(false, rejections.get('readback'), 1);
-      }
       record.status = changed ? 'done' : 'kept';
       save();
-      if (snapshot.rcaRequest) writeJson(rcaRequestPath(config.state, entry.number), {
-        ...snapshot.rcaRequest, result: changed ? 'edit' : 'keep',
-        ...(changed ? { bodyDigest: digest(entry.body), scopeVersion } : {}),
-      });
     }
     requireThat(!splitRetry, 'Interrupted splits remain pending; see issue-hygiene diagnostics', EXIT.transient);
   }, true), true);
@@ -466,61 +396,6 @@ export function requestIssueHygiene(config) {
   console.error(`workflow-kit: skipping issue-hygiene for ${config.repo}: ${reason}`);
 }
 
-function targetedRun(id) {
-  const runs = json(dagu(['history', 'issue-hygiene', '--from', '1970-01-01', '--format', 'json', '--run-id', id]));
-  requireThat(Array.isArray(runs) && runs.every(row => text(row?.dagRunId)), 'Invalid issue hygiene history', EXIT.transient);
-  return runs.find(row => row.dagRunId === id);
-}
-
-const rcaRequestId = (c, diagnosed) => `hygiene-rca-${digest([c.dag, c.runId, c.url]).slice(0, 32)}${diagnosed ? '-l1' : ''}`;
-
-export function confirmedRcaHygiene(c, bodyDigest, diagnosed) {
-  if (!/^[a-f0-9]{64}$/.test(bodyDigest ?? '')) return false;
-  const id = rcaRequestId(c, diagnosed);
-  const request = readJson(rcaRequestPath(c.primaryState, c.issue));
-  if (request?.id !== id) return false;
-  if (request.result === 'edit') return request.scopeVersion === scopeVersion && request.bodyDigest === bodyDigest;
-  if (request.result) return false;
-  // A lost response can be recovered only with live readback that matches a
-  // claim made by an executor that validated the scope before writing.
-  const claimed = receipt(loadLane(c.config.laneFile), c.issue);
-  return claimed?.scopeVersion === scopeVersion && claimed.rcaRequestId === id && claimed.bodyDigest === bodyDigest &&
-    ['applying', 'done'].includes(claimed.status);
-}
-
-// Called under the primary state lock, also used by hygiene when applying an edit.
-// The job remembers its claim even if the issue's request is later replaced.
-export function requestRcaHygiene(c, reason, claim = () => {}, diagnosed = false) {
-  const path = rcaRequestPath(c.primaryState, c.issue);
-  const id = rcaRequestId(c, diagnosed);
-  const prior = readJson(path);
-  const sameIncident = prior?.id === id;
-  if (sameIncident) claim?.();
-  if (sameIncident && prior.result) {
-    requireThat(!rejections.has(prior.rejection), rejections.get(prior.rejection), EXIT.reject);
-    return prior.result;
-  }
-  if (!sameIncident && !claim) requireThat(false, 'Targeted issue hygiene did not confirm an edit');
-  if (prior && !prior.result) {
-    const run = targetedRun(prior.id);
-    if (/^(running|queued|waiting|not[ _-]started)$/i.test(run?.statusLabel ?? run?.status ?? '')) return;
-    requireThat(!sameIncident, 'Targeted issue hygiene did not confirm an edit');
-  }
-  // Older jobs may lack the claim yet still have a retained run.
-  if (prior) requireThat(!targetedRun(id), 'Targeted issue hygiene did not confirm an edit');
-  const dag = remoteDagu() ? 'issue-hygiene' :
-    registration('issue-hygiene') ?? fileURLToPath(new URL('../../factory/dags/issue-hygiene.yaml', import.meta.url));
-  directory(dirname(path), { create: true });
-  writeJson(path, { id, reason });
-  claim();
-  try {
-    dagu(['enqueue', dag, '--run-id', id, '--params', `LANE=${c.config.name} ISSUE=${c.issue} RCA_REQUEST=${id}`]);
-  } catch (error) {
-    // Resolve an uncertain enqueue through the durable run identity on the sweep.
-    console.error(`issue-hygiene enqueue: ${error.message}`);
-  }
-}
-
 export function issueHygiene(args) {
   const { values, positionals: [step, ...extra] } = options(args, {
     lane: { type: 'string' }, work: { type: 'string' }, 'pending-only': { type: 'boolean' },
@@ -551,21 +426,7 @@ export function issueHygiene(args) {
   directory(work, { create: step === 'collect' });
   if (step === 'apply') return apply(config, work);
   const rule = noTestsRule(config);
-  const id = process.env.HYGIENE_RCA_REQUEST;
-  let issues, rcaRequest, repositoryRules;
-  if (id) {
-    const number = process.env.HYGIENE_ISSUE;
-    requireThat(/^hygiene-rca-[a-f0-9]{32}(?:-l1)?$/.test(id) && /^[1-9]\d*$/.test(number), 'Invalid RCA hygiene identity');
-    rcaRequest = readJson(rcaRequestPath(config.state, number));
-    requireThat(rcaRequest?.id === id, 'Missing or mismatched RCA hygiene request');
-    const issue = census(config).find(issue => String(issue.number) === number);
-    issues = issue && !reserved(config, number) && !rcaRequest.result ?
-      [{ ...issue, errors: issueShapeErrors(issue.body) }] : [];
-    repositoryRules = Object.fromEntries(['AGENTS.md', 'docs/constraints.md'].flatMap(path => {
-      const file = join(config.root, path);
-      return lstat(file) ? [[path, readFile(file).slice(0, 12000)]] : [];
-    }));
-  } else issues = candidates(config, rule);
-  writeJson(join(work, 'snapshot.json'), { repo: config.repo, noTestsRule: rule, issues, rcaRequest, repositoryRules });
+  const issues = candidates(config, rule);
+  writeJson(join(work, 'snapshot.json'), { repo: config.repo, noTestsRule: rule, issues });
   emit({ plan: issues.length ? 'yes' : 'no' });
 }

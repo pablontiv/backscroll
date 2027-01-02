@@ -25,6 +25,10 @@ profile=${A4S_PI_PROFILE:-}
 unset A4S_PI_PROFILE
 delivery=${A4S_PI_DELIVERY:-}
 unset A4S_PI_DELIVERY
+if [[ ${A4S_PI_EXPERIMENT_OFFLINE:-} == true ]]; then
+  export EXPO_OFFLINE=1 npm_config_offline=true
+fi
+unset A4S_PI_EXPERIMENT_OFFLINE
 scratch=
 case "${SANDBOX_MODE:-none}" in
   none)

@@ -16,7 +16,7 @@ export const probeInstructions = [
   'Use experiment.sh for the assertion and fixture.sh for shared setup (even if a no-op).',
   'Use controls.sh, called with pass or fail from a fresh empty subject directory, to prepare independent fixtures exercising the same original criterion.',
   'Controls should differ only as needed to make the behavior satisfy or violate the criterion. Do not copy from or depend on the candidate for control setup.',
-  'The workflow runs the same assertion with CANDIDATE_DIR and a fresh EXPERIMENT_DIR for each control and then for the disposable candidate copy.',
+  'The workflow runs the same assertion with CANDIDATE_DIR and a fresh EXPERIMENT_DIR for each control and then for the disposable candidate copy. The scripts may use any method, make changes, and repeat checks within those disposable subjects. Clean up any owned resources not removed with the subjects and report unfinished cleanup.',
   'Assert the same behavior on every subject; do not branch on a control label or substitute fixture output for the behavior under test.',
   'Return 0 for pass, 10 for a confirmed mismatch, and 69 or 75 for an unavailable or transient prerequisite.',
   'The passing control must return 0 and the failing control must return 10 before the candidate is run.',
