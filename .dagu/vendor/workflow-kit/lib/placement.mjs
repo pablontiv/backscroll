@@ -45,7 +45,7 @@ function cooldownsIn(state, now = Date.now()) {
 
 // Each host reads its own records, without copying them over the other host's
 // files. An empty directory is valid; an unreadable or malformed one is not.
-function holds(file, expectedRepo, experiment = false, now = Date.now()) {
+function holds(file, expectedRepo, scope = '', now = Date.now()) {
   const config = loadLane(file, process.env.A4S_DISPATCH_CLONES ? { REPO_ROOT: dirname(dirname(file)) } : {});
   requireThat(config.repo.toLowerCase() === expectedRepo.toLowerCase(), 'Placement lane repository mismatch');
   const issues = cooldownsIn(config.state, now);
@@ -56,6 +56,23 @@ function holds(file, expectedRepo, experiment = false, now = Date.now()) {
       if (!lstat(lease)) continue;
       requireThat(validReservationOwner(readFile(lease, 1024).trim()), 'Invalid issue reservation');
       issues.add(issue);
+    }
+  }
+  const launches = join(config.experimentState, 'launch-custody');
+  const experimentIssues = ['experiment', 'classified'].includes(scope) ? cooldownsIn(config.experimentState, now) : undefined;
+  if (scope === 'classified') {
+    const after = join(config.state, 'lane-after');
+    if (directory(after, { missing: true })) {
+      for (const issue of readdirSync(after).filter(name => positive.test(name))) issues.add(issue);
+    }
+  }
+  if (directory(launches, { missing: true })) {
+    for (const issue of readdirSync(launches).filter(name => positive.test(name))) {
+      const record = readJson(join(launches, issue));
+      if (record === undefined) continue;
+      requireThat(record?.issue === issue && identifier.test(record.runId ?? ''), 'Invalid experiment launch custody');
+      issues.add(issue);
+      experimentIssues?.add(issue);
     }
   }
   const queue = postLandQueue();
@@ -78,14 +95,14 @@ function holds(file, expectedRepo, experiment = false, now = Date.now()) {
       if (activePostLand(c)) issues.add(record.issue);
     }
   }
-  return { holds: [...issues], ...(experiment ? { experimentHolds: [...cooldownsIn(config.experimentState, now)] } : {}) };
+  return { holds: [...issues], ...(experimentIssues ? { experimentHolds: [...experimentIssues] } : {}) };
 }
 
 export function placement([action, file, repo, issue, expectedWorker]) {
   if (action === 'settings') return console.log(JSON.stringify(placementSettings(file)));
   if (action === 'worker-file') return console.log(workerLaneFile(file));
   if (action === 'holds') return console.log(JSON.stringify(holds(file, repo).holds));
-  if (action === 'snapshot') return console.log(JSON.stringify({ ...holds(file, repo, expectedWorker === 'experiment'), disk: diskFloor(issue).disk }));
+  if (action === 'snapshot') return console.log(JSON.stringify({ ...holds(file, repo, expectedWorker), disk: diskFloor(issue).disk }));
   requireThat(action === 'destination' && positive.test(issue ?? ''), 'placement settings|holds|snapshot|destination');
   const { worker, localLabels } = placementSettings(file);
   requireThat(worker && worker === expectedWorker, 'Placement policy changed during selection', EXIT.transient);

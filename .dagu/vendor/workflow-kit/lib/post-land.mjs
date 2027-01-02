@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { dirname, isAbsolute, join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { json, oid, readJson } from './lane.mjs';
-import { gateDir } from './rca-gate.mjs';
+import { sharedJournalDirectory } from './lane-registry.mjs';
 import { checked, EXIT, identifier, lstat, positive, requireThat, text } from './runtime.mjs';
 
-export const postLandQueue = () => dirname(gateDir());
+export const postLandQueue = sharedJournalDirectory;
 export const postLandRecordName = /^post-land-[a-f0-9]{64}\.json$/;
 export const postLandPath = (c, queue = c.queue ?? postLandQueue()) => join(queue, `post-land-${createHash('sha256')
   .update(`${c.config.repo.toLowerCase()}#${c.issue}`).digest('hex')}.json`);
@@ -32,7 +32,7 @@ export function postLandHold(c) {
   return stop;
 }
 
-// Verification comments are replayed from the RCA job, not the manual setup sweep.
+// Legacy verification holds are not manual setup requests.
 export const postLandPending = stop => Boolean(stop && stop.kind !== 'rca-verification' && !stop.closed && !(stop.commentDone && stop.noticeDone));
 
 const cycleQuery = `query($owner: String!, $repo: String!, $issue: Int!) {

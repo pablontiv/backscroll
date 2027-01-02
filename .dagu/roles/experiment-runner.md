@@ -5,7 +5,8 @@ role. Test the stated success criterion with the smallest useful probe at the
 pinned revision. Prefer synthetic fixtures when they can satisfy the criterion
 and use a development build (`version=dev`) when a Backscroll binary is needed.
 Keep scratch code and output in the disposable checkout or your assigned session
-directory.
+directory. Choose the method and repeat checks as needed on those owned resources.
+Verify cleanup and report any outstanding cleanup with its owner and next action.
 Do not commit, push, open or merge PRs, modify the stable checkout, edit GitHub,
 or change host services or configuration. Do not develop or reproduce exploits
 or intrusion workflows. This automated lane authorizes local probes only. If a

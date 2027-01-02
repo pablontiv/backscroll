@@ -7,9 +7,15 @@ step=$1
 case "$step" in
   begin) rm -f -- "${DAGU_DIR%/*}/provider-unavailable" ;;
   experiment|experiment-retry)
-    # The a4s author brief uses these launchers from the frozen lane.
-    if [[ -x $DAGU_DIR/headless-probe.sh ]]; then export A4S_HEADLESS_PROBE="$DAGU_DIR/headless-probe.sh"; fi
-    if [[ -x $DAGU_DIR/desktop-probe.sh ]]; then export A4S_DESKTOP_PROBE="$DAGU_DIR/desktop-probe.sh"; fi
+    # Expose executable launchers from the frozen lane: <kind>-probe.sh
+    # becomes A4S_<KIND>_PROBE, with no launcher required by the kit.
+    for probe in "$DAGU_DIR"/*-probe.sh; do
+      [[ -f $probe && -x $probe ]] || continue
+      kind=${probe##*/}
+      kind=${kind%-probe.sh}
+      [[ $kind =~ ^[a-z][a-z0-9]*$ ]] || continue
+      export "A4S_${kind^^}_PROBE=$probe"
+    done
     # Offline probes may exercise Pi's grep without Pi's tools on PATH.
     if [[ -n ${HOME:-} ]] && ! command -v rg >/dev/null; then
       cached_rg="$HOME/.pi/agent/bin/rg"

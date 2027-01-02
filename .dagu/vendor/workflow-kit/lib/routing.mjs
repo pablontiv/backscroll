@@ -8,7 +8,7 @@ export const record = value => value && typeof value === 'object' && !Array.isAr
 const id = value => typeof value === 'string' && /^[\w][\w.:-]*$/.test(value);
 export const pause = message => new KitError(EXIT.unavailable, `Routing paused: ${message}. Escalate to Pones.`);
 const piRoles = Object.freeze({ implementation: 'IMPL', probe_author: 'PROBE_AUTHOR', repair: 'REPAIR',
-  qa: 'QA', rca: 'RCA', escalation: 'ESCALATION' });
+  qa: 'QA', escalation: 'ESCALATION' });
 const efforts = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 export const isPiRole = role => Object.hasOwn(piRoles, role);
 const own = (object, key) => Object.hasOwn(object ?? {}, key) ? object[key] : undefined;
@@ -62,7 +62,7 @@ export function loadRouting(project = process.cwd(), env = undefined) {
 const piProviderFor = (routing, target) => target.piProvider ?? routing.providers[routing.family(target.instanceId)].pi;
 const escalationModel = 'anthropic/claude-fable-5-2';
 
-// Central technical RCA supplies just the shared escalation target to older
+// The shared escalation ladder supplies just the escalation target to older
 // lane tables. An explicit pool (including []) is authoritative. The lane's
 // provider table must still admit the shared instance; do not merge providers.
 export function resolveEscalationRoute(config) {

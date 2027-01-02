@@ -44,6 +44,7 @@ export function removeAttemptScratch(dir) {
 
 export function removeRunScratch(runState) {
   removeDeliveryScratch(runState, 'prepare');
+  removeDeliveryScratch(runState, 'blocked-work');
   const attempts = join(runState, 'attempts');
   if (!directory(attempts, { missing: true })) return;
   for (const entry of readdirSync(attempts, { withFileTypes: true })) {

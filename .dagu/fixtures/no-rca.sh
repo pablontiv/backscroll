@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the removed experiment commands and the real CI deadline path offline.
+# Exercise the retired RCA entry points and the real CI deadline path offline.
 set -euo pipefail
 repo=$(cd -- "${BASH_SOURCE[0]%/*}/../.." && pwd)
 root=$(mktemp -d)
@@ -58,6 +58,8 @@ expect_exit() {
     return 1
   fi
 }
+expect_exit 64 node "$kit" rca
+grep -Fq 'Usage: workflow-kit' "$root/stderr"
 experiment="$root/state/experiment"
 reserve "$experiment" experiment 42
 mkdir -p "$experiment/runs/$RUN_ID/review" "$experiment/pi/$RUN_ID/runner"
@@ -71,6 +73,11 @@ test ! -s "$CALLS"
 # Start at the approved attempt boundary; the shared kit executes real land()
 # until the fake PR lookup expires. The lane's actual wrapper must retain 124.
 reserve "$root/state" issue 41
+for operation in escalate infrastructure; do
+  expect_exit 64 node "$kit" delivery "$operation" --lane "$lane" --issue 41
+  grep -Fq 'Unknown delivery operation' "$root/stderr"
+done
+test ! -s "$CALLS"
 worktree="$BOOTSTRAP/worktrees/issue-41-$RUN_ID"
 git init -q -b "backscroll/issue-41-$RUN_ID" "$worktree"
 git -C "$worktree" -c user.name=Fixture -c user.email=fixture@example.test commit -qm fixture --allow-empty
@@ -89,4 +96,4 @@ done
 jq -e '.["41"] | .signature == "deliver:124" and .count == 1' "$root/state/stalls.json" >/dev/null
 jq -e '.count == 1 and (has("result") | not)' "$run/attempt-ledger.json" >/dev/null
 test "$(<"$CALLS")" = 'gh pr list --head backscroll/issue-41-fixture --base main --state all --json number,isCrossRepository --repo pablontiv/backscroll'
-printf '%s\n' 'Obsolete experiment operations rejected; CI exit 124 recorded once with no RCA or notice.'
+printf '%s\n' 'Retired RCA entry points rejected; CI exit 124 recorded once with no RCA or notice.'

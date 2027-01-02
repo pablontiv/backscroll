@@ -6,6 +6,10 @@ import { readFile } from './lane.mjs';
 import { lstat, repoSlug, requireThat } from './runtime.mjs';
 
 export const dagsDirectory = () => process.env.DAGU_DAGS_DIR || join(process.env.DAGU_HOME || join(homedir(), '.dagu'), 'dags');
+// Keep the historical location: pinned kits and the retirement migration
+// still read existing landing journals and notice receipts here.
+export const retiredWorkflowName = ['dag', 'rca'].join('-');
+export const sharedJournalDirectory = (dags = dagsDirectory()) => join(dags, `.${retiredWorkflowName}`);
 export const laneLinkDirectory = dags => join(dags, '.lanes');
 export const dagExtension = /(?<!\.test)\.ya?ml$/;
 const laneName = /^[a-z0-9][a-z0-9-]*$/;

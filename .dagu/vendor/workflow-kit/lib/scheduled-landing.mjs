@@ -1,6 +1,6 @@
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { commentOnce, finishPostLand, issueClose } from './delivery.mjs';
+import { commentOnce, deliveryIssueState, finishPostLand, issueClose } from './delivery.mjs';
 import { activePostLand, postLandHold } from './post-land.mjs';
 import { remoteDagu } from './dagu.mjs';
 import { oid, readJson, writeJson } from './lane.mjs';
@@ -104,8 +104,20 @@ async function reconcile(record, dags, save) {
     const hold = postLandHold(c);
     if (hold?.commit === record.commit && activePostLand(c, hold)) finishPostLand(c);
     else {
-      commentOnce(c, 'delivered', summary);
-      issueClose(c);
+      if (record.issueBodyDigest === undefined) {
+        // Older handoffs did not carry the prepared body fingerprint.
+        commentOnce(c, 'delivered', summary);
+        issueClose(c);
+      } else {
+        const state = deliveryIssueState(c, summary, record.issueBodyDigest, record.bodyChanged, () => {
+          record.bodyChanged = true;
+          save();
+        });
+        if (state) {
+          issueClose(c, state);
+          commentOnce(c, 'delivered', summary);
+        }
+      }
     }
   }
   record.done = true;

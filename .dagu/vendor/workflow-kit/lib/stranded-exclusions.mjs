@@ -1,5 +1,12 @@
-import { checked, EXIT, requireThat, text } from './runtime.mjs';
-import { json } from './lane.mjs';
+import { readdirSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { checked, directory, EXIT, locked, lstat, options, positive, repoSlug, requireThat, text } from './runtime.mjs';
+import { json, readJson } from './lane.mjs';
+import { discoverLanes, sharedJournalDirectory } from './lane-registry.mjs';
+import { confirmedRelayedL3Issues, recoveryStatusNotice } from './t3-notice.mjs';
+import { activePostLand, postLandRecordName } from './post-land.mjs';
+import { reconcileExclusionDigest } from './recovery.mjs';
+import { kitSourceRepo } from './source-repository.mjs';
 import { noticeText, recoveryRequest } from './recovery-notice.mjs';
 import { unsafeText } from './experiment-report.mjs';
 
@@ -98,5 +105,52 @@ export function strandedIssues({ name: lane, repo }, owned) {
     const title = noticeText(issue.title);
     return [{ url, title: `Bloqueado: ${repo.split('/').at(-1)} #${issue.number} — ${title}`,
       reason: noticeText(reason), action: recoveryRequest(reason), legacy }];
+  });
+}
+
+export function reconcileExclusions(args) {
+  const { values } = options(args, { project: { type: 'string' }, suspended: { type: 'string' } });
+  requireThat(text(values.project), 'reconcile-exclusions --project DIR --suspended JSON');
+  const project = realpathSync(values.project);
+  const suspended = json(values.suspended ?? 'null');
+  requireThat(Array.isArray(suspended) && suspended.every(text), 'Missing dispatch suspension snapshot', EXIT.transient);
+  const queue = sharedJournalDirectory();
+  directory(queue, { create: true });
+  const path = join(queue, 'stranded-exclusions.json');
+  locked(`${path}.lock`, () => {
+    const lanes = new Map();
+    const repositories = new Map();
+    const ownedIssues = confirmedRelayedL3Issues();
+    for (const lane of discoverLanes()) {
+      if (suspended.includes(lane.name)) continue;
+      const repo = lane.env.GH_REPO?.toLowerCase();
+      requireThat(repoSlug.test(repo ?? ''), `Missing repository for lane ${lane.name}`, EXIT.transient);
+      const config = { name: lane.name, repo };
+      lanes.set(lane.name, config);
+      if (!repositories.has(repo)) repositories.set(repo, config);
+      const state = resolve(lane.root, lane.env.STATE_DIR ?? '.dagu/state');
+      const experimentState = resolve(lane.root, lane.env.EXPERIMENT_STATE_DIR ?? join(state, 'experiment'));
+      for (const dir of new Set([state, experimentState])) {
+        const receipts = join(dir, 'incidents');
+        for (const name of lstat(receipts) ? readdirSync(receipts) : []) {
+          const issue = /^([1-9]\d*)\.l3\.json$/.exec(name)?.[1];
+          if (issue) ownedIssues.add(`https://github.com/${repo}/issues/${issue}`);
+        }
+      }
+    }
+    for (const file of readdirSync(queue).filter(name => postLandRecordName.test(name))) {
+      const stop = readJson(join(queue, file));
+      const repo = stop?.repo?.toLowerCase();
+      const config = lanes.get(stop?.lane);
+      // Only legacy post-land handoffs owned a blocked label.
+      if (config && repo === config.repo && positive.test(stop.issue ?? '') &&
+          stop.cycle === undefined && stop.pendingCycle === undefined && activePostLand({ config, issue: stop.issue, queue })) {
+        ownedIssues.add(`https://github.com/${repo}/issues/${stop.issue}`);
+      }
+    }
+    const census = [...repositories.values()].flatMap(config => strandedIssues(config, ownedIssues)).sort((a, b) => a.url.localeCompare(b.url));
+    reconcileExclusionDigest(path, census, (sequence, body, observeOnly) => recoveryStatusNotice({ queue,
+      config: { root: project, repo: kitSourceRepo }, identity: `stranded-exclusions:${sequence}` }, 'digest', body,
+      { subject: 'digest:stranded-exclusions', title: 'Issues bloqueados sin recuperación asignada', observeOnly }));
   });
 }

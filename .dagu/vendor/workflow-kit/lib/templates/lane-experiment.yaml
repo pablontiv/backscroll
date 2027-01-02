@@ -129,7 +129,7 @@ steps:
         Emit only the required decision line.
       model: ${render_issue.output.reviewer_model}
       thinking: high
-      tools: read,grep,find,ls
+      tools: read,grep,find,ls,bash
       append_system_prompt: ${render_issue.output.review_dir}/role.md
       session_dir: ${render_issue.output.reviewer_session}
       no_session: false

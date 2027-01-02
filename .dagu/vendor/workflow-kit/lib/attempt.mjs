@@ -2,9 +2,10 @@ import { copyFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWrite, directory, EXIT, finalLine, identifier, KitError, lstat, pin, requireThat, run } from './runtime.mjs';
-import { context, emit, json, oid, readBytes, readFile, readJson, rolePrompt, writeJson } from './lane.mjs';
+import { context, emit, json, linkedWorktree, oid, readBytes, readFile, readJson, rolePrompt, writeJson } from './lane.mjs';
 import { git, gitRun, hook, requireReservedUpgrade, reservedRun, withRun } from './delivery.mjs';
-import { parseDelivered, recordHarnessBlock } from './harness-report.mjs';
+import { blockRejectionFile } from './block-rejection.mjs';
+import { InvalidIssueComment, issueCommentFile, parseDelivered, recordHarnessBlock } from './harness-report.mjs';
 import { land, RepeatedBuildkiteFailure, startCI, waitForBranchCI } from './pr-ci.mjs';
 import { deliveryRoutes } from './routing.mjs';
 import { executeProbe, probeEvidence, probeInstructions, probeQaFiles, reuseFile, stageProbeAuthor } from './experiment-probe.mjs';
@@ -14,6 +15,8 @@ import { deliveryScratch, removeAttemptScratch, removeDeliveryScratch } from './
 import { vendorEngineCli } from './vendor-engine.mjs';
 import { planGateReuse } from './gate-reuse.mjs';
 import { retainControlEvidence } from './control-evidence.mjs';
+import { cliCorrection } from './experiment-repair.mjs';
+import { artifactLimit, retainedProposal } from './blocked-work.mjs';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const logs = ['gate.log', 'diff.md', 'qa.log', 'ci.log', 'experiment.log'];
@@ -21,7 +24,6 @@ const controlLog = 'gate-control.log';
 const qaAnswer = 'qa-original-answer.md';
 const qaSummary = 'qa-summary.md';
 const qaSummaryLimit = 8_000;
-const artifactLimit = 64 * 1024 * 1024;
 const diagnosticsLimit = 45_000;
 
 function rejectionDiagnostics(summary, sections) {
@@ -100,8 +102,7 @@ const gateFailure = gates => {
   return failed.length === 2 ? 'Code and Dagu gates' : failed[0]?.name;
 };
 
-// Delivery and RCA use the same diff routing, without running the attempt lifecycle.
-export function candidateGate(c, a, call, append, env = process.env, control = false) {
+function candidateGate(c, a, call, append, env = process.env, control = false) {
   return gateFailure(runCandidateGates(c, a, call, append, env, control));
 }
 
@@ -158,7 +159,7 @@ function createControl(c, a, dir) {
   const artifacts = join(scratch, 'artifacts');
   for (const entry of [path, tmp, artifacts]) mkdirSync(entry, { mode: 0o700 });
   const url = git(c.path, ['remote', 'get-url', 'origin']).trim();
-  const origin = /^([^/:]+:|\/)/.test(url) ? url : resolve(c.checkout === 'worktree' ? c.config.root : c.path, url);
+  const origin = /^([^/:]+:|\/)/.test(url) ? url : resolve(linkedWorktree(c.checkout) ? c.config.root : c.path, url);
   git(path, ['init', '--quiet', '--template=', `--initial-branch=${c.branch}`]);
   git(path, ['fetch', '--no-tags', '--', c.path, a.base]);
   git(path, ['remote', 'add', 'origin', origin]);
@@ -173,9 +174,9 @@ function createControl(c, a, dir) {
   return { base, tmp, artifacts };
 }
 
-export function readBlock(c, step, artifact) {
+export function readBlock(c, step, artifact, handoff = undefined) {
   const status = recordHarnessBlock({ state: c.config.state, runState: c.runState, runId: c.runId,
-    dag: c.dag, issue: Number(c.issue), step, artifact });
+    dag: c.dag, issue: Number(c.issue), step, artifact, handoff });
   requireThat(status === EXIT.pass, 'Harness reported an environment or tool block', status);
   const block = readJson(join(c.runState, 'harness-block.json'));
   return block?.step === step && block.kind === 'task' ? block : undefined;
@@ -205,7 +206,7 @@ export function attempt(args) {
     const dir = join(r.runState, 'attempts', id);
     const a = readJson(join(dir, 'state.json'));
     requireThat(ledger?.active === id && !ledger.result && a?.gatePassed, 'CI publication requires the active gated candidate');
-    if (a.delivered || r.config.deliverIntegrated || r.config.branchCI || lstat(join(r.config.lanePath, 'hooks', 'deliver.sh'))) return;
+    if (cliCorrection(r) || a.delivered || r.config.deliverIntegrated || r.config.branchCI || lstat(join(r.config.lanePath, 'hooks', 'deliver.sh'))) return;
     const log = message => writeFileSync(join(dir, 'ci.log'), message ?? '', { flag: 'a' });
     try { return startCI(r, a.candidate, a.base, log); }
     catch (error) { log(`\n${error.message}\n`); throw error; }
@@ -224,6 +225,11 @@ export function attempt(args) {
 }
 
 function advance(c, id) {
+  const correction = cliCorrection(c);
+  const correctionBrief = correction ? `Code-only correction for a reviewed experiment FAIL (report ${correction.reportDigest}, base ${correction.base}). Fix only the confirmed CLI defect and add or update its regression test. Do not perform host work or deliver the original issue. Read cli-correction.json for the exact scope and reviewed-fail.md for evidence.` : '';
+  const report = correction && readBytes(join(c.runState, 'reviewed-fail.md'), c.config.reportLimit + 1);
+  requireThat(!correction || evidenceDigest(report) === correction.reportDigest, 'Reviewed CLI correction report changed', EXIT.unavailable);
+  const correctionFiles = correction ? { 'cli-correction.json': JSON.stringify(correction, null, 2), 'reviewed-fail.md': report } : {};
   const prepared = readJson(join(c.runState, 'prepared.json'));
   requireThat(prepared && directory(c.path), 'Run has not been prepared');
   const ledgerFile = join(c.runState, 'attempt-ledger.json');
@@ -322,7 +328,7 @@ function advance(c, id) {
     }
   }
   const experimentEnv = { REVALIDATE: String(ledger.revalidate) };
-  const branchCI = c.config.branchCI && !a?.delivered && !lstat(join(c.config.lanePath, 'hooks', 'deliver.sh'));
+  const branchCI = c.config.branchCI && !a?.delivered && (correction || !lstat(join(c.config.lanePath, 'hooks', 'deliver.sh')));
   function stageQa(evidence = {}, assertionChanged = false) {
     const qa = join(c.sessions, 'qa');
     for (const name of [qaAnswer, qaSummary, 'acceptance-plan.json', 'ci.log', 'experiment.sh', ...probeQaFiles]) rmSync(join(qa, name), { force: true });
@@ -332,7 +338,7 @@ function advance(c, id) {
     const statRange = a.delivered ? [`${a.delivered.commit}^`, a.delivered.commit] : [`${a.base}...${a.candidate}`];
     const stat = git(c.path, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--stat=75,55,12', ...statRange]);
     const files = { 'issue.json': issue, 'gate.log': gateLog, 'diff.md': diff, 'experiment.log': read('experiment.log'), ...evidence,
-      [qaSummary]: qaIndex(stat, diff.toString('utf8'), gateLog.toString('utf8'), ledger.diagnostics, a.delivered) };
+      [qaSummary]: qaIndex(stat, diff.toString('utf8'), gateLog.toString('utf8'), ledger.diagnostics, a.delivered), ...correctionFiles };
     if (branchCI) files['ci.log'] = read('ci.log');
     if (a.experimentPlan !== 'skip' && (c.config.repair || a.splitProbe) && lstat(join(dir, 'experiment.sh'))) files['experiment.sh'] = read('experiment.sh');
     const hasProbe = Object.hasOwn(evidence, 'experiment-evidence.json');
@@ -344,14 +350,14 @@ function advance(c, id) {
       ' Use the original criteria in issue.json. Audit experiment-evidence.json, the script snapshots and both control outputs. Verify that the controls independently exercise the original criteria, any repair addresses the recorded failure, and the final assertion tests the issue criteria without weakening them.' : '';
     const assertionNotice = assertionChanged ? ' The assertion changed during repair. Compare both versions against the issue criteria.' : '';
     a.qaEvidence = Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, evidenceDigest(bytes)]));
-    a.auditQaEvidence = hasProbe || branchCI;
+    a.auditQaEvidence = Boolean(correction || hasProbe || branchCI);
     const ciNotice = branchCI ? ' Read ci.log for the passing branch build and exact-candidate artifact links.' : '';
     const subject = a.delivered
       ? `There is no candidate to review. The implementer claims that commit ${a.delivered.commit} already delivered this issue: ${a.delivered.summary} ` +
         `The checkout is the current base ${a.base}; diff.md shows only the claimed commit. Treat the claim as unverified. ` +
         'Check every original acceptance criterion in issue.json against the checkout, with evidence for each. PASS closes the issue without a new change. ' +
         'Return FAIL and name the gap if any criterion is unmet, or if evidence that the issue requires is missing.'
-      : 'Review the unchanged candidate and private evidence.';
+      : correction ? `${correctionBrief} Reject changes outside that scope or a test that does not regress on the uncorrected CLI.` : 'Review the unchanged candidate and private evidence.';
     const qaDir = stageHandoff(c, a.base, qa, 'qa', `${subject}${ciNotice}${audit}${assertionNotice} Finish with VERDICT: PASS, VERDICT: FAIL, or a structured BLOCKED verdict.`, files);
     return progress('experiment_checked', { passed: true, repair: false, qa_dir: qaDir });
   }
@@ -366,7 +372,7 @@ function advance(c, id) {
     const canImplement = !ledger.revalidate && ledger.count < c.config.max;
     const issue = canImplement ? readFile(join(c.runState, 'issue.json')) : undefined;
     let hold;
-    if (canImplement && c.config.acceptancePlanning) {
+    if (canImplement && c.config.acceptancePlanning && !correction) {
       const body = json(issue)?.body;
       requireThat(typeof body === 'string', 'Missing acceptance planning issue snapshot', EXIT.unavailable);
       const plan = acceptancePlan(body);
@@ -381,10 +387,14 @@ function advance(c, id) {
       sandbox_mode: c.config.sandbox, impl_model: '', qa_model: '', ...models };
     for (const log of logs) put(log, '');
     rmSync(join(c.runState, 'harness-block.json'), { force: true });
+    rmSync(join(c.runState, blockRejectionFile), { force: true });
     const implementationDir = join(c.sessions, 'implement');
     const stagedGateLog = join(implementationDir, 'gate.log');
     rmSync(stagedGateLog, { force: true });
     rmSync(join(implementationDir, 'proposal.patch'), { force: true });
+    rmSync(join(implementationDir, 'previous-issue-body.md'), { force: true });
+    rmSync(join(implementationDir, issueCommentFile), { force: true });
+    let implementationBase;
     if (implement) {
       const priorGate = ledger.result?.stage === 'gate' && identifier.test(ledger.active);
       const prior = ledger.diagnostics ? `\nPrevious rejection\n${ledger.diagnostics}\n` : '';
@@ -408,22 +418,33 @@ function advance(c, id) {
       }
       const gateLogNote = priorGate ? '\nThe full rejected attempt log is staged alongside this brief as `gate.log`.\n' : '';
       const { l2Proposal } = ledger;
-      const proposal = l2Proposal && readBytes(join(c.sessions, 'l2', 'proposal.patch'), artifactLimit);
-      const base = l2Proposal?.base;
-      if (base) {
-        requireThat(oid.test(base) && branch(c) === c.branch, 'Cannot start the whole L2 candidate on the reserved branch', EXIT.unavailable);
-        git(c.path, ['reset', '--hard', base]);
+      const retained = !ledger.active && !l2Proposal && retainedProposal(c, issue);
+      const proposal = l2Proposal ? readBytes(join(c.sessions, 'l2', 'proposal.patch'), artifactLimit) : retained?.patch;
+      implementationBase = l2Proposal?.base;
+      if (implementationBase) {
+        requireThat(oid.test(implementationBase) && branch(c) === c.branch, 'Cannot start the whole L2 candidate on the reserved branch', EXIT.unavailable);
+        git(c.path, ['reset', '--hard', implementationBase]);
         git(c.path, ['clean', '-fd']);
       }
-      const proposalNote = !proposal ? '' : '\nL2 proved `proposal.patch`, staged next to this brief. ' +
-        (base ? `This checkout was reset to the proof base ${base} (origin/${c.config.base} at L2 staging). ` : '') +
-        'Apply the patch from the issue worktree, review it against the issue, and commit the candidate.\n';
-      const brief = `${c.config.repo}#${c.issue} against origin/${c.config.base}.\n\n${issue}${release}\nImplementation attempt ${ledger.count + 1} of ${c.config.max}. Commit the candidate in this checkout.\n${proposalNote}${prior}${gateLogNote}`;
-      begin.implementation_dir = stageHandoff(c, base ?? prepared.base_commit, implementationDir, 'impl', 'Read implementation.md and commit your candidate. Report unavailable prerequisites with a structured BLOCKED verdict.',
-        { 'implementation.md': brief, ...(proposal && { 'proposal.patch': proposal }) });
+      const changedBody = retained && retained.previousBody !== undefined;
+      let proposalNote = '';
+      if (retained) {
+        proposalNote = `\nReference only: \`proposal.patch\` contains work from blocked run ${retained.runId}, based on ${retained.base}.\n` +
+          `That run reported BLOCKED ${retained.kind}: ${retained.summary}\n` +
+          'The patch has not been proved or applied. Stay on the current base and adapt or discard it against the current issue.\n' +
+          (changedBody ? 'The issue body changed; compare `previous-issue-body.md` with the current issue JSON above.\n' : '');
+      } else if (proposal) {
+        proposalNote = '\nL2 proved `proposal.patch`, staged next to this brief. ' +
+          (implementationBase ? `This checkout was reset to the proof base ${implementationBase} (origin/${c.config.base} at L2 staging). ` : '') +
+          'Apply the patch from the issue worktree, review it against the issue, and commit the candidate.\n';
+      }
+      const brief = `${c.config.repo}#${c.issue} against origin/${c.config.base}.\n\n${correctionBrief ? `${correctionBrief}\n\n` : ''}${issue}${release}\nImplementation attempt ${ledger.count + 1} of ${c.config.max}. Commit the candidate in this checkout.\n${proposalNote}${prior}${gateLogNote}`;
+      begin.implementation_dir = stageHandoff(c, implementationBase ?? prepared.base_commit, implementationDir, 'impl', 'Read implementation.md and commit your candidate. Report unavailable prerequisites with a structured BLOCKED verdict.',
+        { 'implementation.md': brief, ...correctionFiles, ...(proposal && { 'proposal.patch': proposal }),
+          ...(changedBody && { 'previous-issue-body.md': retained.previousBody }) });
       if (priorGate) copyFileSync(join(c.runState, 'attempts', ledger.active, 'gate.log'), stagedGateLog);
     }
-    a = { phase: 'begun', begin, revalidateFrom: (c.config.deliverIntegrated || c.config.gateReuse) && ledger.revalidate ? ledger.active : undefined };
+    a = { phase: 'begun', begin, implementationBase, revalidateFrom: (c.config.deliverIntegrated || c.config.gateReuse) && ledger.revalidate ? ledger.active : undefined };
     if (!begin.validate) {
       a.phase = 'rejected';
       a.rejection = hold ? { stage: 'acceptance_planning', blocked: true, summary: hold }
@@ -472,12 +493,18 @@ function advance(c, id) {
         }
         requireThat(exitCode === '0', 'Implementation agent did not complete', EXIT.unavailable);
         readArtifact();
-        const block = readBlock(c, 'implement', artifact);
-        if (block) return reject('harness_blocked', block.summary, '', true);
+        try {
+          const block = readBlock(c, 'implement', artifact, a.begin.implementation_dir);
+          if (block) return reject('harness_blocked', block.summary, '', true);
+        } catch (error) {
+          if (error instanceof InvalidIssueComment) return reject('implement', error.message);
+          throw error;
+        }
         const delivered = parseDelivered(readArtifact());
         if (delivered?.malformed) {
           return reject('implement', 'Malformed DELIVERED verdict: expected the full 40-character commit and one public-safe reason of at most 500 characters.');
         }
+        if (delivered && correction) return reject('implement', 'A CLI correction requires a new scoped candidate and regression test.');
         if (delivered && c.upgrade) return reject('implement', 'A kit upgrade run must commit the authorized update.');
         if (delivered) a.delivered = delivered;
       }
@@ -529,6 +556,10 @@ function advance(c, id) {
       requireThat(paths.status === 0, 'Could not inspect changed paths', EXIT.unavailable);
       put('paths', paths.stdout);
       const names = paths.stdout.toString('utf8').split('\0').slice(0, -1);
+      if (correction && (names.length !== 2 || !names.includes(correction.source) || !names.includes(correction.test) ||
+          names.some(name => !/^100(?:644|755) blob /.test(git(c.path, ['ls-tree', 'HEAD', '--', name]))))) {
+        return reject('inspect', 'The CLI correction must change exactly the reviewed source and regression-test files, both regular files.');
+      }
       if (a.delivered) {
         const { commit } = a.delivered;
         if (names.length) return reject('inspect', 'The implementer reported the issue as already delivered but also committed changes.');
@@ -570,7 +601,7 @@ function advance(c, id) {
         return rejectWithControl('gate', failure ? `${failure} rejected the candidate.` : 'Gate changed the validated checkout.', details);
       }
       a.gateChecks = reuse?.evidence();
-      const inline = c.config.inline && !a.delivered;
+      const inline = c.config.inline && !a.delivered && !correction;
       a.splitProbe = inline && c.config.experimentProtocol === 'split-v1';
       requireThat(!a.splitProbe || !c.config.experimentLiveHost, 'Split inline experiments do not run live-host probes');
       const purpose = a.splitProbe ? probeInstructions : 'Prepare the inline experiment evidence as instructed by the lane.';
@@ -718,19 +749,20 @@ function advance(c, id) {
         // Also honor evidence staged by older versions (only for split probes).
         if (a.auditQaEvidence ?? a.qaEvidence) checkEvidence();
       }
-      const result = call('qa-verify', 'qa.log', {
+      const result = correction ? { status: EXIT.pass, output: '' } : call('qa-verify', 'qa.log', {
         QA_VERDICT: verdict, HARNESS_ARTIFACT: corrected ? join(qaDir, qaAnswer) : artifact,
       }, 'verify-qa');
       if (!unchanged(c, a)) return changed();
       if (result.status === EXIT.reject) return reject('verify-qa', `QA verification hook vetoed the candidate (${verdict}).`, read('qa.log'));
       const override = !qaDecision(result.output, ['VERDICT: PASS']).problem;
-      if (verdict === 'VERDICT: FAIL' && !override) return reject('verify-qa', 'QA rejected the candidate (VERDICT: FAIL).', read('qa.log'));
+      if (verdict === 'VERDICT: FAIL' && (correction || !override)) return reject('verify-qa', 'QA rejected the candidate (VERDICT: FAIL).', read('qa.log'));
       return progress('qa_verified', { passed: true, ...noCorrection });
     }
     case 'deliver':
     case 'deliver-integrated': {
       const integrated = c.step === 'deliver-integrated';
       requireThat(!integrated || c.config.deliverIntegrated, 'deliver-integrated requires DELIVER_INTEGRATED=true');
+      if (correction && a.phase === 'landed') return emit({ commit: a.commit });
       requirePhase(a, integrated ? 'integrated' : 'qa_verified');
       try {
         requireThat(unchanged(c, a), 'Checkout changed after QA', EXIT.reject);
@@ -739,9 +771,11 @@ function advance(c, id) {
           a.commit = a.delivered.commit;
           return progress('landed', { commit: a.commit });
         }
-        if (c.config.deliverIntegrated || lstat(join(c.config.lanePath, 'hooks', 'deliver.sh'))) {
+        if (!correction && (c.config.deliverIntegrated || lstat(join(c.config.lanePath, 'hooks', 'deliver.sh')))) {
           // Overrides own the remote idempotency, base race and landing check.
           // They may have to resume activation after already moving the base.
+          // Unlike pr-ci, a custom hook may have no push journal of its own.
+          writeJson(join(c.runState, 'custom-delivery-started'), { attempt: id });
           const result = hook(c, 'deliver', { required: c.config.deliverIntegrated, env: integrated
             ? { ...hookEnv(), TMPDIR: tmp(), APPROVED_ATTEMPT_DIR: a.approvedAttemptDir }
             : { ...hookEnv(), TMPDIR: tmp() } });
@@ -751,7 +785,11 @@ function advance(c, id) {
           requireThat(oid.test(a.commit), 'Custom delivery must return a confirmed commit on the final stdout line', EXIT.unavailable);
         } else {
           const evidence = a.inlineEvidence ? `Candidate \`${a.candidate}\`: ${a.inlineEvidence}` : undefined;
+          const receipt = join(c.runState, 'cli-correction-landing.json');
+          const intent = { candidate: a.candidate, branch: branchCI ? `${c.branch}-${a.candidate}` : c.branch, base: a.base };
+          if (correction) writeJson(receipt, intent);
           a.commit = land(c, a.candidate, a.base, message => append('ci.log', message), undefined, evidence, id);
+          if (correction) writeJson(receipt, { ...intent, commit: a.commit });
         }
         return progress('landed', { commit: a.commit });
       } catch (error) {

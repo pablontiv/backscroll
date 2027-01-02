@@ -6,6 +6,7 @@ import { EXIT, KitError, positive, requireThat, text } from './runtime.mjs';
 import { context, emit, json, oid, readJson, writeJson } from './lane.mjs';
 import { gitEnv, withRun } from './delivery.mjs';
 import { emitProgress } from './progress.mjs';
+import { cliCorrection } from './experiment-repair.mjs';
 
 const pending = ['EXPECTED', 'PENDING', 'QUEUED', 'IN_PROGRESS', 'REQUESTED', 'WAITING'];
 const failed = ['ACTION_REQUIRED', 'CANCELLED', 'FAILURE', 'NEUTRAL', 'SKIPPED', 'STALE', 'STARTUP_FAILURE', 'TIMED_OUT'];
@@ -486,7 +487,9 @@ function prSession(c, candidate, base, log, io, clock) {
     } else publishHead();
     if (!pr) {
       const result = gh(prArgs('create', '--base', config.base, '--head', branch, ...(draft ? ['--draft'] : []),
-        '--title', `Delivery for issue #${c.issue}`, '--body', `Implements ${config.repo}#${c.issue} via ${config.name} delivery.`), { allowFailure: true });
+        '--title', cliCorrection(c) ? `CLI correction for experiment #${c.issue}` : `Delivery for issue #${c.issue}`,
+        '--body', cliCorrection(c) ? `Code-only correction for the reviewed FAIL on ${config.repo}#${c.issue}. The issue remains open for a fresh experiment.` :
+          `Implements ${config.repo}#${c.issue} via ${config.name} delivery.`), { allowFailure: true });
       if (result.status !== 0) log(result.stderr);
       pr = findPR();
       valid(pr, 'Could not confirm a delivery PR');
@@ -789,7 +792,9 @@ function runCI(c, candidate, base, log, io, branchOnly, evidence, approvedAttemp
     io.sleep(Math.min(15000, Math.max(0, started() - io.now())));
   }
   currentBase();
-  const result = gh(prArgs('merge', String(pr), '--squash', '--delete-branch', '--match-head-commit', candidate), { cwd: c.runState, allowFailure: true });
+  const result = gh(prArgs('merge', String(pr), '--squash', '--delete-branch', '--match-head-commit', candidate,
+    ...(cliCorrection(c) ? ['--subject', `CLI correction for experiment #${c.issue}`, '--body', 'Code-only correction; a fresh experiment is required.'] : [])),
+  { cwd: c.runState, allowFailure: true });
   if (result.status !== 0) log(result.stderr);
   const snapshot = view(); // exactly one bounded read-back, even on an ambiguous failure
   if (snapshot.state === 'OPEN') currentBase();

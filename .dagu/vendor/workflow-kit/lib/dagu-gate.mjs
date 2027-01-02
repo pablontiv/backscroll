@@ -8,7 +8,6 @@ import { parseEnv } from 'node:util';
 import { gitRun } from './delivery.mjs';
 import { publicationRelease } from './kit-admission.mjs';
 import { oid } from './lane.mjs';
-import { auditLaneNotices } from './notice-audit.mjs';
 import { experimentChild } from './operational-dags.mjs';
 import { auditRetention } from './retention.mjs';
 import { directory, EXIT, KitError, lstat, options, pin, requireThat, run, text, withTemporaryDaguHome } from './runtime.mjs';
@@ -72,11 +71,11 @@ const isDaguDocPath = path => path.startsWith('.dagu/') && path.endsWith('.md');
 // the entrypoint name from the filename, so also identify renamed copies by
 // distinctive steps or, for single-step adapters, their actual dispatch.
 const sharedRoots = new Map(Object.entries({
-  dispatch: ['refresh_clones', 'rca_reconcile'], delivery: ['resolve_lane', 'reserve', 'route_settle'],
+  dispatch: ['refresh_clones', 'dispatch_jobs'], delivery: ['resolve_lane', 'reserve', 'route_settle'],
   job: ['resolve_lane_job', 'execute'],
   'delivery-next': [], escalation: ['select_work', 'route_work', 'collect_notices'],
-  'dag-rca': ['collect', 'analyze', 'publish_retained'], 'dag-ladder': [],
-  'issue-hygiene': ['collect', 'plan', 'apply'], 'lane-release': ['activate_or_recover', 'checkout'],
+  'dag-ladder': [],
+  'issue-hygiene': ['collect', 'plan', 'apply'],
   'prepare-kit': [], 't3-notice': ['send', 'publish_receipt'], 't3-notice-collect': [],
 }));
 const adapterRoots = new Map([
@@ -84,16 +83,12 @@ const adapterRoots = new Map([
   ['prepare-kit', /\/src\/prepare-kit\.mjs\b/],
   ['t3-notice-collect', /\bdag:\s*escalation\s+params:\s+KIND:\s*collect\b/],
 ]);
-const migrationExceptions = new Set(['lane-triage', 'dag-rca-canary', 'selven', 'selven-experiment', 'antojea',
-  'dotfiles-experiment', 'backscroll-experiment', 'homeserver-host-update', 'homeserver-mobile-runner-watch',
-  'homeserver-thinpool-watch', 'homeserver-guest-os-watch', 'homeserver-dns-watch', 'homeserver-reconciliation-watch']);
 
 function sharedDagCopy(path, yaml, lane) {
   const filename = path.slice('.dagu/'.length).replace(/\.ya?ml$/, '');
   const root = yaml.replace(/^\uFEFF/, '').split(/^---[\t ]*(?:#.*)?\r?$/m)
     .find(doc => doc.split(/\r?\n/).some(line => !/^[\t ]*(?:#.*)?$/.test(line))) ?? '';
   const name = /^name:\s*["']?([\w-]+)["']?\s*(?:#.*)?$/m.exec(root)?.[1];
-  if (migrationExceptions.has(filename) && (!name || name === filename)) return;
   for (const identity of [filename, name]) if (sharedRoots.has(identity)) return identity;
   const ids = new Set([...root.matchAll(/^[\t ]*-\s+id:\s*["']?([\w-]+)["']?[\t ]*(?:#.*)?$/gm)].map(match => match[1]));
   for (const [shared, markers] of sharedRoots) {
@@ -168,8 +163,6 @@ async function runTests(root, env, tests, isolated, jobs, check) {
 async function checkCandidate(root, expected, env, staged, base, jobs, allTests = false) {
   const fail = message => { throw new KitError(EXIT.reject, message); };
   const file = path => join(root, path);
-  const notices = auditLaneNotices(root);
-  if (!notices.ok) fail(notices.violations.map(({ file, line, reason }) => `${file}:${line}: ${reason}`).join('\n'));
   function check(program, args) {
     console.log('==>', program, ...args);
     const result = run(program, args, { cwd: root, env, stdio: ['ignore', 'inherit', 'inherit'] });

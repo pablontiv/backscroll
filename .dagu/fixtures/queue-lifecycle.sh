@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Bridge the v1 offline fixture state to the kit's reservation and attempt ledger.
+# Bridge the v1 offline close fixture to the kit's reservation and attempt ledger.
 set -euo pipefail
+[[ ${1:-} == close ]] || exit 64
 : "${SNAPSHOT:?queue fixture required}" "${ISSUE_STATE:?queue fixture required}"
 cli="$REPO_ROOT/.dagu/vendor/workflow-kit/cli.mjs"
 fixture="$RUN_STATE"
@@ -19,14 +20,9 @@ printf '%s\n' "$RUN_ID" >"$state/reservations/$ISSUE_NUM"
 name="issue-$ISSUE_NUM-$RUN_ID"
 printf '{"issue":"%s","path":"%s","branch":"backscroll/%s","checkout":"standalone"}\n' \
   "$ISSUE_NUM" "$root/.dagu/worktrees/$name" "$name" >"$run/reservation.json"
-case "$1" in
-  escalate) printf '{"count":3,"result":{"outcome":"exhausted","stage":"qa"}}\n' ;;
-  close) printf '{"result":{"outcome":"pass","commit":"%s"}}\n' "$LANDED_COMMIT" ;;
-  *) exit 64 ;;
-esac >"$run/attempt-ledger.json"
-# This fixture exercises issue state transitions. The escalation notification
-# already ran in this simulated run.
-printf 'true\n' >"$run/escalation-notified.json"
+# Match the live body returned by the factory fixture.
+jq -n --argjson number "$ISSUE_NUM" '{number: $number, body: ""}' >"$run/issue.json"
+printf '{"result":{"outcome":"pass","commit":"%s"}}\n' "$LANDED_COMMIT" >"$run/attempt-ledger.json"
 
 # Extend the fixture's gh stub for the kit's authenticated comment read-back.
 export FIXTURE_GH
@@ -42,4 +38,4 @@ esac
 GH
 chmod +x "$fixture/bin/gh"
 export PATH="$fixture/bin:$PATH"
-exec node "$cli" delivery "$1" --lane "$fixture/lane.env"
+exec node "$cli" delivery close --lane "$fixture/lane.env"

@@ -1,8 +1,14 @@
 # __LANE__ experiment runner
 
-Use the disposable checkout and local fixtures to test one falsifiable
-question from the staged issue. Keep probes offline and describe the observed
-result, controls, and limitations.
+Test one falsifiable question from the staged issue. Keep probes in this
+lane's disposable environment, offline for external services. Test device
+behavior only on the physical test device through the lane's real device entry
+point; a fake VM, mock, fixture, recorded replay, simulator or emulator never
+answers a device question. If the real device is unavailable, busy or not
+authorized, report it with `VERDICT: BLOCKED env: <reason>` and never substitute an
+offline stand-in. Choose the method, retry on owned
+resources as needed, and describe the observed result, controls, limitations,
+and verified or outstanding cleanup.
 
 Write the report at the supplied path, using LF and at most 12,000 bytes.
 Start with one of `VERDICT: PASS`, `VERDICT: FAIL`, or

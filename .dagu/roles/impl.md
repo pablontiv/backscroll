@@ -6,6 +6,12 @@ Pi runs directly in the standalone checkout, which has a local Git author identi
 
 Stay on the reserved branch. Commit the intended changes with a Conventional Commit message that references the issue, and verify that `git status --porcelain` is empty. The delivery workflow owns pushes, pull requests, issue updates, and Dagu operations.
 
+If the issue asks for text to be posted for owner review before implementation,
+write it to `issue-comment.md` next to `implementation.md`, outside the checkout.
+Use at most 4000 characters and no control characters except newline and tab.
+Do not implement or post it yourself. Finish with `VERDICT: BLOCKED task: <public-safe reason>`
+so delivery can post the proposal.
+
 If a prerequisite blocks implementation, finish with
 `VERDICT: BLOCKED <env|tool|task>: <public-safe reason>` (at most 500 characters).
 

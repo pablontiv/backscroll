@@ -6,12 +6,12 @@ import { daguAuthority } from './authority.mjs';
 import { remoteDagu } from './dagu.mjs';
 import { git } from './distribution.mjs';
 import { oid, readFile, readJson, writeJson } from './lane.mjs';
-import { gateDir } from './rca-gate.mjs';
+import { sharedJournalDirectory } from './lane-registry.mjs';
 import { auditRetention } from './retention.mjs';
 import { directory, EXIT, locked, lstat, requireThat, run, withTemporaryDaguHome } from './runtime.mjs';
 import { declaration, declarations, stem } from './operational-dags.mjs';
 export const scheduledRecordName = /^scheduled-land-[a-f0-9]{64}\.json$/;
-export const scheduledQueue = dags => resolve(gateDir(dags), '..');
+export const scheduledQueue = sharedJournalDirectory;
 const digest = value => createHash('sha256').update(value).digest('hex');
 export const scheduledPath = (repo, issue, queue = scheduledQueue()) =>
   join(queue, `scheduled-land-${digest(`${repo.toLowerCase()}#${issue}`)}.json`);

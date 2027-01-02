@@ -1,12 +1,12 @@
 import { accessSync, constants, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { atomicWrite, checked, directory, EXIT, KitError, locked, lstat, options, requireThat, run, text } from './runtime.mjs';
+import { atomicWrite, checked, directory, EXIT, KitError, locked, lstat, options, positive, repoSlug, requireThat, run, text } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { parseEnv } from 'node:util';
-import { discoverLanes } from './lane-registry.mjs';
+import { blockPrivacyEvent } from './block-rejection.mjs';
+import { dagsDirectory, discoverLanes, retiredWorkflowName, sharedJournalDirectory } from './lane-registry.mjs';
 import { loadRouting, resolveRoute } from './routing.mjs';
-import { admit, gateDir, recordDeferredIncident, validateAttemptRecord } from './rca-gate.mjs';
 import { remoteDagu } from './dagu.mjs';
 import { readJson, writeJson } from './lane.mjs';
 import { collectNotices, decodeNotice, noticeId, relayedRecipient, relayNotice, runAttempt } from './notice-relay.mjs';
@@ -14,6 +14,30 @@ import { collectNotices, decodeNotice, noticeId, relayedRecipient, relayNotice, 
 const counter = /^[1-9][0-9]{0,8}$/;
 // The ID becomes a positional CLI argument on reuse, not an option.
 const threadId = /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/;
+const relayId = /^notice-[0-9a-f]{48}$/;
+const relayReceipts = () => join(process.env.DAGU_HOME || join(homedir(), '.dagu'), 't3-notices');
+const issueUrl = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/[1-9]\d*$/;
+
+/** Canonical issue URLs from the authority's confirmed worker L3 receipts. */
+export function confirmedRelayedL3Issues() {
+  const dir = relayReceipts();
+  const issues = new Set();
+  try {
+    if (!lstat(dir)) return issues;
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith('.json') || !relayId.test(basename(name, '.json'))) continue;
+      const receipt = readJson(join(dir, name));
+      if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) throw new Error('Invalid relay receipt');
+      if (receipt.l3Issue === undefined) continue;
+      if (typeof receipt.l3Issue !== 'string' || !issueUrl.test(receipt.l3Issue) ||
+          typeof receipt.thread !== 'string' || !threadId.test(receipt.thread)) throw new Error('Invalid L3 receipt');
+      issues.add(receipt.l3Issue.toLowerCase());
+    }
+    return issues;
+  } catch (error) {
+    throw new KitError(EXIT.transient, 'Cannot read authority T3 notice receipts', { cause: error });
+  }
+}
 
 function executableStat(path) {
   try {
@@ -107,15 +131,14 @@ function startedThread(stdout) {
 function recoveryProject(config) {
   // A worker-specific DAGU_HOME can be empty. The original registrations
   // remain in the operator's default Dagu home after the server moves.
-  for (const dags of new Set([dirname(dirname(gateDir())), join(homedir(), '.dagu/dags')])) {
+  for (const dags of new Set([dagsDirectory(), join(homedir(), '.dagu/dags')])) {
     const lane = discoverLanes(dags).find(lane => lane.env.GH_REPO?.toLowerCase() === config.repo.toLowerCase());
     if (lane) return lane.root;
   }
   return realpathSync(config.root);
 }
 
-// The status backlog is independent of RCA admission and of the model that
-// diagnoses it. T3 acknowledges the message without waiting for an agent turn.
+// T3 acknowledges backlog notices without waiting for an agent turn.
 export function recoveryStatusNotice({ queue, config, identity }, status, body,
   { subject, title, legacyIdentity = identity, observeOnly = false, receiptLabel = 'RCA informational receipt', recipientReceipt = false }, relayed = false) {
   if (!relayed && remoteDagu()) {
@@ -298,32 +321,28 @@ function recipientFrom(receipt) {
 }
 
 const experimentDecision = 'experiment-decision';
-const rcaRecovery = 'rca-recovery';
-// `Approval: none` withholds writes, not diagnosis.
-const readOnlyDiagnosis = 'Start read-only diagnosis now and verify live state without operator confirmation: ' +
-  'read files, logs, GitHub and Dagu runs, and inspect hosts with read-only commands, including over SSH.';
-const writesOnly = 'These limits restrict writes, not read-only checks.';
-const rcaLimits = 'This notice does not authorize changes. A retry, fix or enrollment requires the applicable execution profile and existing RCA authority.';
+// `Approval: none` withholds execution authority, not diagnosis.
+const readOnlyDiagnosis = 'Start diagnosis now and verify live state without operator confirmation: ' +
+  'read files, logs, GitHub and Dagu runs, and inspect hosts, including over SSH.';
+const writesOnly = 'Keep authoritative and live state unchanged. Temporary effects on owned resources within the authorized targets are allowed; respect explicit limits and verify cleanup.';
 // On legacy lanes these are the Research instances. On unified lanes this
 // filters the resolved destination, not the scope of the handoff. The purpose
 // still determines the target and limits; an instance ID never grants authority.
 const researchInstances = new Set(['claudeAgent', 'antigravity', 'codex']);
 
-function classifyNotice(purpose, rcaLabel, legacy) {
+function classifyNotice(purpose) {
   if (purpose === experimentDecision) return {
-    role: legacy ? 'notify' : 'handoff', target: legacy ? 'orchestrator' : 'research',
+    role: 'handoff', target: 'research',
     goal: 'Advise whether the published PASS warrants filing an implementation issue.',
-    limits: 'Decision only. Do not file an issue or make changes. Report a recommendation to the operator; any execution needs separate authority and the applicable execution profile.',
+    limits: 'Decision only. Do not file an issue or make authoritative changes. Report a recommendation to the operator; any execution needs separate authority and the applicable execution profile.',
   };
   return {
-    role: rcaLabel ? 'rca' : 'notify', target: 'orchestrator', goal: 'Investigate the Dagu notice.',
-    limits: rcaLabel
-      ? rcaLimits
-      : 'Investigate only; this notice does not authorize changes.',
+    role: 'notify', target: 'orchestrator', goal: 'Investigate the Dagu notice.',
+    limits: 'Investigate only; this notice does not grant execution authority.',
   };
 }
 
-function stageNotice({ project, title, laneName, repo, dag, runId, issue, rcaLabel, decision, notice, fallback }) {
+function stageNotice({ project, title, laneName, repo, dag, runId, issue, decision, notice, fallback }) {
   let scratch;
   try {
     const script = join(homedir(), '.agents/skills/handoff/scripts/handoff.mjs');
@@ -334,7 +353,7 @@ function stageNotice({ project, title, laneName, repo, dag, runId, issue, rcaLab
     // mention transient paths and belongs in the attachment, not the brief.
     const label = value => /^[\w.-]+(?:\/[\w.-]+)?$/.test(value ?? '') ? value : 'unknown';
     const brief = [
-      `# ${rcaLabel ? `${rcaLabel} ` : ''}Dagu notice`, '',
+      '# Dagu notice', '',
       'From: Dagu via workflow-kit',
       `Target: ${decision.target}`,
       'Result needed by source: no',
@@ -342,7 +361,7 @@ function stageNotice({ project, title, laneName, repo, dag, runId, issue, rcaLab
       `Goal: ${decision.goal}`,
       `State and evidence: Repo ${label(repo)}, DAG ${label(dag)}, run ${label(runId)}, issue #${label(issue)}.`,
       'Inputs: [Full notice](files/notice.txt).',
-      `Plan: ${readOnlyDiagnosis} Read the full notice and verify its evidence.${rcaLabel ? ' Apply dag-rca.' : ''}`,
+      `Plan: ${readOnlyDiagnosis} Read the full notice and verify its evidence.`,
       `Limits: ${decision.limits} ${writesOnly}`,
       'Report: Summarize verified findings and any decision needed from the operator.', '',
     ].join('\n');
@@ -387,10 +406,10 @@ export async function notify(args) {
 // The send step of escalation (also used by queued legacy DAG snapshots).
 function sendRelayed() {
   const { NOTICE_ID: id, NOTICE } = process.env;
-  requireThat(/^notice-[0-9a-f]{48}$/.test(id ?? '') && text(NOTICE), 'notify relayed needs NOTICE_ID and NOTICE');
+  requireThat(relayId.test(id ?? '') && text(NOTICE), 'notify relayed needs NOTICE_ID and NOTICE');
   const { args, message, lane, recovery, host } = decodeNotice(NOTICE);
   if (recovery) {
-    const queue = dirname(gateDir());
+    const queue = sharedJournalDirectory();
     mkdirSync(queue, { recursive: true });
     const delivered = recoveryStatusNotice({ queue, config: recovery.config, identity: recovery.identity },
       recovery.status, recovery.body, recovery.options, true);
@@ -401,12 +420,11 @@ function sendRelayed() {
     }
     return;
   }
-  const dir = join(process.env.DAGU_HOME || join(homedir(), '.dagu'), 't3-notices');
+  const dir = relayReceipts();
   mkdirSync(dir, { recursive: true });
   const source = [];
   if (lane !== undefined) {
-    // The run's copy of lane.env is on the worker. The name depends only on
-    // the content, because the RCA gate compares it between tries.
+    // The run's copy of lane.env is on the worker. File by content for replay.
     const file = join(dir, `lane-${createHash('sha256').update(lane).digest('hex').slice(0, 32)}.env`);
     atomicWrite(file, lane);
     source.push(`--lane=${file}`);
@@ -414,19 +432,17 @@ function sendRelayed() {
   const file = join(dir, `${id}.json`);
   // Old and new run names have different queues. Share the receipt lock, not
   // the queue, so a replay cannot race the T3 write under the other name.
-  locked(`${file}.lock`, () => sendNotice([...args, ...source, '--required'], () => message, { id, host, file }));
+  locked(`${file}.lock`, () => sendNotice([...args, ...source, '--required'], () => message,
+    { id, host, file, lane }));
 }
 
-/** @param {{ id: string, host?: string, file: string } | undefined} [relayed] */
+/** @param {{ id: string, host?: string, file: string, lane?: string } | undefined} [relayed] */
 function sendNotice(args, input, relayed = undefined) {
   const { values } = options(args, { project: { type: 'string' }, title: { type: 'string' },
     'state-file': { type: 'string' }, 'untracked-start-file': { type: 'string' }, 'track-open-thread': { type: 'boolean' }, signature: { type: 'string' },
     'receipt-file': { type: 'string' },
     lane: { type: 'string' }, purpose: { type: 'string' }, required: { type: 'boolean' },
-    'gate-dir': { type: 'string' }, cause: { type: 'string' }, 'run-id': { type: 'string' },
-    dag: { type: 'string' }, issue: { type: 'string' }, repo: { type: 'string' }, 'operator-reason': { type: 'string' },
-    'operator-evidence': { type: 'string' }, 'cause-repo': { type: 'string' }, 'attempt-record': { type: 'string' }, 'retry-incident': { type: 'string' },
-    stop: { type: 'boolean' } });
+    'run-id': { type: 'string' }, dag: { type: 'string' }, issue: { type: 'string' }, repo: { type: 'string' } });
   const { project, title, required, 'state-file': stateArg, 'untracked-start-file': untrackedArg,
     'track-open-thread': trackOpen } = values;
   const cap = process.env.T3_NOTIFY_MAX_SENDS || '5';
@@ -439,40 +455,46 @@ function sendNotice(args, input, relayed = undefined) {
     '--untracked-start-file requires a separate --state-file');
   let message = input();
   requireThat(text(message), 'notify needs a nonempty message on stdin');
-  const [noticeLabel] = message.trimStart().split(/\s/, 1);
-  const rcaNotice = noticeLabel === '[dag-rca]' || noticeLabel === '[dag-rca-agent]';
+  // A queued payload from before retirement must not start a diagnosis thread.
+  requireThat(![`[${retiredWorkflowName}]`, `[${retiredWorkflowName}-agent]`].includes(message.trimStart().split(/\s/, 1)[0]),
+    'Retired failure notice');
   const { purpose } = values;
   const decisionOnly = purpose === experimentDecision;
-  requireThat(purpose === undefined || (decisionOnly && !rcaNotice) || (purpose === rcaRecovery && rcaNotice),
-    'Invalid notice purpose or conflicting RCA label');
-  const decision = classifyNotice(purpose, rcaNotice ? noticeLabel : undefined, process.env.T3_NOTIFY_LEGACY_CLASSIFIER === '1');
+  const privacy = purpose === blockPrivacyEvent;
+  requireThat(purpose === undefined || decisionOnly || privacy, 'Invalid notice purpose');
+  const decision = classifyNotice(purpose);
   const localReceipt = values['receipt-file'];
-  requireThat(!localReceipt || (state && localReceipt !== state && !untracked && required && !rcaNotice && !relayed),
+  requireThat(!localReceipt || (state && localReceipt !== state && !untracked && required && !relayed),
     'An L3 notice receipt needs its own file, a thread state file and --required');
   if (!relayed && remoteDagu()) return relay();
   const receiptFile = relayed?.file ?? localReceipt;
-  /** @type {{ thread?: string, sent?: { input: string, project: string, title?: string, id?: string, at?: string, until?: string } }} */
+  // The relay strips --receipt-file. Match recover.mjs's issue thread state
+  // and its ordinary notice header or explicit privacy event purpose.
+  const issue = values.issue;
+  const repo = relayed?.lane && parseEnv(relayed.lane).GH_REPO?.toLowerCase();
+  const l3Issue = repoSlug.test(repo ?? '') && positive.test(issue ?? '') && state &&
+    (privacy ? basename(state) === `t3-thread-issue-${issue}-privacy` :
+      !purpose && basename(state) === `t3-thread-issue-${issue}` &&
+      message.replace(/^Lane: [^\r\n]+\r?\n\r?\n/, '').toLowerCase().startsWith(`${repo}#${issue} needs pones: `))
+    ? `https://github.com/${repo}/issues/${issue}` : undefined;
+  /** @type {{ thread?: string, l3Issue?: string, sent?: { input: string, project: string, title?: string, id?: string, at?: string, until?: string } }} */
   let receipt = {};
-  const saveReceipt = () => { if (receiptFile) writeJson(receiptFile, receipt); };
+  const saveReceipt = () => {
+    if (receipt.thread && l3Issue) receipt.l3Issue = l3Issue;
+    if (receiptFile) writeJson(receiptFile, receipt);
+  };
   const decisionReceipt = `${experimentDecision}:`;
   const t3 = t3Binary();
   const send = (command, body) => run(t3, command, { input: body, stdio: ['pipe', 'pipe', 'inherit'] });
-  let event;
-  let rca;
-  let rcaRouting;
-  let startedOwner;
-
   function relay() {
     const fields = Object.fromEntries([...message.matchAll(/^[\t ]*(run_id|cause_key):[\t ]*(\S+)/gm)].map(match => match.slice(1)));
-    const { lane, required: _required, 'gate-dir': _gate, 'receipt-file': _receipt, ...rest } = values;
+    const { lane, required: _required, 'receipt-file': _receipt, ...rest } = values;
     if (state) rest['state-file'] = state;
     if (untracked) rest['untracked-start-file'] = untracked;
-    if (!rcaNotice) {
-      rest['run-id'] ??= process.env.RUN_ID;
-      rest.issue ??= process.env.ISSUE_NUM;
-    }
+    rest['run-id'] ??= process.env.RUN_ID;
+    rest.issue ??= process.env.ISSUE_NUM;
     const runId = rest['run-id'] ?? fields.run_id ?? process.env.DAG_RUN_ID;
-    const id = noticeId([runId ?? message, localReceipt ? localReceipt : runAttempt(), project, title, purpose, rest.cause ?? fields.cause_key]);
+    const id = noticeId([runId ?? message, localReceipt ? localReceipt : runAttempt(), project, title, purpose, fields.cause_key]);
     relayNotice(id, {
       args: Object.entries(rest).filter(([, value]) => value !== undefined)
         .map(([key, value]) => value === true ? `--${key}` : `--${key}=${value}`),
@@ -530,16 +552,20 @@ function sendNotice(args, input, relayed = undefined) {
   }
   function deliver() {
     if (receiptFile) receipt = readJson(receiptFile) ?? {};
-    if (receipt.thread) { console.log(receipt.thread); return; }
-    if (rca) message = rca.packet.message;
+    if (receipt.thread) {
+      // A replay can enrich an older confirmed receipt without contacting T3.
+      if (l3Issue && !receipt.l3Issue) saveReceipt();
+      console.log(receipt.thread);
+      return;
+    }
     let notice = message;
     const addContext = line => {
       notice = `${notice}\n\n${line}\n`;
       message = `${message.trimEnd()}\n\n${line}\n`;
     };
-    if (relayed) addContext(`${relayed.host ? `Worker host: ${relayed.host}. ` : ''}Notice receipt: ${relayed.id}`);
+    if (relayed && !privacy) addContext(`${relayed.host ? `Worker host: ${relayed.host}. ` : ''}Notice receipt: ${relayed.id}`);
     let previous = [];
-    if (state && !rca) {
+    if (state) {
       if (untracked) {
         directory(dirname(untracked), { create: true });
         const receipt = lstat(untracked);
@@ -553,7 +579,7 @@ function sendNotice(args, input, relayed = undefined) {
     const [id, count, previousRoute] = previous;
     // Decision receipts acknowledge this one notice; they never grant reuse of a thread.
     if (decisionOnly && threadId.test(id ?? '') && previousRoute?.startsWith(decisionReceipt)) return;
-    let routing = rcaRouting ?? loadRouting(project, values.lane ? parseEnv(readFileSync(values.lane, 'utf8')) : undefined);
+    let routing = loadRouting(project, values.lane ? parseEnv(readFileSync(values.lane, 'utf8')) : undefined);
     const { role } = decision;
     const instanceIds = decision.target === 'research' ? researchInstances : undefined;
     if (instanceIds && !Object.hasOwn(routing.pools, role)) {
@@ -561,7 +587,6 @@ function sendNotice(args, input, relayed = undefined) {
         [...routing.pools.deep ?? [], ...routing.pools.triage ?? []] } };
     }
     const route = resolveRoute(routing, role, { parent: routing.env.ROUTING_PARENT_PROVIDER, instanceIds });
-    if (rcaNotice) addContext(`RCA routing parent for Phase 2: ${route.instanceId}`);
     const routeHash = createHash('sha256').update(JSON.stringify([route.instanceId, route.model, Object.entries(route.options).sort()])).digest('hex');
     const routeKey = decisionOnly ? `${decisionReceipt}${routeHash}` : routeHash;
     // Read under the state file's lock: another notice may have changed it.
@@ -592,30 +617,24 @@ function sendNotice(args, input, relayed = undefined) {
         console.log(id);
         return;
       }
-      addContext(`Previous T3 thread: ${id}`);
+      if (!privacy) addContext(`Previous T3 thread: ${id}`);
     }
     const fallback = `${message.trimEnd()}\n\nTarget: ${decision.target}\nApproval: none\nGoal: ${decision.goal}\nPlan: ${readOnlyDiagnosis}\nLimits: ${decision.limits} ${writesOnly}\n`;
-    const input = stageNotice({ project, title: rca?.packet.title ?? title, laneName: routing.env.LANE_NAME,
-      repo: event?.repo ?? values.repo ?? routing.env.GH_REPO,
-      dag: event?.dag ?? values.dag ?? routing.env.LANE_NAME,
-      runId: event?.runId ?? values['run-id'] ?? process.env.RUN_ID,
-      issue: event?.issue ?? values.issue ?? process.env.ISSUE_NUM,
-      rcaLabel: rcaNotice ? noticeLabel : undefined, decision, notice, fallback });
+    // This L3 event is informational: no handoff, artifacts or diagnosis prompt.
+    const input = privacy ? message : stageNotice({ project, title: title, laneName: routing.env.LANE_NAME,
+      repo: values.repo ?? routing.env.GH_REPO,
+      dag: values.dag ?? routing.env.LANE_NAME,
+      runId: values['run-id'] ?? process.env.RUN_ID,
+      issue: values.issue ?? process.env.ISSUE_NUM,
+      decision, notice, fallback });
     // Recurrence tracking needs the ID even for callers that never reuse a thread.
-    const tracked = state || rca || trackOpen || relayed;
-    const startTitle = sicTitle(rca?.packet.title ?? title);
-    aboutToSend({ input, project: rca?.packet.project ?? project, title: startTitle, at: new Date().toISOString() });
-    rca?.reserve();
-    let result;
-    try {
-      result = run(t3, ['thread', 'start', ...(tracked ? ['--json'] : []), '--title', startTitle,
-        '--provider', route.instanceId, '--model', route.model,
-        ...Object.entries(route.options).flatMap(([key, value]) => ['--option', `${key}=${value}`]), rca?.packet.project ?? project, '-'],
-        { input, stdio: ['pipe', 'pipe', tracked ? 'pipe' : 'inherit'] });
-    } catch (error) {
-      if (['ENOENT', 'EACCES', 'ENOEXEC'].includes(error.cause?.code)) rca?.reserve(false);
-      throw error;
-    }
+    const tracked = state || trackOpen || relayed;
+    const startTitle = sicTitle(title);
+    aboutToSend({ input, project: project, title: startTitle, at: new Date().toISOString() });
+    const result = run(t3, ['thread', 'start', ...(tracked ? ['--json'] : []), '--title', startTitle,
+      '--provider', route.instanceId, '--model', route.model,
+      ...Object.entries(route.options).flatMap(([key, value]) => ['--option', `${key}=${value}`]), project, '-'],
+      { input, stdio: ['pipe', 'pipe', tracked ? 'pipe' : 'inherit'] });
     if (result.stderr) process.stderr.write(result.stderr);
     if (tracked && result.status !== 0) {
       const diagnostics = `${result.stderr}\n${result.stdout}`;
@@ -624,13 +643,12 @@ function sendNotice(args, input, relayed = undefined) {
       // nonzero status could instead mean the start response was lost.
       if (unsupportedJson || result.status === EXIT.usage || /\b(?:ECONNREFUSED|connection refused)\b/i.test(diagnostics) ||
           (relayed && diagnostics.includes('No running T3 Code server uses '))) {
-        rca?.reserve(false);
         aboutToSend(undefined);
       }
       requireThat(!unsupportedJson, 'T3 thread start requires a CLI supporting --json');
       requireThat(result.status !== EXIT.usage, 'Invalid T3 thread start arguments');
     }
-    requireThat(result.status === 0, `T3 ${role} route unavailable (${route.instanceId})${rca ? '' : '; pause and escalate to Pones'}`, EXIT.transient);
+    requireThat(result.status === 0, `T3 ${role} route unavailable (${route.instanceId}); pause and escalate to Pones`, EXIT.transient);
     if (!tracked) {
       process.stdout.write(result.stdout);
       return;
@@ -642,7 +660,7 @@ function sendNotice(args, input, relayed = undefined) {
       // thread or let this incident's fallback perform another start.
       const limit = 1024;
       console.error(`workflow-kit notify: T3 started a thread but returned no usable thread ID; stdout: ${JSON.stringify(stdout.slice(0, limit))}${stdout.length > limit ? ' (truncated)' : ''}`);
-      requireThat(!rca && !receiptFile, `${rca ? 'RCA' : 'T3'} start returned no confirmed thread ID`, EXIT.transient);
+      requireThat(!receiptFile, 'T3 start returned no confirmed thread ID', EXIT.transient);
       if (untracked) atomicWrite(untracked, decisionOnly ? `${decisionReceipt} started\n` : 'started\n');
       return;
     }
@@ -650,8 +668,7 @@ function sendNotice(args, input, relayed = undefined) {
     confirmed(startedId);
 
     function confirmed(id) {
-      if (rca) startedOwner = { identity: rca.identity, project: rca.packet.project, id };
-      else if (state) atomicWrite(state, `${id}\n1\n${routeKey}\n`);
+      if (state) atomicWrite(state, `${id}\n1\n${routeKey}\n`);
       if (lastFile) {
         const signatures = known.find(entry => entry.id === id)?.signatures ?? [];
         if (values.signature && !signatures.includes(values.signature)) signatures.push(values.signature);
@@ -667,91 +684,13 @@ function sendNotice(args, input, relayed = undefined) {
     }
   }
   function deliverLocked() {
-    if (rca || !state) return deliver();
+    if (!state) return deliver();
     directory(dirname(state), { create: true });
     return locked(`${state}.lock`, deliver);
   }
 
-  function updateRcaThread({ identity, owner, packet, reserve }) {
-    if (alreadySent()) return;
-    // Caller-supplied state files are legacy pointers, not RCA ownership.
-    requireThat(owner?.identity === identity && owner.project === packet.project && threadId.test(owner.id ?? ''),
-      'Cannot confirm the existing RCA thread owner', EXIT.transient);
-    const result = run(t3, ['thread', 'list', '--project', packet.project, '--json']);
-    let threads;
-    try { threads = result.status === 0 && JSON.parse(result.stdout.toString('utf8')); } catch { /* Unknown. */ }
-    const matches = Array.isArray(threads) ? threads.filter(row => row?.threadId === owner.id) : [];
-    const [thread] = matches;
-    requireThat(!thread || !takenBack(thread), `Pones took back RCA thread ${owner.id}`, EXIT.transient);
-    requireThat(matches.length === 1 && ['idle', 'completed'].includes(thread.status) &&
-      thread.settled === false && thread.snoozed === false && thread.archived !== true && !thread.readOnly &&
-      thread.parentThreadId === null && thread.waitingForInput === false && thread.blockedOnThreadWait === false &&
-      Array.isArray(thread.pendingBackgroundTasks) && thread.pendingBackgroundTasks.length === 0,
-    'RCA thread is not confirmed open and idle in this project', EXIT.transient);
-    const update = packet.message.split('\n').find(line => line.startsWith('Summary: ')) ?? packet.title;
-    const input = `RCA recurrence: ${event.dag} run ${event.runId}${event.issue ? `, issue #${event.issue}` : ''}.\n${update}\nApproval: none.\nPlan: ${readOnlyDiagnosis}\nLimits: ${rcaLimits} ${writesOnly}\n`;
-    aboutToSend({ input, project: packet.project, id: owner.id });
-    reserve();
-    requireThat(send(['thread', 'send', owner.id, '-'], input).status === 0,
-      'Could not confirm RCA update to the existing thread', EXIT.transient);
-    receipt.thread = owner.id;
-    saveReceipt();
-  }
-
   try {
-    if (!rcaNotice) return deliverLocked();
-    const fields = new Map();
-    for (const [, key, value] of message.matchAll(/^[\t ]*(repo|dag|run_id|issue|cause_key|operator_reason|operator_evidence):[\t ]*([^\r\n]*)/gm)) {
-      if (!fields.has(key)) fields.set(key, value.trim());
-    }
-    const issue = values.issue ?? fields.get('issue');
-    const dir = values['gate-dir'] || process.env.RCA_GATE_DIR || gateDir();
-    event = {
-      repo: (values.repo ?? fields.get('repo'))?.toLowerCase(), causeRepo: values['cause-repo']?.toLowerCase(),
-      dag: values.dag ?? fields.get('dag'),
-      runId: values['run-id'] ?? fields.get('run_id'),
-      issue: /^[1-9][0-9]*$/.test(issue ?? '') ? Number(issue) : undefined,
-      cause: values.cause ?? fields.get('cause_key'),
-      operatorReason: values['operator-reason'] ?? fields.get('operator_reason'),
-      operatorEvidence: values['operator-evidence'] ?? fields.get('operator_evidence'),
-      retry: values['retry-incident'] && JSON.parse(values['retry-incident']), stop: values.stop,
-    };
-    let attempt;
-    try { attempt = JSON.parse(values['attempt-record'] ?? 'null'); } catch { /* Rejected below. */ }
-    const checked = validateAttemptRecord(attempt).valid;
-    if (receiptFile) receipt = readJson(receiptFile) ?? {};
-    if (receipt.thread) { console.log(receipt.thread); return; }
-    const complete = text(event.dag) && (!text(issue) || Number.isSafeInteger(event.issue));
-    const laneFile = values.lane && resolve(values.lane);
-    // Keep the audited dispatch shape used by the pinned Dagu gate.
-    const decision = checked && complete ? admit(dir, event, { deliver(action, existingState) {
-      if (action === 'notify') {
-        deliverLocked();
-        return startedOwner;
-      }
-      updateRcaThread(existingState);
-    },
-      packet: { project: realpathSync(project), title, message, attempt, lane: laneFile },
-      // This notice's own unclear try can be looked up before it is repeated.
-      observable: Boolean(receipt.sent),
-      prepare(receipt) {
-        const { packet } = receipt;
-        requireThat(packet.project === realpathSync(project) && packet.lane === laneFile,
-          'RCA notice project or lane changed since admission', EXIT.transient);
-        rcaRouting = loadRouting(packet.project, packet.lane ? parseEnv(readFileSync(packet.lane, 'utf8')) : undefined);
-        const lane = rcaRouting.env;
-        requireThat(lane.GH_REPO?.toLowerCase() === event.repo &&
-          text(lane.REPO_ROOT) && realpathSync(lane.REPO_ROOT) === packet.project,
-        'RCA incident does not belong to this project', EXIT.transient);
-        rca = receipt;
-      },
-    }) : recordDeferredIncident(dir, event, checked ? 'incomplete incident identity' : 'missing or invalid checked attempt');
-    if (event.stop || decision.reason === 'notice delivery uncertain') {
-      requireThat(decision.action !== 'queue', `RCA notice pending: ${decision.reason}`, EXIT.transient);
-    }
-    if (decision.action !== 'notify') {
-      console.error(`workflow-kit notify: suppressed ${noticeLabel} (${decision.action}: ${decision.reason ?? 'below limit'})`);
-    }
+    return deliverLocked();
   } catch (error) {
     if (required || (error instanceof KitError && error.status === EXIT.usage)) throw error;
     console.error(`workflow-kit notify (best effort): ${error.message}`);

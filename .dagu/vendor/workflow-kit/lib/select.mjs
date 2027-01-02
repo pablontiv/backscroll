@@ -9,6 +9,7 @@ import { kitUpgradeDir, upgradeAdmission, upgradeLabel } from './kit-admission.m
 export const POLICY_VERSION = 1;
 // Advertised separately so older pins stay identifiable under their original hold.
 export const URGENT_PRECEDENCE_VERSION = 1;
+export const ineligibleMessage = detail => `Selected issue is no longer eligible${detail ? `: ${detail}` : ''}`;
 const query = includeBody => `query($owner: String!, $repo: String!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
     nameWithOwner
@@ -104,37 +105,63 @@ export function openIssueCensus(pages, repo) {
  * admitted at most once, so callers see one admission callback per issue.
  * @param {(release: {source: string, publication: string, version: string}, number: number) => void | boolean} [onUpgrade]
  * @param {() => void} [onUpgradeHold]
- * @param {(number: number, candidate: {number: number, id: string, body: string | null}) => boolean} [skip]
- * @param {false|'legacy'|'original'} [legacyHold] Original pins hold even for blocked Urgents.
+ * @param {(number: number, candidate: {number: number, id: string, body: string | null}) => string | undefined} [skip] First hold code, if any.
+ * @param {(number: string) => string | undefined} [requestedState] Diagnostic lookup only for an issue absent from the open census.
+ * @returns {{number?: number, issue?: number, reason?: string}}
  */
-export function chooseIssue(pages, repo, mode, explicit, upgradeDir = undefined, onUpgrade = undefined, onUpgradeHold = undefined, skip = undefined, legacyHold = false) {
+export function chooseIssue(pages, repo, mode, explicit, upgradeDir = undefined, onUpgrade = undefined, onUpgradeHold = undefined, skip = undefined, routing = undefined, requestedState = undefined) {
   const validated = openIssueCensus(pages, repo);
   const experiment = mode === 'experiment';
   const urgent = ({ priority }) => priority === 'urgent';
-  const hold = legacyHold && !experiment && validated.some(issue =>
-    urgent(issue) && (legacyHold === 'original' || !issue.labels.includes('blocked')));
-  const candidates = validated.filter(issue => issue.blockedBy === 0 &&
-    !issue.labels.includes('blocked') && !issue.labels.includes('deferred') &&
-    issue.labels.includes('experiment') === experiment && (!hold || urgent(issue)))
+  const candidateRejection = issue => {
+    if (issue.blockedBy !== 0) return 'not-candidate:blocked-by';
+    if (issue.labels.includes('blocked')) return 'not-candidate:label';
+    if (issue.labels.includes('deferred')) return 'not-candidate:deferred';
+    if (issue.labels.includes('experiment') !== (experiment && !routing)) return 'not-candidate:label';
+  };
+  const candidates = validated.filter(issue => !candidateRejection(issue))
     .sort((a, b) => rank(a.priority) - rank(b.priority) || a.number - b.number);
-  const admit = candidate => {
+  const routes = new Map();
+  const admissionRejection = candidate => {
     const { number, labels, body } = candidate;
-    if (skip?.(number, candidate)) return false;
-    if (experiment) return !labels.includes(upgradeLabel);
-    if (!labels.includes(upgradeLabel)) return true;
+    const reason = skip?.(number, candidate);
+    if (reason) return reason;
+    if (routing) {
+      const route = routing.classify(candidate);
+      if (route === 'experiment' && routing.manualExperiment && !(experiment && explicit === String(number))) {
+        return 'hold:manual-experiment';
+      }
+      if (route === 'experiment' && labels.includes(upgradeLabel)) return 'not-candidate:label';
+      routes.set(number, route);
+    } else if (experiment) return labels.includes(upgradeLabel) ? 'not-candidate:label' : undefined;
+    if (!labels.includes(upgradeLabel)) return;
     const result = upgradeAdmission(upgradeDir, repo, number, body);
     if (result.hold) {
       console.error(`workflow-kit: holding ${repo}#${number}: ${result.hold}`);
       // Another issue's missing evidence is not a failure of the requested one.
       if (!explicit || String(number) === explicit) onUpgradeHold?.();
-      return false;
+      return 'hold:kit-upgrade';
     }
-    return onUpgrade?.(result.release, number) !== false;
+    if (onUpgrade?.(result.release, number) === false) return 'hold:kit-upgrade';
   };
-  if (!explicit) return candidates.find(admit)?.number;
-  const requested = candidates.find(({ number }) => String(number) === explicit);
-  if (!requested || (!experiment && !urgent(requested) && candidates.filter(urgent).some(admit))) return undefined;
-  return admit(requested) ? requested.number : undefined;
+  const admits = candidate => !admissionRejection(candidate);
+  const matchesRoute = candidate => !routing || routes.get(candidate.number) === mode;
+  if (!explicit) {
+    const first = candidates.find(admits);
+    return first && matchesRoute(first) ? { number: first.number } : {};
+  }
+  const reject = reason => ({ issue: Number(explicit), reason });
+  const requested = validated.find(({ number }) => String(number) === explicit);
+  if (!requested) return reject(requestedState?.(explicit) === 'CLOSED' ? 'not-candidate:closed' : 'not-candidate:missing');
+  const ineligible = candidateRejection(requested);
+  if (ineligible) return reject(ineligible);
+  if ((!experiment || routing) && !routing?.continuing && !urgent(requested)) {
+    const preceding = candidates.filter(urgent).find(admits);
+    if (preceding) return reject(`urgent-precedence:${preceding.number}`);
+  }
+  const reason = admissionRejection(requested);
+  if (reason) return reject(reason);
+  return matchesRoute(requested) ? { number: requested.number } : reject('not-candidate:route');
 }
 
 export function select(args) {
@@ -164,9 +191,10 @@ export function select(args) {
   requireThat(Array.isArray(excluded) && excluded.every(n => typeof n === 'string' && positive.test(n)),
     'Invalid dispatch exclusions', EXIT.transient);
   const held = new Set(excluded);
-  const selected = findIssue(repo, mode, issue || undefined, undefined, undefined, undefined, undefined,
-    number => held.has(String(number)) || Boolean(cooldown && cooldown(number)));
-  if (selected !== undefined) process.stdout.write(`${selected}\n`);
+  const { number, reason } = findIssue(repo, mode, issue || undefined, undefined, undefined, undefined, undefined,
+    number => held.has(String(number)) ? 'hold:dispatch-exclusion' : cooldown && cooldown(number) ? 'hold:cooldown' : undefined);
+  if (reason) console.error(`workflow-kit: ${ineligibleMessage(reason)}`);
+  if (number !== undefined) process.stdout.write(`${number}\n`);
 }
 
 export function fetchOpenIssuePages(repo, includeBody = true) {
@@ -177,31 +205,44 @@ export function fetchOpenIssuePages(repo, includeBody = true) {
   try { return JSON.parse(output); } catch { integrity(false, 'invalid JSON'); }
 }
 
+// Absence from the open census establishes ineligibility already. This
+// best-effort read only distinguishes closure from an unconfirmed absence.
+function requestedIssueState(repo, number) {
+  try {
+    const output = checked('gh', ['issue', 'view', number, '--repo', repo, '--json', 'number,state'], EXIT.transient,
+      { env: { ...process.env, GH_PROMPT_DISABLED: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const issue = JSON.parse(output);
+    if (issue?.number === Number(number)) return issue.state;
+  } catch { /* The open census remains authoritative. */ }
+}
+
 /**
  * @param {string} repo @param {string} mode @param {string} [issue]
  * @param {() => void} [onInvalidShape]
  * @param {string} [upgradeDir]
  * @param {(release: {source: string, publication: string, version: string}, number: number) => void | boolean} [onUpgrade]
  * @param {() => void} [onUpgradeHold]
- * @param {(number: number) => boolean} [skip]
- * @param {false|'legacy'|'original'} [legacyHold]
+ * @param {(number: number) => string | undefined} [skip]
  */
-export function findIssue(repo, mode, issue, onInvalidShape, upgradeDir = kitUpgradeDir(), onUpgrade, onUpgradeHold, skip, legacyHold) {
+export function findIssue(repo, mode, issue, onInvalidShape, upgradeDir = kitUpgradeDir(), onUpgrade, onUpgradeHold, skip, routing = undefined) {
   const pages = fetchOpenIssuePages(repo);
   const selected = chooseIssue(pages, repo, mode, issue, upgradeDir, onUpgrade, onUpgradeHold, (number, candidate) => {
-    if (skip?.(number)) return true;
-    if (mode === 'delivery') {
+    const hold = skip?.(number);
+    if (hold) return hold;
+    if (mode === 'delivery' || routing) {
       try {
-        if (activePostLand({ config: { repo }, issue: number })) return true;
+        if (activePostLand({ config: { repo }, issue: number })) return 'hold:post-land';
       } catch (error) {
         console.error(`workflow-kit: holding ${repo}#${number}: ${error.message}`);
-        return true;
+        return 'hold:post-land';
       }
     }
     const problem = prerequisiteProblem(repo, candidate);
-    if (problem) console.error(`workflow-kit: ${problem}`);
-    return Boolean(problem);
-  }, legacyHold);
+    if (problem) {
+      console.error(`workflow-kit: ${problem}`);
+      return `prerequisite:${problem}`;
+    }
+  }, routing, number => requestedIssueState(repo, number));
   // Routine body shape is advisory; the publication marker is only for upgrades.
   if (onInvalidShape && pages.some(({ data }) => data.repository.issues.nodes.some(({ body }) =>
     (typeof body === 'string' || body === null) && issueShapeErrors(body ?? '').length))) onInvalidShape();

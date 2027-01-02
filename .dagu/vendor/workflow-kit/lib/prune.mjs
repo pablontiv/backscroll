@@ -60,6 +60,15 @@ export function prune(args) {
     verify(stores.length === 1 && isAbsolute(stores[0][1]));
     verifyRecords(join(stores[0][1], dag, 'dag-runs'), keep, current);
 
+    // A run can age out of Dagu's history before its live cleanup is
+    // reconciled. The issue's durable custody, not history, protects it.
+    if (sharedExperiment) for (const path of entries('launch-custody')) {
+      if (!positive.test(basename(path))) continue;
+      const hold = JSON.parse(readFileSync(path, 'utf8'));
+      verify(hold?.issue === basename(path) && identifier.test(hold.runId ?? ''));
+      keep.add(hold.runId);
+    }
+
     for (const path of runs) {
       const id = basename(path);
       if (!identifier.test(id) || keep.has(id) || !lstat(path)?.isDirectory()) continue;
